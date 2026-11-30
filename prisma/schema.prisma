@@ -1570,7 +1570,7 @@ model PricingRangeRule {
 
   costoA Decimal @db.Decimal(24, 20)
   costoB Decimal @db.Decimal(24, 20)
-  costoC Decimal @db.Decimal(24, 20)
+  costoC Decimal @db.Decimal(38, 20)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
