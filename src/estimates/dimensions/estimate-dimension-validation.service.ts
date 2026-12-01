@@ -8,7 +8,7 @@ import {
 } from '@prisma/client';
 import { shapeKeyFromConf } from '@/pricing/shape-geometry';
 
-import { normalizeInchesToEighthStep } from '@/common/dimensions';
+import { DimensionParseError, normalizeInchesToEighthStep } from '@/common/dimensions';
 import { CreatePieceDto } from '@/pieces/dto/create-piece.dto';
 import { resolvePiecePanelCount } from '@/pieces/panel-count-resolver';
 export type PrismaTransactionClient = Omit<
@@ -49,6 +49,35 @@ type DimensionValidationCheck = {
 const MIN_TRANSOM_HEIGHT_IN = 10;
 const MIN_WINDOW_HEIGHT_IN = 24.125;
 const MIN_FIX_HEIGHT_IN = 12;
+
+export type DimensionValidationPurpose = 'piece' | 'agreed-price-baseline';
+
+function validateHalfEyebrowHeights(
+  config: { conf: string; diagramSpec: unknown; prod: { diagramFamily: DiagramFamily } } | null,
+  dto: Pick<CreatePieceDto, 'heightLeft' | 'heightRight'>,
+): void {
+  if (config?.prod?.diagramFamily !== DiagramFamily.FIXED_SHAPE) return;
+  const spec = config.diagramSpec as Record<string, unknown> | null;
+  const label = [spec?.shape, spec?.shapeKey, spec?.configuration, config.conf]
+    .find((value): value is string => typeof value === 'string' && value.trim() !== '');
+  const words = (label ?? '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ');
+  const compact = words.replace(/\s/g, '');
+  const halfEyebrow = /\bHALF EYEBROW\b/.test(words);
+  const left = compact === 'FX70HEBL' || compact === 'HALFEYEBROWLEFT' ||
+    (halfEyebrow && /\bLEFT\b/.test(words));
+  const right = compact === 'HALFEYEBROWRIGHT' || (halfEyebrow && /\bRIGHT\b/.test(words));
+  if (left === right) return;
+  const heightLeft = normalizeInchesToEighthStep(dto.heightLeft, 'Height Left');
+  const heightRight = normalizeInchesToEighthStep(dto.heightRight, 'Height Right');
+  if (!heightLeft) throw new BadRequestException('Height Left is required.');
+  if (!heightRight) throw new BadRequestException('Height Right is required.');
+  if (left && heightLeft >= heightRight) {
+    throw new BadRequestException('For Half Eyebrow (Left), Height Left must be less than Height Right.');
+  }
+  if (right && heightRight >= heightLeft) {
+    throw new BadRequestException('For Half Eyebrow (Right), Height Right must be less than Height Left.');
+  }
+}
 
 function validatePentagonLegHeight(
   confName: string | null | undefined,
@@ -95,6 +124,31 @@ function hasDerivedShapeHeight(
     shape === 'HEXAGON' ||
     shape === 'QUARTER_CIRCLE'
   );
+}
+
+function resolveEnteredHeight(
+  raw: string | number | null | undefined,
+  cfg: { conf: string; requiresHeight: boolean; requiresHeightLeft: boolean; requiresHeightRight: boolean } | null,
+  sysConf: { dimensionMode: DimensionMode; requiresHeight: boolean },
+): number {
+  const standard = (sysConf.dimensionMode ?? DimensionMode.STANDARD) === DimensionMode.STANDARD;
+  if (standard && (hasDerivedShapeHeight(cfg?.conf) ||
+    (!cfg?.requiresHeight && cfg?.requiresHeightLeft && cfg.requiresHeightRight))) {
+    // These shapes get their governing height from width or from their two sides.
+    // Older preview clients include a zero for the hidden overall-height input.
+    return 0;
+  }
+  let height: number;
+  try {
+    height = normalizeInchesToEighthStep(raw, 'Height');
+  } catch (error) {
+    if (error instanceof DimensionParseError) throw new BadRequestException(error.message);
+    throw error;
+  }
+  if (height === 0 && (standard ? cfg?.requiresHeight : sysConf.requiresHeight)) {
+    throw new BadRequestException('Height is required.');
+  }
+  return height;
 }
 
 @Injectable()
@@ -189,6 +243,7 @@ export class EstimateDimensionValidationService {
       tx.config.findUnique({
         where: { id: pieceDto.idConf },
         select: {
+          requiresHeight: true,
           requiresHeightLeft: true,
           requiresHeightRight: true,
           requiresLegHeight: true,
@@ -204,6 +259,7 @@ export class EstimateDimensionValidationService {
         },
         select: {
           dimensionMode: true,
+          requiresHeight: true,
         },
       }),
     ]);
@@ -219,11 +275,7 @@ export class EstimateDimensionValidationService {
     const num = (v: any, label: string) =>
       v == null || v === '' ? 0 : normalizeInchesToEighthStep(v, label, 1);
 
-    const h =
-      dimensionMode === DimensionMode.STANDARD &&
-        hasDerivedShapeHeight(cfg?.conf)
-        ? 0
-        : num(pieceDto.height, 'Height');
+    const h = resolveEnteredHeight(pieceDto.height, cfg, sysConf);
 
     if (dimensionMode === DimensionMode.ECO_WINDOWS_DOOR) {
       return {
@@ -326,6 +378,7 @@ export class EstimateDimensionValidationService {
   async validateAgainstDimensionPolicy(
     dto: CreatePieceDto,
     tx: PrismaTransactionClient,
+    purpose: DimensionValidationPurpose = 'piece',
   ): Promise<DimensionValidationResult> {
     const idReinforcementOption =
       await this.resolveDimensionPolicyReinforcement(dto, tx);
@@ -356,6 +409,7 @@ export class EstimateDimensionValidationService {
       dto,
       tx,
       policy.rules,
+      purpose,
     );
 
     if (checks.length === 0) {
@@ -414,17 +468,20 @@ export class EstimateDimensionValidationService {
     dto: CreatePieceDto,
     tx: PrismaTransactionClient,
     policyRules: Array<{ ruleType: DimensionRuleType }>,
+    purpose: DimensionValidationPurpose,
   ): Promise<DimensionValidationCheck[]> {
     const [cfg, sysConf] = await Promise.all([
       tx.config.findUnique({
         where: { id: dto.idConf },
         select: {
+          requiresHeight: true,
           requiresHeightLeft: true,
           requiresHeightRight: true,
           requiresLegHeight: true,
           requiresWindowHeight: true,
           fixedPanelCount: true,
           conf: true,
+          diagramSpec: true,
           prod: { select: { diagramFamily: true } },
         },
       }),
@@ -437,6 +494,7 @@ export class EstimateDimensionValidationService {
         },
         select: {
           dimensionMode: true,
+          requiresHeight: true,
           requiresDoorWidth: true,
           requiresLeftSideliteWidth: true,
           requiresRightSideliteWidth: true,
@@ -464,11 +522,9 @@ export class EstimateDimensionValidationService {
         ? 0
         : normalizeInchesToEighthStep(value as any, label, 1);
 
-    const heightIn =
-      dimensionMode === DimensionMode.STANDARD &&
-        hasDerivedShapeHeight(cfg?.conf)
-        ? 0
-        : num(dto.height, 'Height');
+    if (purpose === 'piece') validateHalfEyebrowHeights(cfg, dto);
+
+    const heightIn = resolveEnteredHeight(dto.height, cfg, sysConf);
 
     if (dimensionMode === DimensionMode.STANDARD) {
       const widthIn = num(dto.width, 'Width');

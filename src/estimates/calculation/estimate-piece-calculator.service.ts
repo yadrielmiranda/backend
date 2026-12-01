@@ -30,7 +30,7 @@ import { garageDesignHasGlass } from '@/garage-designs/design-template';
 import { CreatePieceDto } from "@/pieces/dto/create-piece.dto";
 import { UpsertPieceDto } from "../dto/upsert-piece.dto";
 
-import { EstimateDimensionValidationService } from "../dimensions/estimate-dimension-validation.service";
+import { EstimateDimensionValidationService, type DimensionValidationPurpose } from "../dimensions/estimate-dimension-validation.service";
 import { EstimateMuntinService } from "../muntins/estimate-muntin.service";
 import type { WindowWallMuntinGeometry } from "../muntins/window-wall-muntin-layout";
 
@@ -343,12 +343,13 @@ export class EstimatePieceCalculatorService {
   }
 
   async calculatePieceMetrics(pieceDto: CreatePieceDto | UpsertPieceDto, effectiveMarkup: Decimal,
-    tx: PrismaTransactionClient, cache: CalculationCache): Promise<CalculatedPieceCombined> {
+    tx: PrismaTransactionClient, cache: CalculationCache,
+    purpose: DimensionValidationPurpose = 'piece'): Promise<CalculatedPieceCombined> {
     const design = await resolvePieceDesign(tx, pieceDto);
     const doorDesign = await resolveDoorDesign(tx, pieceDto);
     const normalized = design.idFC === undefined ? pieceDto : { ...pieceDto, idFC: design.idFC };
     const hasGlass = garageDesignHasGlass(design.designSnapshot?.design.template) !== false;
-    const calculated = await this.calculateBasePieceMetrics(normalized, effectiveMarkup, tx, cache, design.idDesignColor, hasGlass, doorDesign.doorDesignSnapshot);
+    const calculated = await this.calculateBasePieceMetrics(normalized, effectiveMarkup, tx, cache, design.idDesignColor, hasGlass, doorDesign.doorDesignSnapshot, purpose);
     return applyNetworkPricing({ ...calculated, ...design, ...doorDesign }, cache.networkSnapshot);
   }
 
@@ -360,6 +361,7 @@ export class EstimatePieceCalculatorService {
     resolvedDesignColorId: number | null,
     hasGlass: boolean,
     doorDesign: DoorDesignSnapshot | null,
+    purpose: DimensionValidationPurpose,
   ): Promise<CalculatedPieceCombined> {
     // usamos cache para evitar queries repetidas
     let product = cache.product.get(pieceDto.idProd);
@@ -1462,6 +1464,7 @@ export class EstimatePieceCalculatorService {
       await this.dimensionValidationService.validateAgainstDimensionPolicy(
         pieceDto,
         tx as any,
+        purpose,
       );
     if (!dpCheck.ok) {
       if (dpCheck.reason === "NOT_RATED") {

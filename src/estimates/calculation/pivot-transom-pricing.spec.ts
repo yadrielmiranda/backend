@@ -86,7 +86,7 @@ describe('Pivot sidelite heights and reviewed Serie 1500 O/X SGP door pricing', 
       select: expect.objectContaining({ diagramFamily: true }),
     }));
     expect(f.dimensions.validateAgainstDimensionPolicy).toHaveBeenCalledWith(
-      expect.objectContaining({ width: '45', height: '116', doorHeight: '80' }), f.tx,
+      expect.objectContaining({ width: '45', height: '116', doorHeight: '80' }), f.tx, 'piece',
     );
     expect(f.tx.pricingRule.findUnique).not.toHaveBeenCalled();
   });
@@ -180,7 +180,7 @@ describe('Pivot sidelite heights and reviewed Serie 1500 O/X SGP door pricing', 
     expect(result.rate.toFixed(2)).toBe('11414.01'); // Rounded components: 7254.63 + 4159.38.
     expect(f.tx.pricingRule.findUnique).not.toHaveBeenCalled();
     expect(f.dimensions.validateAgainstDimensionPolicy).toHaveBeenCalledWith(
-      expect.objectContaining({ width: '96', height: '120', doorWidth: '45', doorHeight: '96' }), f.tx,
+      expect.objectContaining({ width: '96', height: '120', doorWidth: '45', doorHeight: '96' }), f.tx, 'piece',
     );
   });
 
@@ -240,7 +240,7 @@ describe('Pivot sidelite heights and reviewed Serie 1500 O/X SGP door pricing', 
     const result = await f.calculate({ width: '85', doorWidth: '45' });
     expect(result.rate.toFixed(2)).toBe('7084.03'); // 3825 + 20*80*2 + 31.25 + 13.89*2.
     expect(f.dimensions.validateAgainstDimensionPolicy).toHaveBeenCalledWith(
-      expect.objectContaining({ width: '85', height: '100', doorWidth: '45', doorHeight: '80' }), f.tx,
+      expect.objectContaining({ width: '85', height: '100', doorWidth: '45', doorHeight: '80' }), f.tx, 'piece',
     );
   });
 

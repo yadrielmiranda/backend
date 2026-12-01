@@ -275,7 +275,8 @@ export class MaterialRevisionsService {
       : original);
     let calculated = await this.calculator.calculatePieceMetrics(input, markup, db, cache);
     if (original) {
-      const prior = await this.calculator.calculatePieceMetrics(this.installation.materialRevisionPieceInput(original), markup, db, cache);
+      // An older shape can be priced for comparison while its replacement must pass current validation.
+      const prior = await this.calculator.calculatePieceMetrics(this.installation.materialRevisionPieceInput(original), markup, db, cache, 'agreed-price-baseline');
       calculated = preserveAgreedPiecePrices(original, prior, calculated);
     }
     const normalized = Object.fromEntries(inputKeys.map(key => [key, key in calculated ? calculated[key] : input[key]])) as unknown as CreatePieceDto;

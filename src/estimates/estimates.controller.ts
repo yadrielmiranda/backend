@@ -88,7 +88,7 @@ export class EstimatesController {
       idReinforcementOption?: number | null;
 
       width?: number;
-      height: number;
+      height?: number;
       heightLeft?: number;
       heightRight?: number;
       legHeight?: number;
@@ -107,7 +107,6 @@ export class EstimatesController {
       idSyst: body.idSyst,
       idConf: body.idConf,
       idCryst: body.idCryst,
-      height: body.height,
     })) {
       if (!Number.isFinite(value as number)) {
         throw new BadRequestException(`Invalid parameter: ${key}`);
@@ -117,6 +116,7 @@ export class EstimatesController {
     const optionalNumbers = {
       idReinforcementOption: body.idReinforcementOption,
       width: body.width,
+      height: body.height,
       heightLeft: body.heightLeft,
       heightRight: body.heightRight,
       legHeight: body.legHeight,

@@ -2986,7 +2986,7 @@ export class EstimatesService {
     idCryst: number;
     idReinforcementOption?: number | null;
     width?: number;
-    height: number;
+    height?: number;
     heightLeft?: number;
     heightRight?: number;
     legHeight?: number;
