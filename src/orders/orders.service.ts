@@ -2,6 +2,7 @@ import { canAccessOwner, companySalesTaxRate, descendantIds, networkPresentation
 import { assertMaterialReadyForFactory } from '@/estimates/material-revisions/material-revision-policy';
 import { decimalAmount, hasRefundHistory, paidPrincipal, remainingRefundBalance } from '@/payments/payment-accounting';
 import { buildMaterialEarningsReport, buildMaterialEarningsReportForRead, referralReportMaterialRelations, referralReportOrderInclude } from '@/referrals/referral-report';
+import { orderMaterialProfitPresentation } from './order-material-profit-presentation';
 import { buildNetworkProfitBreakdown } from '@/common/network-profit-breakdown';
 import { assertScheduleMilestone, buildPaymentSchedule, getPaymentSchedule, withCurrentPaymentPlan } from '@/payment-plans/payment-schedule';
 // @/orders/orders.service.ts
@@ -774,7 +775,13 @@ export class OrdersService {
 
     const paymentSchedule = await getPaymentSchedule(this.prisma, order.idEst);
     const estimate = withOrderEstimateSummary(order.estimate);
-    const earnings = { ...buildMaterialEarningsReport(order.estimate, order), networkProfitBreakdown: buildNetworkProfitBreakdown(order.estimate, order) };
+    const report = buildMaterialEarningsReport(order.estimate, order);
+    const breakdown = buildNetworkProfitBreakdown(order.estimate, order);
+    const earnings = report.materialProfits
+      ? orderMaterialProfitPresentation(
+        report, breakdown, await withCurrentPaymentPlan(this.prisma, { ...order.estimate, order }),
+      )
+      : { ...report, networkProfitBreakdown: breakdown };
     if (roleName === 'admin' || roleName === 'operator') return { ...order, ...earnings, estimate, paymentSchedule };
 
     if (!await canAccessOwner(this.prisma, order.userId, user)) {
