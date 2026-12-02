@@ -1,4 +1,4 @@
-import { presentApiResponse } from '@/common/response-privacy.interceptor';
+import { presentApiResponse, PrivateProfitDetail } from '@/common/response-privacy.interceptor';
 import { DuplicateEstimateDto } from './dto/duplicate-estimate.dto';
 // @/estimates/estimates.controller.ts
 import {
@@ -61,19 +61,22 @@ export class EstimatesController {
   }
 
   @Get(':id/discount')
+  @PrivateProfitDetail()
   async getDiscount(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
-    const estimate = presentApiResponse(await this.estimatesService.findOneForUser(id, req.user as AuthUser), req.user as AuthUser);
+    const estimate = presentApiResponse(await this.estimatesService.findOneForUser(id, req.user as AuthUser), req.user as AuthUser, true);
     return {
       ...(estimate.dealerNetwork ? { dealerNetwork: estimate.dealerNetwork, subdealerEarnings: estimate.subdealerEarnings } : {}),
       config: estimate.manualDiscount ?? null,
       summary: estimate.manualDiscountSummary ?? null,
       dealerEarnings: estimate.dealerEarnings ?? null,
       ...(estimate.networkProfitBreakdown ? { networkProfitBreakdown: estimate.networkProfitBreakdown } : {}),
+      ...(estimate.dealerCompanyMaterialProfit ? { dealerCompanyMaterialProfit: estimate.dealerCompanyMaterialProfit } : {}),
       paymentSchedule: estimate.paymentSchedule ?? null,
     };
   }
 
   @Patch(':id/discount')
+  @PrivateProfitDetail()
   updateDiscount(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdateEstimateDiscountDto, @Req() req: Request) {
     return this.estimatesService.updateManualDiscount(id, dto, req.user as AuthUser);
   }
@@ -571,6 +574,7 @@ export class EstimatesController {
   }
 
   @Get(':id')
+  @PrivateProfitDetail()
   findOne(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
     return this.estimatesService.findOneForUser(id, req.user as AuthUser);
   }

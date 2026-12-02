@@ -57,6 +57,6 @@ export async function validateAccessSession(prisma: PrismaService, payload: Sess
   return {
     id: user.id, username: user.username, firstName: user.firstName,
     lastName: user.lastName, email: user.email, role: { name: role as RoleName },
-    sessionId: session.id,
+    parentDealerId: user.parentDealerId, sessionId: session.id,
   };
 }

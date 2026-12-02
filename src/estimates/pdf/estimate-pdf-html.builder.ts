@@ -7,7 +7,8 @@ import { networkSnapshot, networkMaterialProfit, billingEstimate } from '@/deale
 import { calculateEstimateDiscount, estimateDiscountConfig } from '../discounts/estimate-discount';
 import type { Branding } from '@prisma/client';
 import { buildDealerEarningsReport } from '@/common/dealer-earnings';
-import { buildNetworkProfitBreakdown } from '@/common/network-profit-breakdown';
+import { buildNetworkProfitBreakdown, dealerParticipantProfits } from '@/common/network-profit-breakdown';
+import { dealerCompanyMaterialProfit } from '@/common/material-profit-presentation';
 
 import type { EstimateWithRelations, PdfView } from '../estimates.service';
 import { isExternalDealerEstimate } from '../estimate-customer-charges.service';
@@ -482,6 +483,7 @@ export class EstimatePdfHtmlBuilder {
     viewerRole?: string,
     showExternalDealerPresentation = false,
     locale: EstimatePdfLocale = 'en',
+    viewerParentDealerId?: number | null,
   ): string {
     const t = estimatePdfText(locale);
     const reportKind = reportKindFor(view);
@@ -498,9 +500,21 @@ export class EstimatePdfHtmlBuilder {
     const internalReport = reportKind === 'dealer' || reportKind === 'admin';
     const showMarkup = internalReport && ownerIsDealer;
     const earningsReport = internalReport ? buildDealerEarningsReport(estimate) : null;
-    const networkProfitBreakdown = reportKind === 'admin' && viewerRole === 'admin'
-      ? estimate.networkProfitBreakdown ?? buildNetworkProfitBreakdown(estimate) : null;
     const network = networkSnapshot(estimate);
+    const adminParticipantReport = reportKind === 'admin' && viewerRole === 'admin';
+    const privateDealerReport = view === 'dealer_internal' && viewerRole === 'dealer';
+    const dealerNetworkReport = privateDealerReport && Boolean(network);
+    const viewerInSnapshot = network?.nodes.some(node => node.id === viewerId);
+    const breakdown = adminParticipantReport || (dealerNetworkReport && viewerInSnapshot)
+      ? estimate.networkProfitBreakdown ?? buildNetworkProfitBreakdown(estimate) : null;
+    const privateMembers = dealerNetworkReport && viewerInSnapshot
+      ? dealerParticipantProfits(breakdown, network, viewerId, viewerParentDealerId) : undefined;
+    const ownProfit = privateMembers?.length === 1 && privateMembers[0].userId === viewerId ? privateMembers[0] : undefined;
+    const participantRows = adminParticipantReport ? breakdown?.members
+      : privateMembers?.length && !ownProfit ? privateMembers : undefined;
+    const companyRow = adminParticipantReport ? breakdown?.company : undefined;
+    const dealerCompanyProfit = privateDealerReport && viewerId != null
+      ? dealerCompanyMaterialProfit(estimate, viewerId, viewerParentDealerId) : undefined;
     const canViewNetworkBilling = !network || reportKind === 'admin' || network.billingAccountId === viewerId ||
       network.nodes.some(node => node.id === viewerId && node.mode === 'INTERNAL');
     const dealerEarnings = network && reportKind !== 'admin'
@@ -1014,53 +1028,67 @@ export class EstimatePdfHtmlBuilder {
           <p>${t('Sales tax excluded. Installation &amp; services shown before card processing fees.')}</p>
         </section>`;
     };
-    const dealerProfitHtml = comparisonView && !networkProfitBreakdown
-      ? dealerEarnings ? earningsCard(dealerEarnings, 'Dealer', internalDealer && (!network || viewerId === estimate.idUser)) : `
+    const provisionalLabels = {
+      MATERIAL_BALANCE: t('Provisional: material balance outstanding'),
+      PROCESSING_COST: t('Provisional: processing fee pending'),
+      MATERIAL_REVIEW: t('Provisional: material payment under review'),
+    };
+    const profitAmountHtml = (profit: { amount: string | null; status: string }, reason?: keyof typeof provisionalLabels | null) => {
+      const label = privateDealerReport && reason === 'PROCESSING_COST' ? t('Provisional') : provisionalLabels[reason];
+      const notice = label ? `<br><small class="profit-pending">${label}</small>` : '';
+      if (profit.amount == null || profit.status !== 'CALCULATED') {
+        const pending = privateDealerReport ? t('Earnings pending confirmation')
+          : profit.status === 'PENDING_REAL_COST' ? t('Pending real factory cost')
+          : profit.status === 'PENDING_COST' ? t('Pending processing cost confirmation')
+            : t('Pending review');
+        return `<span class="profit-pending">${pending}</span>${notice}`;
+      }
+      return `<span${numberValue(profit.amount) < 0 ? ' class="loss"' : ''}>${formatMoney(profit.amount)}</span>${notice}`;
+    };
+    const dealerProfitHtml = comparisonView && !participantRows && (!dealerNetworkReport || ownProfit || (viewerInSnapshot && !breakdown))
+      ? dealerEarnings && !ownProfit ? earningsCard(dealerEarnings, 'Dealer', internalDealer && (!network || viewerId === estimate.idUser)) : `
         <section class="dealer-profit keep-together" aria-label="${t('Dealer Profit')}">
           <div class="dealer-profit-heading">
             <strong>${t('Dealer Profit')}</strong>
-            <span class="dealer-profit-total${dealerProjectProfit < 0 ? ' loss' : ''}">${formatMoney(dealerProjectProfit)}</span>
+            <span class="dealer-profit-total${!ownProfit && dealerProjectProfit < 0 ? ' loss' : ''}">${ownProfit ? profitAmountHtml(ownProfit.total) : formatMoney(dealerProjectProfit)}</span>
           </div>
           <div class="dealer-profit-breakdown">
-            <span>${t('Material')}: <strong${dealerMaterialProfit < 0 ? ' class="loss"' : ''}>${formatMoney(dealerMaterialProfit)}</strong></span>
+            <span>${t('Material')}: <strong${!ownProfit && dealerMaterialProfit < 0 ? ' class="loss"' : ''}>${ownProfit ? profitAmountHtml(ownProfit.material, ownProfit.materialProvisionalReason) : formatMoney(dealerMaterialProfit)}</strong></span>
             <span aria-hidden="true">+</span>
-            <span>${t('Installation &amp; services')}: <strong${dealerServiceProfit < 0 ? ' class="loss"' : ''}>${formatMoney(dealerServiceProfit)}</strong></span>
+            <span>${t('Installation &amp; services')}: <strong${!ownProfit && dealerServiceProfit < 0 ? ' class="loss"' : ''}>${ownProfit ? profitAmountHtml(ownProfit.services) : formatMoney(dealerServiceProfit)}</strong></span>
           </div>
           <p>${t('Sales tax excluded.')}</p>
         </section>`
       : '';
 
     const subdealerEarnings = reportKind === 'admin' ? earningsReport?.subdealerEarnings : null;
-    const subdealerEarningsHtml = subdealerEarnings && !networkProfitBreakdown ? earningsCard(subdealerEarnings, 'Subdealer',
+    const subdealerEarningsHtml = subdealerEarnings && !participantRows ? earningsCard(subdealerEarnings, 'Subdealer',
       internalDealer && network?.nodes[1]?.id === estimate.idUser && network.nodes[1].mode === 'INTERNAL') : '';
 
-    const profitAmountHtml = (profit: { amount: string | null; status: string }) => {
-      if (profit.amount == null) {
-        const pending = profit.status === 'PENDING_REAL_COST' ? t('Pending real factory cost')
-          : profit.status === 'PENDING_COST' ? t('Pending processing cost confirmation')
-            : t('Pending review');
-        return `<span class="profit-pending">${pending}</span>`;
-      }
-      return `<span${numberValue(profit.amount) < 0 ? ' class="loss"' : ''}>${formatMoney(profit.amount)}</span>`;
-    };
     const participantLabels = { DEALER: t('Dealer'), SUBDEALER: t('Subdealer'), DISTRIBUTOR: t('Distributor') };
-    const networkProfitHtml = networkProfitBreakdown ? `
+    const companyMaterialAmount = dealerCompanyProfit ? profitAmountHtml(dealerCompanyProfit.material, dealerCompanyProfit.materialProvisionalReason) : '';
+    const networkProfitHtml = participantRows ? `
       <section class="card network-profit keep-together" aria-label="${t('Profit by participant')}">
         <div class="profit-heading"><strong>${t('Profit by participant')}</strong><small>${t('Each participant\'s own earnings are shown separately.')}</small></div>
         <table class="network-profit-table">
           <thead><tr><th scope="col">${t('Participant')}</th><th scope="col" class="right">${t('Material')}</th><th scope="col" class="right">${t('Installation &amp; services')}</th><th scope="col" class="right">Total</th></tr></thead>
           <tbody>
-            ${networkProfitBreakdown.members.map(member => `<tr>
+            ${participantRows.map(member => `<tr>
               <th scope="row"><strong>${participantLabels[member.level]}</strong><span class="participant-name">${escapeHtml(member.username)}</span></th>
-              <td class="right">${profitAmountHtml(member.material)}</td><td class="right">${profitAmountHtml(member.services)}</td><td class="right profit-total">${profitAmountHtml(member.total)}</td>
+              <td class="right">${profitAmountHtml(member.material, member.materialProvisionalReason)}</td><td class="right">${profitAmountHtml(member.services)}</td><td class="right profit-total">${profitAmountHtml(member.total)}</td>
             </tr>`).join('')}
-            <tr class="company-profit-row"><th scope="row"><strong>${t('Company')}</strong><span class="participant-name">${t('Estimated')}</span></th>
-              <td class="right">${profitAmountHtml(networkProfitBreakdown.company.materialExpected)}</td><td class="right">${profitAmountHtml(networkProfitBreakdown.company.installation)}</td><td class="right profit-total">${profitAmountHtml(networkProfitBreakdown.company.expectedTotal)}</td>
-            </tr>
+            ${companyRow ? `<tr class="company-profit-row"><th scope="row"><strong>${t('Company')}</strong><span class="participant-name">${t('Estimated')}</span></th>
+              <td class="right">${profitAmountHtml(companyRow.material ?? companyRow.materialExpected,
+                companyRow.material ? companyRow.materialProvisionalReason : companyRow.expectedMaterialProvisionalReason)}</td>
+              <td class="right">${profitAmountHtml(companyRow.installation)}</td><td class="right profit-total">${profitAmountHtml(companyRow.total ?? companyRow.expectedTotal)}</td>
+            </tr>` : ''}
+            ${dealerCompanyProfit ? `<tr class="company-material-row"><th scope="row"><strong>${t('Company')}</strong><span class="participant-name">${t('Net material profit')}</span></th>
+              <td class="right">${companyMaterialAmount}</td><td colspan="2"></td></tr>` : ''}
           </tbody>
         </table>
-        <div class="network-profit-notes"><p>${t('Sales tax excluded. Installation &amp; services shown before card processing fees.')}</p><p>${t('Company totals include material and installation margin; other service margins are not included.')}</p></div>
-      </section>` : '';
+        <div class="network-profit-notes"><p>${t('Sales tax excluded. Installation &amp; services shown before card processing fees.')}</p>${companyRow ? `<p>${t('Company totals include material and installation margin; other service margins are not included.')}</p>` : ''}</div>
+      </section>` : dealerCompanyProfit ? `<section class="card dealer-profit keep-together company-material-row" aria-label="${t('Company net material profit')}">
+        <div class="dealer-profit-heading"><strong>${t('Company net material profit')}</strong><span>${companyMaterialAmount}</span></div></section>` : '';
 
     const profitability = estimatedMaterialProfitability(
       manualDiscount ? { ...estimate, ...(manualDiscount.payer === 'CUSTOMER' ? { customerPriceT: manualDiscount.material.subtotal } : { priceT: manualDiscount.material.subtotal }) } as unknown as EstimateWithRelations : estimate,
@@ -1272,7 +1300,7 @@ export class EstimatePdfHtmlBuilder {
     .network-profit-table .profit-total { font-weight: 700; }
     .network-profit-table .company-profit-row { background: #ecfdf5; }
     .network-profit-table .loss { color: #b91c1c; }
-    .network-profit-table .profit-pending { color: #92400e; font-size: 9px; font-weight: 400; }
+    .network-profit-table .profit-pending, .dealer-profit .profit-pending { color: #92400e; font-size: 9px; font-weight: 400; }
     .network-profit-notes { padding: 9px 12px; color: #475569; font-size: 8px; }
     .network-profit-notes p { margin: 0 0 4px; }
     .profitability { margin-top: 14px; }

@@ -1,9 +1,18 @@
-import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nestjs/common';
+import { CallHandler, ExecutionContext, Injectable, NestInterceptor, SetMetadata } from '@nestjs/common';
 import { map } from 'rxjs/operators';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { networkSnapshot, networkPresentation, networkMaterialProfit } from '@/dealer-network/dealer-network';
 import { presentInstallationPricing } from '@/installation/installation-pricing.interceptor';
 import { networkAccessBlocked, networkSalesBlocked, hasExistingBusiness } from '@/dealer-network/network-access';
+import { dealerParticipantProfits } from './network-profit-breakdown';
+import { dealerCompanyMaterialProfit } from './material-profit-presentation';
+
+// The discount response forwards an already filtered network through the global interceptor.
+// This server-only marker preserves its rows for the same viewer on that second pass.
+const participantProfitViewer = Symbol('participantProfitViewer');
+const companyProfitViewer = Symbol('companyProfitViewer');
+const privateProfitDetail = Symbol('privateProfitDetail');
+export const PrivateProfitDetail = () => SetMetadata(privateProfitDetail, true);
 
 const credentials = new Set([
   'password', 'passwordHash', 'refreshTokenHash', 'passwordResetTokens',
@@ -56,7 +65,7 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 // Se aplica al límite HTTP, nunca a los objetos usados para calcular o guardar importes.
-export function presentApiResponse(value: unknown, user?: AuthUser): any {
+export function presentApiResponse(value: unknown, user?: AuthUser, includeCompanyShare = false): any {
   const staff = user?.role?.name === 'admin' || user?.role?.name === 'operator';
   const dealer = user?.role?.name === 'dealer';
   const technician = user?.role?.name === 'technician';
@@ -65,6 +74,11 @@ export function presentApiResponse(value: unknown, user?: AuthUser): any {
     if (Array.isArray(input)) return input.map(prepareNetwork);
     if (!record(input)) return input;
     let source: any = { ...input };
+    const priorViewer = source.dealerNetwork?.[participantProfitViewer];
+    if (source.dealerNetwork?.participantProfits && (!dealer || !priorViewer || priorViewer.id !== user?.id || priorViewer.parentDealerId !== user?.parentDealerId)) {
+      const { participantProfits: _discarded, ...network } = source.dealerNetwork;
+      source.dealerNetwork = network;
+    }
     if (source.idUser != null && source.user && Array.isArray(source.payments)) {
       source.networkPaymentBlocked = networkSalesBlocked(source.user) && !hasExistingBusiness(source);
     }
@@ -74,7 +88,9 @@ export function presentApiResponse(value: unknown, user?: AuthUser): any {
       const canPay = snapshot.payerType === 'ACCOUNT_OWNER' && user?.id === snapshot.billingAccountId;
       const internalMember = snapshot.nodes.some(node => node.id === user?.id && node.mode === 'INTERNAL');
       if (source.dealerNetworkSnapshot || source.estimate?.dealerNetworkSnapshot) {
+        const participantProfits = dealer ? dealerParticipantProfits(source.networkProfitBreakdown, snapshot, user.id, user.parentDealerId) : undefined;
         source.dealerNetwork = { ...networkPresentation(estimate), canPay,
+          ...(participantProfits ? { participantProfits } : {}),
           canAssist: staff || snapshot.nodes.some(node => node.id === user?.id),
           viewerIsOwner: user?.id === estimate.idUser,
           materialProfit: networkMaterialProfit(estimate, user?.id, (source.manualDiscountSummary ?? estimate.manualDiscountSummary)?.material?.netDiscount ?? 0),
@@ -118,21 +134,44 @@ export function presentApiResponse(value: unknown, user?: AuthUser): any {
     // Conserva Decimal, Date, Buffer y respuestas de archivos sin transformarlos.
     if (!record(input)) return input;
     const isUser = 'username' in input && ('idRole' in input || 'password' in input);
-    return Object.fromEntries(Object.entries(input)
+    const output = Object.fromEntries(Object.entries(input)
       .filter(([key]) => !credentials.has(key) && (!isUser || userFields.has(key)) &&
         (key !== 'contactEmail' || staff) &&
         (user?.role?.name === 'admin' || !referralAdministration.has(key)) &&
         (user?.role?.name === 'admin' || !paymentPlanAdministration.has(key)) &&
         (staff || field !== 'doorDesignSnapshot' || key !== 'unitPrice') &&
         (staff || dealer || key !== 'internalNote') &&
+        (key !== 'participantProfits' || (dealer && field === 'dealerNetwork')) &&
+        key !== 'dealerCompanyMaterialProfit' &&
         key !== 'noteAttachments' && // Private file metadata is served only by the estimate-scoped attachment routes.
         (user?.role?.name === 'admin' || !installationAdministration.has(key)) &&
         (user?.role?.name === 'admin' || (key !== 'coverageSnapshot' && key !== 'estimatedMinutes' && key !== 'timeSnapshot')) &&
         (staff || (technician && key === 'poNumber') || !companyFinancials.has(key)) &&
         (staff || dealer || !dealerFinancials.has(key)))
       .map(([key, child]) => [key, visit(child, key)]));
+    if (field === 'dealerNetwork' && output.participantProfits) {
+      Object.defineProperty(output, participantProfitViewer, { value: { id: user?.id, parentDealerId: user?.parentDealerId } });
+    }
+    return output;
   };
-  return visit(source);
+  const output = visit(source);
+  if (includeCompanyShare && dealer && Number.isInteger(user.id) && user.parentDealerId === null && record(value)) {
+    const raw = record(value.estimate) && 'idEst' in value
+      ? { ...value.estimate, order: value, materialProfits: value.materialProfits,
+          referralCosts: value.referralCosts, networkProfitBreakdown: value.networkProfitBreakdown }
+      : 'idUser' in value ? value : null;
+    if (raw) {
+      const share = dealerCompanyMaterialProfit(raw as Parameters<typeof dealerCompanyMaterialProfit>[0], user.id, user.parentDealerId);
+      if (share) {
+        Object.defineProperty(share, companyProfitViewer, { value: user.id });
+        output.dealerCompanyMaterialProfit = share;
+      }
+    } else if (value.dealerCompanyMaterialProfit && (value.dealerCompanyMaterialProfit as any)[companyProfitViewer] === user.id) {
+      // A private discount refresh forwards the detail that was just projected for this dealer.
+      output.dealerCompanyMaterialProfit = value.dealerCompanyMaterialProfit;
+    }
+  }
+  return output;
 }
 
 @Injectable()
@@ -140,6 +179,7 @@ export class ResponsePrivacyInterceptor implements NestInterceptor {
   intercept(context: ExecutionContext, next: CallHandler) {
     if (context.getType() !== 'http') return next.handle();
     const user = context.switchToHttp().getRequest<{ user?: AuthUser }>().user;
-    return next.handle().pipe(map((value) => presentApiResponse(value, user)));
+    const includeCompanyShare = Reflect.getMetadata(privateProfitDetail, context.getHandler()) === true;
+    return next.handle().pipe(map((value) => presentApiResponse(value, user, includeCompanyShare)));
   }
 }

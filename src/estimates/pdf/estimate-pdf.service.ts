@@ -66,7 +66,7 @@ export class EstimatePdfService {
         cookieHeader,
         locale,
       });
-      const html = EstimatePdfHtmlBuilder.build(estimate, view, diagramRenders, user.id, viewerRole ?? undefined, true, locale);
+      const html = EstimatePdfHtmlBuilder.build(estimate, view, diagramRenders, user.id, viewerRole ?? undefined, true, locale, user.parentDealerId);
       const page = await browser.newPage();
 
       // Esperamos el documento y sus recursos (incluido el logo por URL), sin

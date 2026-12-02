@@ -8,8 +8,9 @@ import { PaymentsService } from '@/payments/payments.service';
 import { CANCELED_ESTIMATE, assertEstimateLifecycleAccess, assertEstimateNotCanceled, assertNoEstimatePaymentHistory, hasEstimatePaymentHistory } from './estimate-lifecycle-policy';
 import { canDeleteEstimateInstallation } from './estimate-deletion-policy';
 import { type DealerEarningsSummary, validateSavedEarningsPlan } from '@/common/dealer-earnings';
-import { buildNetworkProfitBreakdown, type NetworkProfitBreakdown } from '@/common/network-profit-breakdown';
-import { buildMaterialEarningsReport, buildMaterialEarningsReportForRead, referralReportOrderInclude, referralReportMaterialRelations, type ReferralCostsSummary, type ReferralMaterialProfitsSummary } from '@/referrals/referral-report';
+import type { NetworkProfitBreakdown } from '@/common/network-profit-breakdown';
+import { buildDetailProfitReport } from '@/common/material-profit-presentation';
+import { buildMaterialEarningsReportForRead, referralReportOrderInclude, referralReportMaterialRelations, type ReferralCostsSummary, type ReferralMaterialProfitsSummary } from '@/referrals/referral-report';
 import { loadActiveEarningsPlan } from '@/earnings-plans/earnings-plan';
 import { canRefreshDraftEarningsPlan, refreshDraftEarningsPlan } from '@/earnings-plans/estimate-earnings-plan';
 import { ContractStorageService } from '@/contracts/contract-storage.service';
@@ -421,8 +422,7 @@ export class EstimatesService {
     const { customerCharges: _customerCharges, ...estimateResult } = estimate;
     return {
       ...estimateResult,
-      ...buildMaterialEarningsReport(estimate),
-      networkProfitBreakdown: buildNetworkProfitBreakdown(estimate),
+      ...await buildDetailProfitReport(tx, estimate),
       dealerNetwork: networkPresentation(estimate),
       installationJob: estimate.installationJob
         ? { id: estimate.installationJob.id, status: estimate.installationJob.status,
@@ -1026,8 +1026,7 @@ export class EstimatesService {
 
     return {
       ...(estimateResult as any),
-      ...buildMaterialEarningsReport(estimate),
-      networkProfitBreakdown: buildNetworkProfitBreakdown(estimate),
+      ...await buildDetailProfitReport(this.prisma, estimate),
       dealerNetwork: networkPresentation(estimate),
       paymentSchedule: await getPaymentSchedule(this.prisma, estimate.id),
       pieces,

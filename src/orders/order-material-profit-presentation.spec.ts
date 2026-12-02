@@ -1,6 +1,6 @@
 import { defaultPlan, planRows } from '@/payment-plans/payment-plan';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
-import { orderMaterialProfitPresentation } from './order-material-profit-presentation';
+import { dealerCompanyMaterialProfit, materialProfitPresentation } from '@/common/material-profit-presentation';
 
 const plans = ['REAL_PROFIT', 'EXPECTED_PROFIT', 'DEALER_MARKUP'] as const;
 function run(basis: typeof plans[number], options: { materialPaid?: boolean; processingPending?: boolean; markupSubdealer?: boolean } = {}) {
@@ -21,7 +21,7 @@ function run(basis: typeof plans[number], options: { materialPaid?: boolean; pro
   };
   const dollars = { amount: '74.54', status: 'CALCULATED' as const };
   const earnings = { ...dollars, planId: 1, planName: 'Saved plan', label: '', basis, percent: '50' };
-  const result = orderMaterialProfitPresentation({
+  const result = materialProfitPresentation({
     dealerEarnings: earnings,
     subdealerEarnings: { ...earnings, basis: options.markupSubdealer ? 'DEALER_MARKUP' : 'AVAILABLE_PROFIT' },
     materialProfits: {
@@ -66,5 +66,41 @@ describe('Order material profit presentation', () => {
     const pending = run('REAL_PROFIT', { materialPaid: true, processingPending: true });
     expect(pending.result.materialProfits?.materialProvisionalReason).toBe('PROCESSING_COST');
     expect(pending.result.dealerEarnings?.materialProvisionalReason).toBe('PROCESSING_COST');
+  });
+});
+
+describe('Company materials on a direct dealer sale', () => {
+  const plan = { version: 2, planId: 1, revision: 1, name: 'Sales', basis: 'REAL_PROFIT', percent: '25' };
+  const sale = {
+    idUser: 31, dealerModeSnapshot: 'INTERNAL', dealerEarningsPlanSnapshot: plan,
+    customerPriceT: '1000.00', priceT: '900.00', rateT: '850.00', materialProcessingCost: '20.00',
+    order: { saleSubtotal: '1000.00', rate: '850.00', rateReal: '900.00' },
+  };
+
+  it.each([['900.00', '60.00'], ['980.00', '0.00'], ['1000.00', '-15.00']])(
+    'uses the retained real profit for factory cost %s', (rateReal, companyShare) => {
+      const estimate = { ...sale, order: { ...sale.order, rateReal } };
+      expect(dealerCompanyMaterialProfit(estimate, 31, null)).toEqual({
+        material: { amount: companyShare, status: 'CALCULATED' }, materialProvisionalReason: null,
+      });
+    },
+  );
+
+  it('keeps missing real cost and unconfirmed fees pending', () => {
+    expect(dealerCompanyMaterialProfit({ ...sale, order: { ...sale.order, rateReal: null } }, 31, null)?.material)
+      .toEqual({ amount: null, status: 'PENDING_REAL_COST' });
+    expect(dealerCompanyMaterialProfit({ ...sale, materialProcessingCostPending: true }, 31, null)?.material)
+      .toEqual({ amount: null, status: 'PENDING_COST' });
+  });
+
+  it('requires the current root, the sale owner and valid real-profit terms on the sale', () => {
+    for (const terms of [null, { ...plan, revision: -1 }, { ...plan, percent: '0' },
+      { ...plan, basis: 'DEALER_MARKUP' }, { ...plan, basis: 'EXPECTED_PROFIT' }]) {
+      expect(dealerCompanyMaterialProfit({ ...sale, dealerEarningsPlanSnapshot: terms }, 31, null)).toBeUndefined();
+    }
+    expect(dealerCompanyMaterialProfit(sale, 32, null)).toBeUndefined();
+    expect(dealerCompanyMaterialProfit(sale, 31, 7)).toBeUndefined();
+    expect(dealerCompanyMaterialProfit(sale, 31)).toBeUndefined();
+    expect(dealerCompanyMaterialProfit({ ...sale, dealerModeSnapshot: 'EXTERNAL' }, 31, null)).toBeUndefined();
   });
 });

@@ -7,6 +7,7 @@ export type AuthUser = {
   lastName?: string;
   email?: string | null;
   sessionId?: string;
+  parentDealerId?: number | null;
 
   // ✅ siempre será objeto { name } en req.user (por JwtStrategy)
   role?: { name: RoleName };

@@ -13,6 +13,7 @@ import { Request } from "express";
 import { UpdateOrderDto } from "./dto/update-order.dto";
 import { Roles } from "@/auth/roles.decorator";
 import { AuthUser } from "@/auth/types/auth-user.type";
+import { PrivateProfitDetail } from "@/common/response-privacy.interceptor";
 import {
   CreateOrderExtraChargeDto,
   RespondOrderExtraChargeDto,
@@ -33,6 +34,7 @@ export class OrdersController {
   }
 
   @Get(":id")
+  @PrivateProfitDetail()
   findOne(@Param("id", ParseIntPipe) id: number, @Req() req: Request) {
     return this.ordersService.findOneForUser(id, req.user as AuthUser);
   }

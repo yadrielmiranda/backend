@@ -1,5 +1,5 @@
 import Decimal from 'decimal.js';
-import { networkMaterialProfit, networkSnapshot, type NetworkLevel } from '@/dealer-network/dealer-network';
+import { networkMaterialProfit, networkSnapshot, type NetworkLevel, type NetworkSnapshot } from '@/dealer-network/dealer-network';
 import { calculateEstimateDiscount } from '@/estimates/discounts/estimate-discount';
 import { buildEstimateCustomerChargeSummary } from '@/estimates/estimate-customer-charges.summary';
 import { buildEstimateInstallationSummary } from '@/estimates/reporting/estimate-installation-summary';
@@ -7,6 +7,7 @@ import { buildMaterialEarningsReport } from '@/referrals/referral-report';
 
 export type NetworkProfitStatus = 'CALCULATED' | 'PENDING_REAL_COST' | 'PENDING_COST' | 'PENDING_REVIEW';
 export type NetworkProfitAmount = { amount: string | null; status: NetworkProfitStatus };
+export type MaterialProvisionalReason = 'MATERIAL_BALANCE' | 'PROCESSING_COST' | 'MATERIAL_REVIEW';
 export type NetworkProfitBreakdown = {
   version: 1;
   members: Array<{
@@ -15,16 +16,46 @@ export type NetworkProfitBreakdown = {
     level: NetworkLevel;
     mode: 'INTERNAL' | 'EXTERNAL';
     material: NetworkProfitAmount;
+    materialProvisionalReason?: MaterialProvisionalReason;
     services: NetworkProfitAmount;
     total: NetworkProfitAmount;
   }>;
   company: {
+    material?: NetworkProfitAmount;
+    total?: NetworkProfitAmount;
+    materialProvisionalReason?: MaterialProvisionalReason | null;
     materialExpected: NetworkProfitAmount;
+    expectedMaterialProvisionalReason?: MaterialProvisionalReason;
     materialReal: NetworkProfitAmount;
     installation: NetworkProfitAmount;
     expectedTotal: NetworkProfitAmount;
   };
 };
+
+/** A dealer may see their own row and downstream participants on this sale. */
+export function dealerParticipantProfits(
+  breakdown: NetworkProfitBreakdown | null | undefined,
+  snapshot: NetworkSnapshot | null,
+  viewerId?: number,
+  viewerParentDealerId?: number | null,
+): NetworkProfitBreakdown['members'] | undefined {
+  if (!snapshot || breakdown?.version !== 1 || !Array.isArray(breakdown.members) || viewerId == null) return;
+  const viewerIndex = snapshot.nodes.findIndex(node => node.id === viewerId);
+  if (viewerIndex < 0) return;
+  const savedParentId = snapshot.nodes[viewerIndex - 1]?.id ?? null;
+  const visible = viewerParentDealerId === savedParentId ? snapshot.nodes.slice(viewerIndex) : [snapshot.nodes[viewerIndex]];
+  const visibleNodes = new Map(visible.map(node => [node.id, node]));
+  const amountForDealer = ({ amount, status }: NetworkProfitAmount) => ({ amount, status });
+  return breakdown.members.flatMap(row => {
+    const node = visibleNodes.get(row.userId);
+    if (!node) return [];
+    return [{
+      userId: node.id, username: node.username, level: node.level, mode: node.mode,
+      material: amountForDealer(row.material), services: amountForDealer(row.services), total: amountForDealer(row.total),
+      ...(row.materialProvisionalReason ? { materialProvisionalReason: row.materialProvisionalReason } : {}),
+    }];
+  });
+}
 
 function money(value: unknown, pending: NetworkProfitStatus = 'PENDING_REVIEW'): NetworkProfitAmount {
   if (value == null || value === '') return { amount: null, status: pending };
@@ -91,6 +122,8 @@ export function buildNetworkProfitBreakdown(estimate: any, order = estimate?.ord
     : members.find(member => member.material.amount == null)?.material.status ?? 'PENDING_REAL_COST';
   const materialExpected = money(profits?.authenticExpectedProfit, pendingMaterial);
   const materialReal = money(profits?.authenticRealProfit, pendingMaterial);
+  // Once the factory cost is known, an outstanding fee leaves the net amount pending.
+  const material = order?.rateReal != null ? materialReal : materialExpected;
   let installation = money('0');
   if (job) {
     const provider = quote?.providerCostSnapshot;
@@ -102,6 +135,7 @@ export function buildNetworkProfitBreakdown(estimate: any, order = estimate?.ord
     }
   }
   return { version: 1, members, company: {
+    material, total: sum(material, installation), materialProvisionalReason: null,
     materialExpected, materialReal, installation, expectedTotal: sum(materialExpected, installation),
   } };
 }

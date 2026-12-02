@@ -1,8 +1,8 @@
 import { canAccessOwner, companySalesTaxRate, descendantIds, networkPresentation } from '@/dealer-network/dealer-network';
 import { assertMaterialReadyForFactory } from '@/estimates/material-revisions/material-revision-policy';
 import { decimalAmount, hasRefundHistory, paidPrincipal, remainingRefundBalance } from '@/payments/payment-accounting';
-import { buildMaterialEarningsReport, buildMaterialEarningsReportForRead, referralReportMaterialRelations, referralReportOrderInclude } from '@/referrals/referral-report';
-import { orderMaterialProfitPresentation } from './order-material-profit-presentation';
+import { buildMaterialEarningsReportForRead, referralReportMaterialRelations, referralReportOrderInclude } from '@/referrals/referral-report';
+import { buildDetailProfitReport } from '@/common/material-profit-presentation';
 import { buildNetworkProfitBreakdown } from '@/common/network-profit-breakdown';
 import { assertScheduleMilestone, buildPaymentSchedule, getPaymentSchedule, withCurrentPaymentPlan } from '@/payment-plans/payment-schedule';
 // @/orders/orders.service.ts
@@ -179,7 +179,7 @@ export class OrdersService {
     });
 
     if (!order) throw new NotFoundException(`Order with ID #${id} not found.`);
-    return { ...order, ...buildMaterialEarningsReport(order.estimate, order), networkProfitBreakdown: buildNetworkProfitBreakdown(order.estimate, order), paymentSchedule: await getPaymentSchedule(this.prisma, order.idEst), estimate: withOrderEstimateSummary(order.estimate) };
+    return { ...order, ...await buildDetailProfitReport(this.prisma, { ...order.estimate, order }), paymentSchedule: await getPaymentSchedule(this.prisma, order.idEst), estimate: withOrderEstimateSummary(order.estimate) };
   }
 
   async findAllStatuses(): Promise<OrderStatus[]> {
@@ -775,13 +775,7 @@ export class OrdersService {
 
     const paymentSchedule = await getPaymentSchedule(this.prisma, order.idEst);
     const estimate = withOrderEstimateSummary(order.estimate);
-    const report = buildMaterialEarningsReport(order.estimate, order);
-    const breakdown = buildNetworkProfitBreakdown(order.estimate, order);
-    const earnings = report.materialProfits
-      ? orderMaterialProfitPresentation(
-        report, breakdown, await withCurrentPaymentPlan(this.prisma, { ...order.estimate, order }),
-      )
-      : { ...report, networkProfitBreakdown: breakdown };
+    const earnings = await buildDetailProfitReport(this.prisma, { ...order.estimate, order });
     if (roleName === 'admin' || roleName === 'operator') return { ...order, ...earnings, estimate, paymentSchedule };
 
     if (!await canAccessOwner(this.prisma, order.userId, user)) {
