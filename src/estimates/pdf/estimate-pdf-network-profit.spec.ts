@@ -1,5 +1,6 @@
 import puppeteer from 'puppeteer';
 import type { AuthUser } from '@/auth/types/auth-user.type';
+import type { NetworkSnapshot } from '@/dealer-network/dealer-network';
 import { buildNetworkProfitBreakdown, type NetworkProfitBreakdown } from '@/common/network-profit-breakdown';
 import type { EstimateWithRelations, PdfView } from '../estimates.service';
 import { EstimatePdfHtmlBuilder } from './estimate-pdf-html.builder';
@@ -62,10 +63,93 @@ function realProfitEstimate() {
   return estimate;
 }
 
+function materialEstimate() {
+  const estimate = estimateFixture();
+  estimate.user.parentDealerId = 2;
+  const network = estimate.dealerNetworkSnapshot as unknown as NetworkSnapshot;
+  Object.assign(network, { billingIndex: 1, billingAccountId: 2 });
+  Object.assign(network.nodes[0], { taxRate: '0.06' });
+  Object.assign(network.nodes[1], { mode: 'EXTERNAL', taxRate: '0' });
+  Object.assign(estimate, {
+    networkBillingPriceT: '1300.00', taxRate: '0.07', taxAmount: '105.00', totalPayable: '1605.00',
+    customerTaxRate: '0.07', customerTaxAmount: '119.00', customerTotalPayable: '1819.00',
+    customerChargesSummary: null,
+  });
+  return estimate;
+}
+
+const plainText = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+function materialRows(html: string) {
+  const table = html.match(/<table\b[^>]*>[\s\S]*?<\/table>/g)?.find(content =>
+    /Material pricing|Precios de los materiales/.test(content));
+  expect(table).toBeDefined();
+  return [...table!.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/g)].map(row =>
+    [...row[1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/g)].map(cell => plainText(cell[1])));
+}
+
 describe('Administrative PDF participant profit breakdown', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockBreakdown.mockReturnValue(breakdownFixture());
+  });
+
+  it.each([
+    { view: 'admin', role: 'admin', id: 99, parent: null, offset: 0 },
+    { view: 'dealer_internal', role: 'dealer', id: 1, parent: null, offset: 0 },
+    { view: 'dealer_internal', role: 'dealer', id: 2, parent: 1, offset: 1 },
+    { view: 'dealer_internal', role: 'dealer', id: 3, parent: 2, offset: 2 },
+  ] as const)('prices and taxes match each visible material column for $role $id in $view', ({ view, role, id, parent, offset }) => {
+    const html = EstimatePdfHtmlBuilder.build(materialEstimate(), view, {}, id, role, false, 'en', parent);
+    const labels = ['Dealer Grandparent dealer', 'Subdealer Parent subdealer', 'Distributor Owner distributor', 'Customer Sample Customer'].slice(offset);
+    if (role === 'dealer') labels[0] = 'Your Cost';
+    const amounts = ['$1,272.00', '$1,300.00', '$1,605.00', '$1,819.00'];
+    expect(materialRows(html)).toEqual([
+      ['Material pricing', ...labels],
+      ['Material subtotal', ...['$1,200.00', '$1,300.00', '$1,500.00', '$1,700.00'].slice(offset)],
+      ['Sales Tax', ...['$72.00 6.00%', '$0.00 0.00%', '$105.00 7.00%', '$119.00 7.00%'].slice(offset)],
+      ['Material total', ...amounts.slice(offset)],
+    ]);
+    const totals = plainText(html.split('class="project-total keep-together"')[1]).split('Profit by participant')[0];
+    expect(totals).toContain('Customer Project Total $1,819.00');
+    expect(totals).toContain(id === 3 ? 'Your Project Cost $1,605.00' : 'Project cost · Owner distributor $1,605.00');
+  });
+
+  it('localizes the private price table and distinguishes an unknown past tax rate from zero', () => {
+    const estimate = materialEstimate();
+    const network = estimate.dealerNetworkSnapshot as unknown as NetworkSnapshot;
+    delete network.nodes[0].taxRate;
+    const rows = materialRows(EstimatePdfHtmlBuilder.build(estimate, 'dealer_internal', {}, 1, 'dealer', false, 'es', null));
+    expect(rows[0][1]).toBe('Tu costo');
+    expect(rows[2][1]).not.toMatch(/0\.00|\$/);
+    expect(rows[2][2]).toBe('$0.00 0.00%');
+    expect(rows[3][1]).toBe(rows[2][1]);
+  });
+
+  it('identifies the stored owner cost for an assisting dealer outside the saved sale', () => {
+    const html = EstimatePdfHtmlBuilder.build(materialEstimate(), 'dealer_internal', {}, 88, 'dealer', false, 'en', null);
+    const rows = materialRows(html);
+    expect(rows[0]).toHaveLength(3);
+    expect(rows[0][1]).toContain('Owner distributor');
+    expect(rows[0].join(' ')).not.toMatch(/Your Cost|Grandparent dealer|Parent subdealer/);
+    expect(rows.at(-1)).toEqual(['Material total', '$1,605.00', '$1,819.00']);
+    const totals = plainText(html.split('class="project-total keep-together"')[1]);
+    expect(totals).toContain('Project cost · Owner distributor $1,605.00');
+    expect(totals).not.toContain('Your Project Cost');
+  });
+
+  it('prints promotions and additional material discounts in the applicable participant columns', () => {
+    const estimate = materialEstimate();
+    Object.assign(estimate, {
+      originalPriceT: '1600.00',
+      manualDiscount: { scope: 'MATERIAL', type: 'AMOUNT', value: '50', materialDiscountBasis: 'BEFORE_TAX' },
+    });
+    const rows = materialRows(EstimatePdfHtmlBuilder.build(estimate, 'admin', {}, 99, 'admin'));
+    const byLabel = Object.fromEntries(rows.map(([label, ...cells]) => [label, cells]));
+    const noDiscount = expect.stringMatching(/^(?:-|—|&mdash;)$/);
+    expect(byLabel['Promotion discount']).toEqual([noDiscount, noDiscount, '-$100.00', noDiscount]);
+    expect(byLabel['Additional discount']).toEqual([noDiscount, '-$50.00', noDiscount, noDiscount]);
+    expect(byLabel['Material subtotal']).toEqual(['$1,200.00', '$1,250.00', '$1,500.00', '$1,700.00']);
+    expect(byLabel['Material total']).toEqual(['$1,272.00', '$1,250.00', '$1,605.00', '$1,819.00']);
   });
 
   it('shows all saved participants separately and preserves the material financial summary', () => {
@@ -251,6 +335,28 @@ describe('Administrative PDF participant profit breakdown', () => {
     expect(html.includes('company-material-row')).toBe(parentDealerId === null);
   });
 
+  it.each(['admin', 'operator'] as const)('uses the distributor perspective in the private PDF only for the administrator (%s)', async role => {
+    const estimate = realProfitEstimate();
+    estimate.user.parentDealerId = 2;
+    const page = { setContent: jest.fn(), emulateMediaType: jest.fn(), evaluate: jest.fn(), pdf: jest.fn().mockResolvedValue(Buffer.from('pdf')) };
+    const browser = { newPage: jest.fn().mockResolvedValue(page), close: jest.fn() };
+    jest.mocked(puppeteer.launch).mockResolvedValue(browser as never);
+    await new EstimatePdfService().generateEstimatePdfBuffer({ estimate, user: { id: 99, role: { name: role } }, view: 'dealer_internal' });
+    const html = page.setContent.mock.calls[0][0] as string;
+    if (role === 'admin') {
+      const ownerHtml = EstimatePdfHtmlBuilder.build(estimate, 'dealer_internal', {}, 3, 'dealer', true, 'en', 2);
+      const previewRows = materialRows(html);
+      expect(previewRows[0]).toEqual(['Material pricing', 'Distributor Owner distributor', 'Customer Sample Customer']);
+      expect(materialRows(ownerHtml)[0][1]).toBe('Your Cost');
+      expect(previewRows.slice(1)).toEqual(materialRows(ownerHtml).slice(1));
+    } else {
+      expect(html).toBe(EstimatePdfHtmlBuilder.build(estimate, 'dealer_internal', {}, 99, 'operator', true, 'en'));
+    }
+    expect(html.includes('$211.25')).toBe(role === 'admin');
+    expect(html).not.toContain('Parent subdealer');
+    expect(html).not.toContain('company-material-row');
+  });
+
   it('preserves generic private pending labels and only includes an available material amount', () => {
     const estimate = estimateFixture();
     const report = breakdownFixture();
@@ -288,6 +394,15 @@ describe('Administrative PDF participant profit breakdown', () => {
     expect(html).not.toContain('Owner distributor');
     expect(html).not.toContain('$97.65');
     expect(mockBreakdown).not.toHaveBeenCalled();
+  });
+
+  it.each(['dealer_public', 'dealer_public_total'] as const)('keeps the entire %s document independent of private material columns', view => {
+    const estimate = materialEstimate();
+    const original = EstimatePdfHtmlBuilder.build(estimate, view, {}, 99, 'admin', true, 'en');
+    const network = estimate.dealerNetworkSnapshot as unknown as NetworkSnapshot;
+    Object.assign(network.nodes[0], { username: 'Private account', taxRate: '0.095' });
+    Object.assign(estimate, { networkRootPriceT: '743.21', networkSubdealerPriceT: '825.99' });
+    expect(EstimatePdfHtmlBuilder.build(estimate, view, {}, 1, 'dealer', true, 'en', null)).toBe(original);
   });
 
   it('preserves legacy earnings cards if there is no participant breakdown', () => {
@@ -329,7 +444,7 @@ describe('Administrative PDF participant profit breakdown', () => {
     const user: AuthUser = { id: 99, role: { name: role } };
     const service = new EstimatePdfService();
     await expect(service.generateEstimatePdfBuffer({ estimate, user, view: 'admin' })).resolves.toEqual(Buffer.from('pdf'));
-    expect(build).toHaveBeenCalledWith(estimate, 'admin', {}, 99, role, true, 'en', undefined);
+    expect(build.mock.calls[0].slice(0, 5)).toEqual([estimate, 'admin', {}, 99, role]);
     expect(page.pdf.mock.calls[0][0].footerTemplate).toContain('This estimate is issued by Distributor Example, an independent distributor.');
     expect(page.pdf.mock.calls[0][0].footerTemplate).toContain('href="http://www.authenticevolutionco.com"');
     const html = page.setContent.mock.calls[0][0] as string;

@@ -942,6 +942,7 @@ export class EstimatesService {
   // --- estimate (Get Single) ---
   async estimate(
     where: Prisma.EstimateWhereUniqueInput,
+    { refreshDraftPlan = true } = {},
   ): Promise<EstimateWithRelations | null> {
     const estimate = await this.prisma.estimate.findUnique({
       where,
@@ -993,7 +994,7 @@ export class EstimatesService {
 
     if (!estimate) return null;
 
-    if (canRefreshDraftEarningsPlan(estimate)) {
+    if (refreshDraftPlan && canRefreshDraftEarningsPlan(estimate)) {
       await this.prisma.$transaction(tx => refreshDraftEarningsPlan(tx, estimate));
     }
 
@@ -1082,8 +1083,8 @@ export class EstimatesService {
     });
   }
 
-  async findOneForUser(id: number, user: AuthUser) {
-    const estimate = await this.estimate({ id });
+  async findOneForUser(id: number, user: AuthUser, options?: { refreshDraftPlan: boolean }) {
+    const estimate = await this.estimate({ id }, options);
     if (!estimate)
       throw new NotFoundException(`Estimate with ID #${id} not found.`);
 

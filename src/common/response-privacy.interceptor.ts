@@ -2,17 +2,20 @@ import { CallHandler, ExecutionContext, Injectable, NestInterceptor, SetMetadata
 import { map } from 'rxjs/operators';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { networkSnapshot, networkPresentation, networkMaterialProfit } from '@/dealer-network/dealer-network';
+import { materialPricingColumns } from '@/dealer-network/material-pricing';
 import { presentInstallationPricing } from '@/installation/installation-pricing.interceptor';
 import { networkAccessBlocked, networkSalesBlocked, hasExistingBusiness } from '@/dealer-network/network-access';
 import { dealerParticipantProfits } from './network-profit-breakdown';
 import { dealerCompanyMaterialProfit } from './material-profit-presentation';
+import { dealerReportViewer } from '@/estimates/reporting/dealer-report-viewer';
 
 // The discount response forwards an already filtered network through the global interceptor.
 // This server-only marker preserves its rows for the same viewer on that second pass.
 const participantProfitViewer = Symbol('participantProfitViewer');
 const companyProfitViewer = Symbol('companyProfitViewer');
+const materialPricingViewer = Symbol('materialPricingViewer');
 const privateProfitDetail = Symbol('privateProfitDetail');
-export const PrivateProfitDetail = () => SetMetadata(privateProfitDetail, true);
+export const PrivateProfitDetail = (mode: true | 'estimateOwner' = true) => SetMetadata(privateProfitDetail, mode);
 
 const credentials = new Set([
   'password', 'passwordHash', 'refreshTokenHash', 'passwordResetTokens',
@@ -26,6 +29,7 @@ const referralAdministration = new Set([
 const paymentPlanAdministration = new Set([
   'materialOnlyUpfront', 'materialOnlyUpfrontApplied',
 ]);
+const orderBillingFields = new Set(['amount', 'price', 'saleSubtotal', 'payment', 'paymentId']);
 const installationAdministration = new Set([
   'earningsReview',
   'networkProfitBreakdown',
@@ -65,7 +69,7 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 // Se aplica al límite HTTP, nunca a los objetos usados para calcular o guardar importes.
-export function presentApiResponse(value: unknown, user?: AuthUser, includeCompanyShare = false): any {
+export function presentApiResponse(value: unknown, user?: AuthUser, privateDetail = false): any {
   const staff = user?.role?.name === 'admin' || user?.role?.name === 'operator';
   const dealer = user?.role?.name === 'dealer';
   const technician = user?.role?.name === 'technician';
@@ -111,6 +115,10 @@ export function presentApiResponse(value: unknown, user?: AuthUser, includeCompa
           paidAt: payment.paidAt, stripeSessionId: payment.stripeSessionId,
           refundReviewPending: payment.refundReviewPending,
         })) : source.payments;
+        if (record(source.order)) {
+          // The estimate links to the order. Its purchase price and first payment belong to the billing account.
+          source.order = Object.fromEntries(Object.entries(source.order).filter(([key]) => !orderBillingFields.has(key)));
+        }
         if (source.estimate) {
           source.amount = estimate.totalPayable;
           source.price = estimate.priceT;
@@ -142,7 +150,7 @@ export function presentApiResponse(value: unknown, user?: AuthUser, includeCompa
         (staff || field !== 'doorDesignSnapshot' || key !== 'unitPrice') &&
         (staff || dealer || key !== 'internalNote') &&
         (key !== 'participantProfits' || (dealer && field === 'dealerNetwork')) &&
-        key !== 'dealerCompanyMaterialProfit' &&
+        key !== 'dealerCompanyMaterialProfit' && key !== 'materialPricing' &&
         key !== 'noteAttachments' && // Private file metadata is served only by the estimate-scoped attachment routes.
         (user?.role?.name === 'admin' || !installationAdministration.has(key)) &&
         (user?.role?.name === 'admin' || (key !== 'coverageSnapshot' && key !== 'estimatedMinutes' && key !== 'timeSnapshot')) &&
@@ -155,7 +163,22 @@ export function presentApiResponse(value: unknown, user?: AuthUser, includeCompa
     return output;
   };
   const output = visit(source);
-  if (includeCompanyShare && dealer && Number.isInteger(user.id) && user.parentDealerId === null && record(value)) {
+  if (privateDetail && record(value) && Number.isInteger(user?.id) && (user.role.name === 'admin' || dealer)) {
+    if ('idUser' in value) {
+      const columns = materialPricingColumns(value, user);
+      if (columns) {
+        Object.defineProperty(columns, materialPricingViewer, { value: { id: user.id, role: user.role.name, parentDealerId: user.parentDealerId } });
+        output.materialPricing = columns;
+      }
+    } else if (Array.isArray(value.materialPricing)) {
+      // The discount controller already projected these columns for this viewer.
+      const viewer = value.materialPricing[materialPricingViewer];
+      if (viewer?.id === user.id && viewer.role === user.role.name && viewer.parentDealerId === user.parentDealerId) {
+        output.materialPricing = value.materialPricing;
+      }
+    }
+  }
+  if (privateDetail && dealer && Number.isInteger(user.id) && user.parentDealerId === null && record(value)) {
     const raw = record(value.estimate) && 'idEst' in value
       ? { ...value.estimate, order: value, materialProfits: value.materialProfits,
           referralCosts: value.referralCosts, networkProfitBreakdown: value.networkProfitBreakdown }
@@ -178,8 +201,11 @@ export function presentApiResponse(value: unknown, user?: AuthUser, includeCompa
 export class ResponsePrivacyInterceptor implements NestInterceptor {
   intercept(context: ExecutionContext, next: CallHandler) {
     if (context.getType() !== 'http') return next.handle();
-    const user = context.switchToHttp().getRequest<{ user?: AuthUser }>().user;
-    const includeCompanyShare = Reflect.getMetadata(privateProfitDetail, context.getHandler()) === true;
-    return next.handle().pipe(map((value) => presentApiResponse(value, user, includeCompanyShare)));
+    const { user } = context.switchToHttp().getRequest<{ user?: AuthUser }>();
+    const detailMode = Reflect.getMetadata(privateProfitDetail, context.getHandler());
+    return next.handle().pipe(map((value) => {
+      const viewer = detailMode === 'estimateOwner' ? dealerReportViewer(value, user) : user;
+      return presentApiResponse(value, viewer, detailMode === true || detailMode === 'estimateOwner');
+    }));
   }
 }

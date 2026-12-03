@@ -30,6 +30,7 @@ import { UpdatePieceMarkDto } from './dto/update-piece-mark.dto';
 
 import { CreatePieceDto } from '@/pieces/dto/create-piece.dto';
 import { JwtAuthGuard } from '@/auth/guards/auth/auth.guard';
+import { Roles } from '@/auth/roles.decorator';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { EstimatePublicShareService } from './public-share/estimate-public-share.service';
 import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
@@ -71,6 +72,7 @@ export class EstimatesController {
       dealerEarnings: estimate.dealerEarnings ?? null,
       ...(estimate.networkProfitBreakdown ? { networkProfitBreakdown: estimate.networkProfitBreakdown } : {}),
       ...(estimate.dealerCompanyMaterialProfit ? { dealerCompanyMaterialProfit: estimate.dealerCompanyMaterialProfit } : {}),
+      ...(estimate.materialPricing ? { materialPricing: estimate.materialPricing } : {}),
       paymentSchedule: estimate.paymentSchedule ?? null,
     };
   }
@@ -571,6 +573,13 @@ export class EstimatesController {
       chargeId,
       req.user as AuthUser,
     );
+  }
+
+  @Get(':id/owner-report')
+  @Roles('admin')
+  @PrivateProfitDetail('estimateOwner')
+  ownerReport(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
+    return this.estimatesService.findOneForUser(id, req.user as AuthUser, { refreshDraftPlan: false });
   }
 
   @Get(':id')

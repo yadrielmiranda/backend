@@ -78,6 +78,36 @@ const member = (report: NonNullable<ReturnType<typeof buildNetworkProfitBreakdow
   report.members.find(row => row.userId === id)!;
 
 describe('Administrator network profit breakdown', () => {
+  it('shows the distributor owner\'s private report to the administrator including their own prices and billing permissions', async () => {
+    const estimate = fixture('INTERNAL', 'EXTERNAL');
+    estimate.networkProfitBreakdown = buildNetworkProfitBreakdown(estimate);
+    estimate.paymentSchedule = { remainingBalance: '1391.00' };
+    estimate.dealerEarnings = { status: 'PENDING_REAL_COST' };
+    const owner = { ...actor('dealer', estimate.idUser), parentDealerId: estimate.user.parentDealerId };
+    const expected = await httpResponse(EstimatesController.prototype.findOne, owner, estimate);
+    const preview = await httpResponse(EstimatesController.prototype.ownerReport, actor('admin'), estimate);
+    expect(preview).toEqual(expected);
+    expect(preview.materialPricing.map(column => column.level)).toEqual(['DISTRIBUTOR', 'CUSTOMER']);
+    expect(preview.dealerNetwork.participantProfits.map(row => row.userId)).toEqual([owner.id]);
+    expect(preview.paymentSchedule).toBeNull();
+    expect(preview.dealerEarnings).toBeNull();
+    expect(preview.dealerCompanyMaterialProfit).toBeUndefined();
+  });
+
+  it('never promotes a non-admin to the owner perspective during response projection', async () => {
+    const estimate = fixture('INTERNAL', 'EXTERNAL');
+    const payer = { ...actor('dealer', 12), parentDealerId: 11 };
+    estimate.paymentSchedule = { remainingBalance: '1391.00' };
+    const result = await httpResponse(EstimatesController.prototype.ownerReport, payer, estimate);
+    expect(result).toEqual(await httpResponse(EstimatesController.prototype.findOne, payer, estimate));
+    expect(result.materialPricing.map(column => column.level)).toEqual(['SUBDEALER', 'DISTRIBUTOR', 'CUSTOMER']);
+    expect(result.paymentSchedule).toEqual(estimate.paymentSchedule);
+    const operator = actor('operator');
+    const operatorView = await httpResponse(EstimatesController.prototype.ownerReport, operator, estimate);
+    expect(operatorView).toEqual(await httpResponse(EstimatesController.prototype.findOne, operator, estimate));
+    expect(operatorView.dealerCompanyMaterialProfit).toBeUndefined();
+  });
+
   it('marks the real-profit share on estimate details through the last material installment and its fee confirmation', async () => {
     const estimate = fixture('INTERNAL', 'EXTERNAL', 2);
     estimate.dealerNetworkSnapshot.earningsPlan.basis = 'REAL_PROFIT';

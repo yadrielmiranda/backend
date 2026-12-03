@@ -289,6 +289,44 @@ describe('Network reports and derived API views', () => {
     expect(refresh.dealerEarnings).toBeNull();
   });
 
+  it('scopes converted orders to each participant in estimate and order responses', async () => {
+    const { estimate } = await estimateFixture('INTERNAL', 'EXTERNAL');
+    const billedSubtotal = estimate.networkBillingPriceT.toFixed(2);
+    const installment = '695.50';
+    const payment = { id: 91, type: 'INSTALLMENT', sequence: 1, status: 'PAID', baseAmount: installment };
+    const order = { id: 25, idEst: estimate.id, number: 'ORD-1025', status: { name: 'Pending' },
+      amount: installment, price: billedSubtotal, saleSubtotal: billedSubtotal, paymentId: payment.id, payment };
+    const convertedEstimate = { ...estimate, order, payments: [payment] };
+    const directOrder = { ...order, estimate: { ...estimate, payments: [payment] } };
+    const distributor = actor(3);
+
+    const detail = presentApiResponse(convertedEstimate, distributor);
+    const [listed] = presentApiResponse([convertedEstimate], distributor);
+    const direct = presentApiResponse(directOrder, distributor);
+    for (const result of [detail, listed, direct]) {
+      expect(JSON.stringify(result)).not.toContain(billedSubtotal);
+      expect(JSON.stringify(result)).not.toContain(installment);
+    }
+    for (const result of [detail, listed]) {
+      expect(result).toMatchObject({ priceT: estimate.priceT, totalPayable: estimate.totalPayable,
+        order: { id: order.id, number: order.number, status: order.status },
+        payments: [{ id: payment.id, status: 'PAID' }] });
+      for (const field of ['amount', 'price', 'saleSubtotal', 'paymentId', 'payment']) {
+        expect(result.order).not.toHaveProperty(field);
+      }
+    }
+    expect(direct).toMatchObject({ amount: estimate.totalPayable, price: estimate.priceT, saleSubtotal: estimate.priceT });
+
+    for (const viewer of [actor(2), actor(1), actor(99, 'admin'), actor(98, 'operator')]) {
+      expect(presentApiResponse(convertedEstimate, viewer)).toMatchObject({ order, payments: [payment] });
+      expect(presentApiResponse(directOrder, viewer)).toMatchObject(order);
+    }
+    const idOnly = { id: order.id };
+    expect(presentApiResponse({ ...estimate, order: idOnly }, distributor).order).toEqual(idOnly);
+    expect(presentApiResponse(estimate, distributor).order).toBeNull();
+    expect(presentApiResponse({ ...convertedEstimate, dealerNetworkSnapshot: null }, distributor).order).toMatchObject(order);
+  });
+
   it.each([
     ['MARKUP', '100', '150.00', '200.00'],
     ['AVAILABLE_PROFIT', '50', '125.00', '125.00'],

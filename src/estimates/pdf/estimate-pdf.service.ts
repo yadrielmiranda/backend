@@ -4,6 +4,7 @@ import puppeteer from 'puppeteer';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import type { EstimateWithRelations, PdfView } from '../estimates.service';
 import { EstimatePdfHtmlBuilder } from './estimate-pdf-html.builder';
+import { dealerReportViewer } from '../reporting/dealer-report-viewer';
 
 @Injectable()
 export class EstimatePdfService {
@@ -49,6 +50,7 @@ export class EstimatePdfService {
     const viewerRole = user.role?.name ?? null;
 
     this.assertPdfViewAllowed(view, viewerRole);
+    const reportViewer = view === 'dealer_internal' ? dealerReportViewer(estimate, user) : user;
 
     const browser = await puppeteer.launch({
       headless: 'shell',
@@ -66,7 +68,10 @@ export class EstimatePdfService {
         cookieHeader,
         locale,
       });
-      const html = EstimatePdfHtmlBuilder.build(estimate, view, diagramRenders, user.id, viewerRole ?? undefined, true, locale, user.parentDealerId);
+      const html = EstimatePdfHtmlBuilder.build(
+        estimate, view, diagramRenders, reportViewer.id, reportViewer.role?.name, true, locale, reportViewer.parentDealerId,
+        viewerRole === 'dealer',
+      );
       const page = await browser.newPage();
 
       // Esperamos el documento y sus recursos (incluido el logo por URL), sin

@@ -119,7 +119,8 @@ describe('Estimate financial refresh', () => {
       {} as any,
       {} as any,
     );
-    expect(await controller.getDiscount(1, { user: { id: 7 } } as any)).toEqual(
+    const request = { user: { id: 7, role: { name: 'client' } } };
+    expect(await controller.getDiscount(1, request as any)).toEqual(
       {
         config: null,
         summary: null,

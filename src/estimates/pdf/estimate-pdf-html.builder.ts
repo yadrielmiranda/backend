@@ -4,6 +4,7 @@ import { matchingPieceDesignSnapshot, pieceFrameColorName } from '@/pieces/piece
 import { pieceHasSolidGarageDesign } from '@/pieces/piece-design';
 import { publicDoorDesignContent } from '@/door-designs/door-design-presentation';
 import { networkSnapshot, networkMaterialProfit, billingEstimate } from '@/dealer-network/dealer-network';
+import { materialPricingColumns, type MaterialPricingColumn } from '@/dealer-network/material-pricing';
 import { calculateEstimateDiscount, estimateDiscountConfig } from '../discounts/estimate-discount';
 import type { Branding } from '@prisma/client';
 import { buildDealerEarningsReport } from '@/common/dealer-earnings';
@@ -427,6 +428,39 @@ const summaryRow = (
   </div>
 `;
 
+const materialLevelLabels = { DEALER: 'Dealer', SUBDEALER: 'Subdealer', DISTRIBUTOR: 'Distributor', CUSTOMER: 'Customer' } as const;
+
+function participantMaterialSummary(columns: MaterialPricingColumn[], showYourCost: boolean, t: EstimatePdfText) {
+  const money = (value?: string | null) => value == null ? t('Not recorded') : formatMoney(value);
+  const headers = columns.map(column => {
+    const personal = showYourCost && column.isYourCost;
+    const label = personal ? t('Your Cost') : t(materialLevelLabels[column.level]);
+    const name = !personal && column.name ? `<small style="text-transform:none;overflow-wrap:anywhere">${escapeHtml(column.name)}</small>` : '';
+    return `<th scope="col" class="right">${label}${name}</th>`;
+  }).join('');
+  const row = (label: string, cell: (column: MaterialPricingColumn) => string, className = '') =>
+    `<tr${className ? ` class="${className}"` : ''}><td>${label}</td>${columns.map(column => `<td class="right">${cell(column)}</td>`).join('')}</tr>`;
+  const rows: string[] = [];
+  if (columns.some(column => Number(column.promotionDiscount) > 0)) {
+    rows.push(row(t('Before promotion'), column => column.beforePromotion != null
+      ? originalPrice(Number(column.beforePromotion)) : money(column.beforeDiscount ?? column.subtotal)));
+    rows.push(row(t('Promotion discount'), column => column.promotionDiscount == null
+      ? '&mdash;' : '-' + money(column.promotionDiscount), 'promotion-discount'));
+  }
+  if (columns.some(column => Number(column.discount) > 0)) {
+    rows.push(row(t('Before additional discount'), column => column.beforeDiscount != null
+      ? originalPrice(Number(column.beforeDiscount)) : money(column.subtotal)));
+    rows.push(row(t('Additional discount'), column => column.discount == null ? '&mdash;' : '-' + money(column.discount)));
+  }
+  rows.push(row(t('Material subtotal'), column => money(column.subtotal)));
+  rows.push(row(t('Sales Tax'), column => money(column.taxAmount) +
+    (column.taxRate == null ? '' : `<small>${(Number(column.taxRate) * 100).toFixed(2)}%</small>`)));
+  rows.push(row(t('Material total'), column => money(column.total), 'table-total'));
+  return `<div class="card keep-together"><table class="comparison-table" aria-label="${t('Material pricing')}">
+    <thead><tr><th scope="col">${t('Material pricing')}</th>${headers}</tr></thead>
+    <tbody>${rows.join('')}</tbody></table></div>`;
+}
+
 export class EstimatePdfHtmlBuilder {
   static buildFooterTemplate(
     estimate: EstimateWithRelations,
@@ -484,6 +518,7 @@ export class EstimatePdfHtmlBuilder {
     showExternalDealerPresentation = false,
     locale: EstimatePdfLocale = 'en',
     viewerParentDealerId?: number | null,
+    showYourCost = viewerRole === 'dealer',
   ): string {
     const t = estimatePdfText(locale);
     const reportKind = reportKindFor(view);
@@ -503,8 +538,15 @@ export class EstimatePdfHtmlBuilder {
     const network = networkSnapshot(estimate);
     const adminParticipantReport = reportKind === 'admin' && viewerRole === 'admin';
     const privateDealerReport = view === 'dealer_internal' && viewerRole === 'dealer';
+    const pricingColumns = comparisonView && viewerId != null && (adminParticipantReport || privateDealerReport)
+      ? materialPricingColumns(estimate, {
+          id: viewerId, role: { name: adminParticipantReport ? 'admin' : 'dealer' }, parentDealerId: viewerParentDealerId,
+        }) : undefined;
     const dealerNetworkReport = privateDealerReport && Boolean(network);
     const viewerInSnapshot = network?.nodes.some(node => node.id === viewerId);
+    // An assisting dealer added after the sale has no purchase price in its saved chain.
+    const savedOwner = network?.nodes.at(-1);
+    const fallbackOwner = dealerNetworkReport && !viewerInSnapshot ? savedOwner : undefined;
     const breakdown = adminParticipantReport || (dealerNetworkReport && viewerInSnapshot)
       ? estimate.networkProfitBreakdown ?? buildNetworkProfitBreakdown(estimate) : null;
     const privateMembers = dealerNetworkReport && viewerInSnapshot
@@ -765,13 +807,17 @@ export class EstimatePdfHtmlBuilder {
           .join('')
       : `<div class="empty">${t('No products included.')}</div>`;
 
-    const materialSummary = comparisonView
+    const materialSummary = pricingColumns?.length
+      ? participantMaterialSummary(pricingColumns, showYourCost, t)
+      : comparisonView
       ? `
         <div class="card keep-together">
           <table class="comparison-table">
             <thead><tr>
               <th>${t('Material pricing')}</th>
-              <th class="right">${reportKind === 'admin' ? t('Dealer Price') : t('Your Cost')}</th>
+              <th class="right">${fallbackOwner
+                ? t(materialLevelLabels[fallbackOwner.level]) + `<small style="text-transform:none">${escapeHtml(fallbackOwner.username)}</small>`
+                : reportKind === 'admin' ? t('Dealer Price') : t('Your Cost')}</th>
               <th class="right">${t('Customer Price')}</th>
             </tr></thead>
             <tbody>
@@ -989,11 +1035,21 @@ export class EstimatePdfHtmlBuilder {
       ${(!customerCharges || comparisonView) && cityFeePending ? `<p class="notice warning">${t('Final total is pending the City Fee.')}</p>` : ''}
       ${!customerCharges && preliminaryInstallation && !installationAmountPending ? `<p class="notice">${t('Installation is proposed and is not yet confirmed.')}</p>` : ''}
       ${customerCharges?.customerTotalIncomplete && customerFacing ? `<p class="notice warning">${t('Customer service pricing is incomplete.')}</p>` : ''}`;
+    const ownerLevel = savedOwner?.level;
+    const projectCostColumn = pricingColumns?.find(column => ownerLevel ? column.level === ownerLevel : column.level !== 'CUSTOMER')
+      ?? pricingColumns?.find(column => column.isYourCost);
+    const costAccount = projectCostColumn && !projectCostColumn.isYourCost
+      ? projectCostColumn.name || t(materialLevelLabels[projectCostColumn.level])
+      : fallbackOwner?.username || (fallbackOwner && t(materialLevelLabels[fallbackOwner.level]));
+    const projectCostLabel = costAccount ? `${t('Project cost')} · ${costAccount}` : t('Your Project Cost');
+    const projectCostValue = projectCostColumn
+      ? projectCostColumn.total == null ? t('Pending') : formatMoney(roundMoney(Number(projectCostColumn.total) + internalCharges))
+      : formatMoney(internalProjectTotal);
     const projectTotalHtml = comparisonView
       ? `
         <div class="project-total keep-together">
           ${summaryRow(t('Customer Project Total'), formatMoney(customerProjectTotal), { strong: true })}
-          ${summaryRow(t('Your Project Cost'), formatMoney(internalProjectTotal), { strong: true })}
+          ${summaryRow(projectCostLabel, projectCostValue, { strong: true })}
           ${notices}
         </div>`
       : `
@@ -1128,7 +1184,7 @@ export class EstimatePdfHtmlBuilder {
           </div>`
         : '';
     const summaryGridClass =
-      !installationSummaryHtml
+      !installationSummaryHtml || (pricingColumns?.length ?? 0) > 2
         ? 'summary-grid single-column'
         : 'summary-grid';
     const manualDiscountHtml = (() => {
