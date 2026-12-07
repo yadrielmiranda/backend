@@ -37,12 +37,38 @@ type NormalizedRule = {
   costoC: Prisma.Decimal;
 };
 
+type RuleResponse<T extends NormalizedRule> = Omit<T, "costoA" | "costoB" | "costoC"> & {
+  costoA: string;
+  costoB: string;
+  costoC: string;
+};
+
 @Injectable()
 export class PricingRangesService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly logs: LogsService,
   ) { }
+
+  private toRuleResponse<T extends NormalizedRule>(rule: T): RuleResponse<T> {
+    // Decimal JSON serialization uses exponent notation for tiny coefficients.
+    // The editor accepts plain decimal strings; keep every stored digit.
+    return {
+      ...rule,
+      costoA: rule.costoA.toFixed(),
+      costoB: rule.costoB.toFixed(),
+      costoC: rule.costoC.toFixed(),
+    };
+  }
+
+  private toResponse<T extends { rules: NormalizedRule[] }>(
+    range: T,
+  ): Omit<T, "rules"> & { rules: RuleResponse<T["rules"][number]>[] } {
+    return {
+      ...range,
+      rules: range.rules.map((rule) => this.toRuleResponse(rule)),
+    };
+  }
 
   private async validateTarget(
     idSystem: number,
@@ -741,7 +767,7 @@ export class PricingRangesService {
       },
     });
 
-    return savedFull ?? saved;
+    return this.toRuleResponse(savedFull ?? saved);
   }
 
   async removeRule(rangeId: number, idCrystal: number, actor: AuthUser) {
@@ -812,7 +838,7 @@ export class PricingRangesService {
   }
 
   async findAll(query: FindPricingRangesQueryDto = {}) {
-    return this.prisma.pricingRange.findMany({
+    const ranges = await this.prisma.pricingRange.findMany({
       where: {
         ...(query.idSystem !== undefined ? { idSystem: query.idSystem } : {}),
         ...(query.idConfig !== undefined ? { idConfig: query.idConfig } : {}),
@@ -840,10 +866,12 @@ export class PricingRangesService {
         { id: "asc" },
       ],
     });
+
+    return ranges.map((range) => this.toResponse(range));
   }
 
   async findOne(id: number) {
-    return this.findOneOrThrow(id);
+    return this.toResponse(await this.findOneOrThrow(id));
   }
 
   async create(dto: CreatePricingRangeDto, actor: AuthUser) {
@@ -910,7 +938,7 @@ export class PricingRangesService {
         },
       });
 
-      return createdFull;
+      return this.toResponse(createdFull);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -1094,7 +1122,7 @@ export class PricingRangesService {
         },
       });
 
-      return after;
+      return this.toResponse(after);
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
