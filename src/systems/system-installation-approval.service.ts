@@ -8,7 +8,10 @@ import {
 } from './installation-approval';
 
 export const INSTALLATION_APPROVAL_CATALOG_URL = 'https://authentic-aprobaciones-eco-novo.anthony08540.chatgpt.site/downloads/catalogo.json';
-export const INSTALLATION_APPROVAL_MAX_BYTES = 1024 * 1024;
+export const INSTALLATION_APPROVAL_MAX_BYTES = 5 * 1024 * 1024;
+export const INSTALLATION_APPROVAL_CATALOG_TTL_MS = 15 * 60 * 1000;
+export const INSTALLATION_APPROVAL_CATALOG_MAX_AGE_MS = 60 * 60 * 1000;
+export const INSTALLATION_APPROVAL_CATALOG_RETRY_MS = 60 * 1000;
 export const PRODUCT_APPROVAL_MAX_SYSTEMS = 100;
 const unavailable = 'Installation documents are temporarily unavailable. Please try again.';
 const systemIdentitySelect = {
@@ -31,6 +34,10 @@ export function parseApprovalSystemIds(value: unknown): number[] {
 
 @Injectable()
 export class SystemInstallationApprovalService {
+  private catalog?: { records: InstallationApprovalRecord[]; loadedAt: number };
+  private catalogInFlight?: Promise<InstallationApprovalRecord[]>;
+  private retryAt = 0;
+
   constructor(private readonly prisma: PrismaService, private readonly http: HttpService) {}
 
   async find(systemId: number): Promise<InstallationApprovalResult> {
@@ -71,9 +78,17 @@ export class SystemInstallationApprovalService {
     }) };
   }
 
-  private async loadCatalog(): Promise<InstallationApprovalRecord[]> {
-    // No catalog is saved or cached. A batch shares exactly one fresh bounded
-    // GET within that request, and subsequent requests fetch it again.
+  private loadCatalog(): Promise<InstallationApprovalRecord[]> {
+    const now = Date.now();
+    if (this.catalog && now - this.catalog.loadedAt < INSTALLATION_APPROVAL_CATALOG_MAX_AGE_MS &&
+      (now - this.catalog.loadedAt < INSTALLATION_APPROVAL_CATALOG_TTL_MS || now < this.retryAt)) {
+      return Promise.resolve(this.catalog.records);
+    }
+    // Share a single refresh across requests to either endpoint in this process.
+    return this.catalogInFlight ??= this.refreshCatalog().finally(() => { this.catalogInFlight = undefined; });
+  }
+
+  private async refreshCatalog(): Promise<InstallationApprovalRecord[]> {
     try {
       const response = await firstValueFrom(this.http.get<string>(INSTALLATION_APPROVAL_CATALOG_URL, {
         timeout: 8000,
@@ -89,8 +104,17 @@ export class SystemInstallationApprovalService {
         typeof response.data !== 'string' || Buffer.byteLength(response.data, 'utf8') > INSTALLATION_APPROVAL_MAX_BYTES) {
         throw new Error('Invalid catalog response.');
       }
-      return parseInstallationApprovalCatalog(JSON.parse(response.data));
+      const records = parseInstallationApprovalCatalog(JSON.parse(response.data));
+      this.catalog = { records, loadedAt: Date.now() };
+      this.retryAt = 0;
+      return records;
     } catch {
+      const now = Date.now();
+      if (this.catalog && now - this.catalog.loadedAt < INSTALLATION_APPROVAL_CATALOG_MAX_AGE_MS) {
+        this.retryAt = now + INSTALLATION_APPROVAL_CATALOG_RETRY_MS;
+        return this.catalog.records;
+      }
+      this.catalog = undefined;
       throw new ServiceUnavailableException(unavailable);
     }
   }

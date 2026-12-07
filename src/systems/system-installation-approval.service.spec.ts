@@ -2,7 +2,8 @@ import { BadRequestException, NotFoundException, ServiceUnavailableException } f
 import { of, throwError } from 'rxjs';
 import {
   INSTALLATION_APPROVAL_CATALOG_URL, INSTALLATION_APPROVAL_MAX_BYTES, SystemInstallationApprovalService,
-  parseApprovalSystemIds,
+  INSTALLATION_APPROVAL_CATALOG_TTL_MS, INSTALLATION_APPROVAL_CATALOG_MAX_AGE_MS,
+  INSTALLATION_APPROVAL_CATALOG_RETRY_MS, parseApprovalSystemIds,
 } from './system-installation-approval.service';
 import { INSTALLATION_APPROVAL_CATALOG_SCHEMA } from './installation-approval';
 
@@ -27,9 +28,12 @@ function fixture() {
   return { prisma, http, response, service: new SystemInstallationApprovalService(prisma as any, http as any) };
 }
 
+afterEach(() => jest.restoreAllMocks());
+
 describe('SystemInstallationApprovalService', () => {
-  it('loads only the selected system identity and performs a bounded, uncached GET each time', async () => {
+  it('reuses one bounded download and replaces it after expiry', async () => {
     const f = fixture();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(0);
     await expect(f.service.find(36)).resolves.toEqual({
       status: 'available', url: catalog.approvals[0].installationUrl, approvalId: 'APPROVAL-A', variant: 'LMI',
     });
@@ -43,9 +47,12 @@ describe('SystemInstallationApprovalService', () => {
       maxRedirects: 0, responseType: 'text', headers: { Accept: 'application/json', 'Cache-Control': 'no-cache, no-store' },
     }));
     f.http.get.mockReturnValueOnce(of({ ...f.response, data: JSON.stringify({ ...catalog, approvals: [] }) }));
+    await expect(f.service.find(36)).resolves.toHaveProperty('status', 'available');
+    expect(f.http.get).toHaveBeenCalledTimes(1);
+    now.mockReturnValue(INSTALLATION_APPROVAL_CATALOG_TTL_MS);
     await expect(f.service.find(36)).resolves.toEqual({ status: 'not_found' });
     expect(f.http.get).toHaveBeenCalledTimes(2);
-    expect(f.prisma.system.findUnique).toHaveBeenCalledTimes(2);
+    expect(f.prisma.system.findUnique).toHaveBeenCalledTimes(3);
   });
 
   it('does not call upstream for a nonexistent or invalid system', async () => {
@@ -70,14 +77,32 @@ describe('SystemInstallationApprovalService', () => {
     expect(error).toBeInstanceOf(ServiceUnavailableException);
     expect(error.message).toBe('Installation documents are temporarily unavailable. Please try again.');
   });
-  it('does not reuse a successful response after a later upstream timeout', async () => {
+  it('shares one download across simultaneous requests and accepts a catalog over 3 MiB', async () => {
     const f = fixture();
+    expect(INSTALLATION_APPROVAL_MAX_BYTES).toBe(5 * 1024 * 1024);
+    f.http.get.mockReturnValueOnce(of({ ...f.response, data: JSON.stringify({ ...catalog, padding: 'x'.repeat(3545161) }) }));
+    const [single, batch] = await Promise.all([f.service.find(36), f.service.findBatch('36,22')]);
+    expect(single).toHaveProperty('status', 'available');
+    expect(batch.systems[0]).toHaveProperty('status', 'available');
+    expect(f.http.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the last good catalog temporarily and stops serving it after the maximum age', async () => {
+    const f = fixture();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(0);
     await expect(f.service.find(36)).resolves.toHaveProperty('status', 'available');
-    f.http.get.mockReturnValueOnce(throwError(() => new Error('timeout with private upstream diagnostics')));
+    f.http.get.mockReturnValue(throwError(() => new Error('timeout with private upstream diagnostics')));
+    now.mockReturnValue(INSTALLATION_APPROVAL_CATALOG_TTL_MS);
+    const results = await Promise.all([f.service.find(36), f.service.findBatch('36,22')]);
+    expect(results[0]).toHaveProperty('status', 'available');
+    expect(results[1]).toHaveProperty('systems.0.status', 'available');
+    await expect(f.service.find(36)).resolves.toHaveProperty('status', 'available');
+    expect(f.http.get).toHaveBeenCalledTimes(2);
+    now.mockReturnValue(INSTALLATION_APPROVAL_CATALOG_MAX_AGE_MS);
     const error = await f.service.find(36).catch(value => value);
     expect(error).toBeInstanceOf(ServiceUnavailableException);
     expect(JSON.stringify(error.getResponse())).not.toContain('private');
-    expect(f.http.get).toHaveBeenCalledTimes(2);
+    expect(f.http.get).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -100,11 +125,8 @@ describe('Batched system product approvals', () => {
     } });
     expect(f.prisma.system.findUnique).not.toHaveBeenCalled();
     expect(f.http.get).toHaveBeenCalledTimes(1);
-    f.http.get.mockReturnValueOnce(of({ ...f.response, data: JSON.stringify({ ...catalog, approvals: [] }) }));
-    await expect(f.service.findBatch('36')).resolves.toEqual({ systems: [{
-      systemId: 36, systemName: 'Serie 700', brandName: 'Eco Windows Systems', productName: 'Sliding Glass Door', status: 'not_found',
-    }] });
-    expect(f.http.get).toHaveBeenCalledTimes(2);
+    await expect(f.service.findBatch('36')).resolves.toHaveProperty('systems.0.status', 'available');
+    expect(f.http.get).toHaveBeenCalledTimes(1);
     expect(f.prisma.system.findMany).toHaveBeenCalledTimes(2);
   });
 
@@ -153,13 +175,17 @@ describe('Batched system product approvals', () => {
     expect(f.http.get).toHaveBeenCalledTimes(1);
   });
 
-  it('does not fall back to previous batch results after a timeout', async () => {
+  it('keeps the prior catalog if a refresh is invalid and replaces it after a valid retry', async () => {
     const f = fixture();
+    const now = jest.spyOn(Date, 'now').mockReturnValue(0);
     await f.service.findBatch('36,22');
-    f.http.get.mockReturnValueOnce(throwError(() => new Error('private upstream timeout')));
-    const error = await f.service.findBatch('36,22').catch(value => value);
-    expect(error).toBeInstanceOf(ServiceUnavailableException);
-    expect(JSON.stringify(error.getResponse())).not.toContain('private');
+    f.http.get.mockReturnValueOnce(of({ ...f.response, data: '{}' }));
+    now.mockReturnValue(INSTALLATION_APPROVAL_CATALOG_TTL_MS);
+    await expect(f.service.findBatch('36,22')).resolves.toHaveProperty('systems.0.status', 'available');
     expect(f.http.get).toHaveBeenCalledTimes(2);
+    f.http.get.mockReturnValueOnce(of({ ...f.response, data: JSON.stringify({ ...catalog, approvals: [] }) }));
+    now.mockReturnValue(INSTALLATION_APPROVAL_CATALOG_TTL_MS + INSTALLATION_APPROVAL_CATALOG_RETRY_MS);
+    await expect(f.service.findBatch('36,22')).resolves.toHaveProperty('systems.0.status', 'not_found');
+    expect(f.http.get).toHaveBeenCalledTimes(3);
   });
 });
