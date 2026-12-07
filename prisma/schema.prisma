@@ -471,6 +471,8 @@ model User {
   companyOrdersSubdealer CompanyProfitOrder[] @relation("CompanyOrderSubdealer")
   companyPayouts        CompanyProfitPayout[] @relation("CompanyPayoutBeneficiary")
   companyPayoutsEntered CompanyProfitPayout[] @relation("CompanyPayoutRecorder")
+  companyExpensesEntered CompanyProfitExpense[]
+  companyExpenseAllocations CompanyProfitExpenseAllocation[]
   companyDraftsYadriel  CompanyProfitPlanDraft[] @relation("CompanyDraftYadriel")
   companyDraftsAnthony  CompanyProfitPlanDraft[] @relation("CompanyDraftAnthony")
   companyPlanActions    CompanyProfitPlanAction[]
@@ -4095,8 +4097,48 @@ model CompanyProfitCapture {
   evidence       Json?
   order          CompanyProfitOrder @relation(fields: [estimateId], references: [estimateId], onDelete: Restrict)
   entries        CompanyProfitEntry[]
+  rounding       CompanyProfitRoundingCapture?
   @@index([estimateId, effectiveAt])
   @@map("company_profit_captures")
+}
+
+model CompanyProfitRoundingState {
+  scope           String  @id @db.VarChar(80)
+  newBias         BigInt  @default(0)
+  historicalBias  BigInt  @default(0)
+  historyReliable Boolean @default(true)
+  @@map("company_profit_rounding_state")
+}
+
+model CompanyProfitRoundingCapture {
+  stripeChargeId   String  @id @db.VarChar(255)
+  materialBefore   BigInt @default(0)
+  authenticBefore  BigInt @default(0)
+  oldMaterial      BigInt @default(0)
+  oldImpact        BigInt @default(0)
+  oldAuthentic     BigInt @default(0)
+  oldYadriel       BigInt @default(0)
+  oldMaterialHigh  BigInt @default(0)
+  oldMaterialLow   BigInt @default(0)
+  oldAuthenticHigh BigInt @default(0)
+  oldAuthenticLow  BigInt @default(0)
+  outerPrefixKnown Boolean @default(false)
+  innerPrefixKnown Boolean @default(false)
+  outerLots        Json?
+  innerLots        Json?
+  capture          CompanyProfitCapture @relation(fields: [stripeChargeId], references: [stripeChargeId], onDelete: Cascade, map: "company_rounding_capture_fkey")
+  @@map("company_profit_rounding_captures")
+}
+
+enum ExpenseRoundingBeneficiary {
+  YADRIEL
+  ANTHONY
+}
+
+model CompanyProfitExpenseRounding {
+  id              Int @id @db.UnsignedTinyInt
+  nextBeneficiary ExpenseRoundingBeneficiary
+  @@map("company_profit_expense_rounding")
 }
 
 // Immutable signed deltas. The Authentic subtotal is always yadriel + anthony.
@@ -4139,6 +4181,42 @@ model CompanyProfitPayout {
   recordedBy    User     @relation("CompanyPayoutRecorder", fields: [recordedById], references: [id], onDelete: Restrict)
   @@index([beneficiary, userId])
   @@map("company_profit_payouts")
+}
+
+enum CompanyProfitExpenseScope {
+  AUTHENTIC
+  IMPACT_PLUS
+  SHARED
+}
+
+model CompanyProfitExpense {
+  id               Int                       @id @default(autoincrement())
+  requestKey       String                    @unique @db.Char(36)
+  date             DateTime                  @db.Date
+  concept          String                    @db.VarChar(200)
+  scope            CompanyProfitExpenseScope
+  amount           Decimal                   @db.Decimal(15, 2)
+  authenticAmount  Decimal                   @db.Decimal(15, 2)
+  impactPlusAmount Decimal                   @db.Decimal(15, 2)
+  recordedById     Int
+  createdAt        DateTime                  @default(now())
+  recordedBy       User                      @relation(fields: [recordedById], references: [id], onDelete: Restrict)
+  allocations      CompanyProfitExpenseAllocation[]
+  @@index([date, id])
+  @@map("company_profit_expenses")
+}
+
+// Each charge to a beneficiary keeps its original account, including after a change of plan.
+model CompanyProfitExpenseAllocation {
+  expenseId   Int
+  beneficiary CompanyProfitBeneficiary
+  userId      Int?
+  amount      Decimal                  @db.Decimal(15, 2)
+  expense     CompanyProfitExpense     @relation(fields: [expenseId], references: [id], onDelete: Restrict)
+  user        User?                    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  @@id([expenseId, beneficiary])
+  @@index([userId, beneficiary, expenseId], map: "company_profit_expense_allocations_account_idx")
+  @@map("company_profit_expense_allocations")
 }
 
 // =======================================

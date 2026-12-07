@@ -5,6 +5,7 @@ const { randomUUID } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const Decimal = require('decimal.js');
+const expenseTests = require('./test-company-profit-expenses.cjs');
 
 process.chdir(path.resolve(__dirname, '..'));
 const source = process.env.DATABASE_URL || require('dotenv').parse(fs.readFileSync('.env')).DATABASE_URL;
@@ -40,11 +41,11 @@ const cents = value => new Decimal(value).mul(100).toNumber();
 const total = amounts => Object.values(amounts).reduce((sum, next) => sum.plus(next), new Decimal(0));
 const stripe = { balanceTransactions: { retrieve: () => { throw new Error('Unexpected processor lookup in fixture'); } } };
 
-async function createAccount(name, role, dealerMode) {
+async function createAccount(name, role, dealerMode, parentDealerId) {
   const r = await db.role.upsert({ where: { name: role }, create: { name: role }, update: {} });
   users[name] = await db.user.create({ data: {
     username: 'split-test-' + name, firstName: 'Fixture', lastName: name,
-    password: 'unused', idRole: r.id, dealerMode,
+    password: 'unused', idRole: r.id, dealerMode, parentDealerId,
   }, include: { role: true } });
 }
 
@@ -386,7 +387,7 @@ async function permissionTests(http) {
     assert.equal(all.plans.length, 2);
     assert(all.captures.length >= 5);
     assert(all.balances.some(item => item.beneficiary === 'IMPACT_PLUS'));
-    assert.equal((await get(actor, '/me').expect(200)).body.balances.length, 0, 'Admin role grants no earnings');
+    await get(actor, '/me').expect(403);
   }
   const own = (await get('yadriel', '/me').expect(200)).body;
   assert(own.entries.length > 0 && own.balances.length === 1);
@@ -413,7 +414,7 @@ async function permissionTests(http) {
   for (const field of ['yadriel', 'anthony', 'impactPlus', 'material', 'installation', 'evidence', 'authentic']) {
     assert(!JSON.stringify(internal).includes('"' + field + '":'), 'Private field exposed by dealer projection: ' + field);
   }
-  assert.equal((await get('client', '/me').expect(200)).body.balances.length, 0);
+  await get('client', '/me').expect(403);
   const attempts = await Promise.all([post('admin2', payout), post('admin2', payout)]);
   assert(attempts.every(r => r.status === 200 || r.status === 201), JSON.stringify(attempts.map(r => r.body)));
   assert.equal(await db.companyProfitPayout.count(), 1);
@@ -456,7 +457,7 @@ async function permissionTests(http) {
   console.log('PASS two uninvolved administrators, account isolation, dealer history, manual payout contention and maximum balance');
 }
 
-async function checkUpgrade(http, applyAutomaticMigration) {
+async function checkUpgrade(http, applyAutomaticMigration, applyExpenseMigration) {
 
   const legacy = await createOrder('SPLIT-LEGACY');
   const original = await makeCharge(legacy, 'frozen_legacy', before, [{ parts: { material: '53.50' } }]);
@@ -486,6 +487,7 @@ async function checkUpgrade(http, applyAutomaticMigration) {
   assert.deepEqual(nextView.balances, previousView.balances);
   await run(legacy, original);
   assert.deepEqual(await entries(original), journal);
+  await expenseTests.checkMigration({ http, users, db, migrate: applyExpenseMigration });
   await db.$transaction([
     db.companyProfitEntry.deleteMany({ where: { stripeChargeId: original.charge.id } }),
     db.companyProfitCapture.delete({ where: { stripeChargeId: original.charge.id } }),
@@ -746,7 +748,10 @@ async function legacyPlanIntervals(http, migrate) {
   const next = await makeCharge(futureOrder, 'legacy_future', future, [{ parts: { material: '53.50' } }]);
   await run(futureOrder, next);
   assert.equal((await bound(futureOrder)).planId, scheduled.id);
-  if (confirmed) console.log('PASS already-confirmed legacy accounts, custom percentages, version, audit and assigned orders remain intact');
+  if (confirmed) {
+    console.log('PASS already-confirmed legacy accounts, custom percentages, version, audit and assigned orders remain intact');
+    await expenseTests.checkLegacyRules({ http, users, plan: current });
+  }
   else if (covered) console.log('PASS matching legacy plan covering the inclusive cutoff is reused without changing historical terms or orders');
   else console.log('PASS competing admins with different accounts produce one base for the gap while preserving active and future legacy versions');
 }
@@ -786,19 +791,31 @@ async function main() {
   console.log('PASS read access before feature migrations');
   const editor = migrations.findIndex(name => name.includes('company_profit_plan_editor'));
   const automatic = migrations.findIndex((name, index) => index > editor && name.includes('company_profit'));
-  assert(editor > feature && automatic > editor);
+  const expenses = migrations.findIndex(name => name.endsWith('_company_profit_expenses'));
+  assert(editor > feature && automatic > editor && expenses > automatic);
   migrate(migrations.slice(feature, automatic));
+  if (process.argv.includes('--rounding')) {
+    const rounding = migrations.findIndex(name => name.endsWith('_company_profit_rounding'));
+    assert(rounding > expenses, 'An additive rounding migration must follow expenses');
+    migrate(migrations.slice(automatic, rounding));
+    await require('./test-company-profit-rounding.cjs').run({
+      db, http, users, cutoff, createOrder, makeCharge, reviewedRefund, run, capture, entries,
+      migrate: () => migrate(migrations.slice(rounding)),
+    });
+    return;
+  }
   if (process.argv.some(arg => ['--legacy', '--legacy-covered', '--legacy-confirmed'].includes(arg))) {
     await legacyPlanIntervals(http, () => migrate(migrations.slice(automatic)));
     return;
   }
   const browser = process.argv.includes('--browser');
-  const handoff = browser ? null : await seedHandoff();
-  if (browser) {
+  const personalAccess = process.argv.includes('--earnings-access');
+  const handoff = browser || personalAccess ? null : await seedHandoff();
+  if (browser || personalAccess) {
     migrate(migrations.slice(automatic));
     assert.equal((await db.companyProfitEnrollment.findUniqueOrThrow({ where: { id: 1 } })).cutoffAt.toISOString(),
       cutoff.toISOString());
-  } else await checkUpgrade(http, () => migrate(migrations.slice(automatic)));
+  } else await checkUpgrade(http, () => migrate(migrations.slice(automatic, expenses)), () => migrate(migrations.slice(expenses)));
   console.log('PASS applied ' + migrations.length + ' migrations to new loopback schema');
   for (const [name, role] of [['partnerA', 'client'], ['partnerB', 'operator'],
     ['partnerC', 'admin'], ['partnerD', 'client'], ['tech', 'technician'], ['inactive', 'client'], ['deleted', 'client']]) {
@@ -807,14 +824,28 @@ async function main() {
   await db.user.update({ where: { id: users.inactive.id }, data: { isActive: false } });
   await db.user.update({ where: { id: users.deleted.id }, data: { deletedAt: new Date() } });
   const fixture = { app, db, http, users, cutoff, createOrder, makeCharge, run, capture, entries, ledger };
+  if (browser || personalAccess) {
+    await createAccount('operator', 'operator');
+    await createAccount('internalDealerZero', 'dealer', 'INTERNAL');
+    await createAccount('internalSubdealer', 'dealer', 'INTERNAL', users.internalDealerZero.id);
+    await createAccount('externalDealer', 'dealer', 'EXTERNAL');
+    await createAccount('externalSubdealer', 'dealer', 'EXTERNAL', users.internalDealerZero.id);
+    await createAccount('distributor', 'dealer', 'EXTERNAL', users.internalSubdealer.id);
+  }
+  if (personalAccess) {
+    await require('./test-company-earnings-access.cjs').run(fixture);
+    return;
+  }
   if (browser) {
     await require('../../frontend/scripts/test-company-profit-plan-browser.cjs').run(fixture);
     return;
   }
+  await expenseTests.checkUnlinked({ http, users, db });
   const first = await firstAccountAssignment(http, handoff);
   await accountingTests(first.plan);
   await permissionTests(first.http);
   await require('./test-company-profit-plan-editor.cjs').run({ ...fixture, app, http: first.http });
+  await expenseTests.run({ ...fixture, app, http: first.http });
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; }).finally(async () => {

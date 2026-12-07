@@ -1,5 +1,5 @@
 import {
-  BadRequestException, Body, ConflictException, Controller, DefaultValuePipe, Get,
+  BadRequestException, Body, ConflictException, Controller, DefaultValuePipe, ForbiddenException, Get, Header,
   Injectable, Logger, Module, Param, ParseIntPipe, Post, Query, Req,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
@@ -12,6 +12,9 @@ import { PrismaService } from '@/prisma/prisma.service';
 import { reconcileCompanyProfit } from './company-profit-ledger';
 import { CompanyProfitPlanController, CompanyProfitPlanService } from './company-profit-plans';
 import { automaticProfitCutoff, CompanyProfitRecovery, recoverCompanyProfitReceipts } from './company-profit-recovery';
+import { CompanyProfitExpensesController, CompanyProfitExpensesService } from './company-profit-expenses';
+import { accountExpenseHistory, adminExpenseHistory, hasExpenseTables } from './company-profit-expense-statements';
+import { canViewMyEarnings } from './company-profit-accounts';
 
 const beneficiaries = ['IMPACT_PLUS', 'YADRIEL', 'ANTHONY', 'DEALER'] as const;
 type Beneficiary = typeof beneficiaries[number];
@@ -72,7 +75,7 @@ async function readPlans(db: Prisma.TransactionClient, legacySchema: boolean) {
 }
 
 // Aggregate in MySQL so balances cover the complete ledger, independently of history pagination.
-async function balances(db: Prisma.TransactionClient, user?: AuthUser, account?: Account) {
+async function balances(db: Prisma.TransactionClient, expensesAvailable: boolean, user?: AuthUser, account?: Account) {
   const lines = (user ? personalShares(user) : shares)
     .filter(s => !account || s.beneficiary === account.beneficiary)
     .map(s => {
@@ -90,23 +93,28 @@ async function balances(db: Prisma.TransactionClient, user?: AuthUser, account?:
   const scope = account ? account : user ? {
     userId: user.id, ...(user.role?.name === 'dealer' ? { beneficiary: 'DEALER' as const } : {}),
   } : {};
-  const [earned, paid] = await Promise.all([
+  const [earned, paid, expenses] = await Promise.all([
     db.$queryRaw<(Account & { earned: Prisma.Decimal })[]>(Prisma.join(lines, ' UNION ALL ')),
     db.companyProfitPayout.groupBy({ by: ['beneficiary', 'userId'], where: scope, _sum: { amount: true } }),
+    expensesAvailable ? db.companyProfitExpenseAllocation.groupBy({ by: ['beneficiary', 'userId'], where: scope,
+      _sum: { amount: true } }) : [],
   ]);
-  const totals = new Map<string, Account & { earned: Prisma.Decimal; paid: Prisma.Decimal }>();
+  const totals = new Map<string, Account & { earned: Prisma.Decimal; paid: Prisma.Decimal; expenses: Prisma.Decimal }>();
   function row(a: Account) {
     const key = a.beneficiary + '/' + a.userId;
     if (!totals.has(key)) totals.set(key, {
-      beneficiary: a.beneficiary, userId: a.userId, earned: new Prisma.Decimal(0), paid: new Prisma.Decimal(0),
+      beneficiary: a.beneficiary, userId: a.userId, earned: new Prisma.Decimal(0), paid: new Prisma.Decimal(0), expenses: new Prisma.Decimal(0),
     });
     return totals.get(key)!;
   }
   for (const a of earned) row(a).earned = row(a).earned.plus(a.earned);
   for (const a of paid) row(a).paid = a._sum.amount;
-  return Array.from(totals.values(), a => ({
-    ...a, earned: a.earned.toFixed(2), paid: a.paid.toFixed(2), balance: a.earned.minus(a.paid).toFixed(2),
-  })).sort((a, b) => beneficiaries.indexOf(a.beneficiary) - beneficiaries.indexOf(b.beneficiary) || a.userId - b.userId);
+  for (const a of expenses) row(a).expenses = a._sum.amount;
+  return Array.from(totals.values(), a => {
+    const net = a.earned.minus(a.expenses).minus(a.paid);
+    return { ...a, earned: a.earned.toFixed(2), expenses: a.expenses.toFixed(2), paid: a.paid.toFixed(2),
+      balance: Prisma.Decimal.max(0, net).toFixed(2), carryforward: Prisma.Decimal.max(0, net.negated()).toFixed(2) };
+  }).sort((a, b) => beneficiaries.indexOf(a.beneficiary) - beneficiaries.indexOf(b.beneficiary) || a.userId - b.userId);
 }
 
 @Injectable()
@@ -126,7 +134,8 @@ export class CompanyProfitsService {
       }
     }
     const read = (legacySchema: boolean) => this.prisma.$transaction(async db => {
-      const [plans, captures, entries, payouts, summary, pending, pendingCount, reviews, receiptReviewCount, unverified] = await Promise.all([
+      const expensesAvailable = await hasExpenseTables(db);
+      const [plans, captures, entries, payouts, summary, expenses, pending, pendingCount, reviews, receiptReviewCount, unverified] = await Promise.all([
         readPlans(db, legacySchema),
         db.companyProfitCapture.findMany({ skip, take: pageSize + 1, orderBy: [{ effectiveAt: 'desc' }, { stripeChargeId: 'desc' }],
           include: { order: { select: { planVersion: true,
@@ -135,7 +144,8 @@ export class CompanyProfitsService {
         db.companyProfitEntry.findMany({ skip, take: pageSize + 1, orderBy: { id: 'desc' },
           include: { capture: { select: { estimateId: true, effectiveAt: true } } } }),
         db.companyProfitPayout.findMany({ skip, take: pageSize + 1, orderBy: { id: 'desc' } }),
-        balances(db),
+        balances(db, expensesAvailable),
+        expensesAvailable ? adminExpenseHistory(db, skip, pageSize + 1) : [],
         cutoffAt ? db.companyProfitPendingCapture.findMany({ skip, take: pageSize + 1,
           orderBy: [{ effectiveAt: 'desc' }, { stripeChargeId: 'asc' }],
           select: { stripeChargeId: true, estimateId: true, effectiveAt: true,
@@ -151,11 +161,11 @@ export class CompanyProfitsService {
             AND (r.stripePaymentIntentId = v.stripeReference OR r.stripeSessionId = v.stripeReference))
           ORDER BY v.observedAt DESC, v.paymentId DESC, v.stripeReference LIMIT ${pageSize + 1} OFFSET ${skip}` : [],
       ]);
-      return { plans, cutoffAt, recoveryIncomplete, pendingCount, receiptReviewCount,
+      return { plans, cutoffAt, recoveryIncomplete, pendingCount, receiptReviewCount, expensesAvailable, expenses: pageOf(expenses),
         pendingCaptures: pageOf(pending), receiptReviews: pageOf(reviews), unverifiedPayments: pageOf(unverified),
         captures: pageOf(captures).map(c => ({ ...c, authenticSubtotal: c.yadriel.plus(c.anthony).toFixed(2) })),
         entries: pageOf(entries), payouts: pageOf(payouts), balances: summary,
-        hasMore: [captures, entries, payouts, pending, reviews, unverified].some(rows => rows.length > pageSize) };
+        hasMore: [captures, entries, payouts, expenses, pending, reviews, unverified].some(rows => rows.length > pageSize) };
     });
     try {
       return await read(false);
@@ -164,7 +174,7 @@ export class CompanyProfitsService {
       if (missingPercentages(error)) return read(true);
       if (!awaitingMigration(error)) throw error;
       return { schemaPending: true, cutoffAt: null, pendingCount: 0, receiptReviewCount: 0, pendingCaptures: [],
-        receiptReviews: [], unverifiedPayments: [], plans: [], balances: [], captures: [], entries: [], payouts: [], hasMore: false };
+        receiptReviews: [], unverifiedPayments: [], plans: [], balances: [], captures: [], entries: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
     }
   }
 
@@ -178,26 +188,37 @@ export class CompanyProfitsService {
     const account: Account = { beneficiary: match, userId };
     const skip = pageOffset(page);
     return this.prisma.$transaction(async db => {
-      const [summary, payouts, owner] = await Promise.all([
-        balances(db, undefined, account),
+      const expensesAvailable = await hasExpenseTables(db);
+      const [summary, payouts, owner, expenses] = await Promise.all([
+        balances(db, expensesAvailable, undefined, account),
         db.companyProfitPayout.findMany({ where: account, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
           select: { id: true, beneficiary: true, userId: true, amount: true, reference: true, createdAt: true, recordedById: true } }),
         userId === null ? null : db.user.findUnique({ where: { id: userId },
           select: { firstName: true, lastName: true, username: true } }),
+        expensesAvailable ? accountExpenseHistory(db, account, skip, pageSize + 1) : [],
       ]);
-      return { account, owner, balances: summary, payouts: pageOf(payouts), hasMore: payouts.length > pageSize };
+      return { account, owner, balances: summary, payouts: pageOf(payouts), expenses: pageOf(expenses), expensesAvailable,
+        hasMore: payouts.length > pageSize || expenses.length > pageSize };
     }).catch(error => {
       if (!awaitingMigration(error)) throw error;
-      return { account, owner: null, schemaPending: true, balances: [], payouts: [], hasMore: false };
+      return { account, owner: null, schemaPending: true, balances: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
     });
   }
 
+  async myEarningsAccess(user: AuthUser) {
+    return { canViewMyEarnings: await canViewMyEarnings(this.prisma, user) };
+  }
+
   mine(user: AuthUser, page = 1) {
-    const skip = pageOffset(page);
-    const ownShares = personalShares(user);
-    const ownOrder = { OR: ownShares.map(s => ({ [s.owner]: user.id })) };
+    let authorized = false;
     return this.prisma.$transaction(async db => {
-      const [entries, payouts, summary] = await Promise.all([
+      authorized = await canViewMyEarnings(db, user);
+      if (!authorized) throw new ForbiddenException('My earnings is unavailable for this account.');
+      const skip = pageOffset(page);
+      const ownShares = personalShares(user);
+      const ownOrder = { OR: ownShares.map(s => ({ [s.owner]: user.id })) };
+      const expensesAvailable = await hasExpenseTables(db);
+      const [entries, payouts, summary, expenses] = await Promise.all([
         db.companyProfitEntry.findMany({
           where: { capture: { order: ownOrder } }, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
           select: { id: true, kind: true, createdAt: true, evidence: true, yadriel: true, anthony: true, dealer: true, subdealer: true,
@@ -211,9 +232,10 @@ export class CompanyProfitsService {
           orderBy: { id: 'desc' }, skip, take: pageSize + 1,
           select: { id: true, beneficiary: true, amount: true, createdAt: true, reference: true },
         }),
-        balances(db, user),
+        balances(db, expensesAvailable, user),
+        expensesAvailable && user.role?.name !== 'dealer' ? accountExpenseHistory(db, { userId: user.id }, skip, pageSize + 1) : [],
       ]);
-      return { balances: summary, payouts: pageOf(payouts),
+      return { balances: summary, payouts: pageOf(payouts), expenses: pageOf(expenses), expensesAvailable,
         entries: pageOf(entries).flatMap(e => ownShares.filter(s => e.capture.order[s.owner] === user.id).map(s => ({
           id: e.id, kind: e.kind, createdAt: e.createdAt, estimateId: e.capture.estimateId,
           orderNumber: e.capture.order.estimate.order?.number, estimateNumber: e.capture.order.estimate.number,
@@ -221,10 +243,10 @@ export class CompanyProfitsService {
           servicesUnderReview: s.beneficiary === 'DEALER' &&
             String((e.evidence as Prisma.JsonObject)?.reason ?? '').split(',').includes('DEALER_SERVICES_REVIEW'),
           beneficiary: s.beneficiary, amount: e[s.column].toFixed(2),
-        }))), hasMore: entries.length > pageSize || payouts.length > pageSize };
+        }))), hasMore: entries.length > pageSize || payouts.length > pageSize || expenses.length > pageSize };
     }).catch(error => {
-      if (!awaitingMigration(error)) throw error;
-      return { schemaPending: true, balances: [], entries: [], payouts: [], hasMore: false };
+      if (!authorized || !awaitingMigration(error)) throw error;
+      return { schemaPending: true, balances: [], entries: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
     });
   }
 
@@ -241,8 +263,15 @@ export class CompanyProfitsService {
     const amount = new Prisma.Decimal(dto.amount);
     if (amount.lte(0)) throw new BadRequestException('Enter a positive payout.');
     return this.prisma.$transaction(async db => {
-      // Manual settlements are infrequent. One stable mutex also serializes duplicate
-      // keys submitted to different accounts and payouts by different administrators.
+      // Expenses can precede the first plan. Lock the singleton before the earnings lock
+      // and inspect the schema under that lock, including during the expense migration.
+      const lock = await db.$queryRaw<{ id: number }[]>`SELECT id FROM company_profit_plan_lock WHERE id = 1 FOR UPDATE`.catch(error => {
+        // Installations on the original ledger migration used only the plan row below.
+        if (awaitingMigration(error) && String(error.meta?.message).includes('company_profit_plan_lock')) return [];
+        throw error;
+      });
+      const expensesAvailable = await hasExpenseTables(db);
+      if (expensesAvailable && !lock.length) throw new ConflictException('The settlement lock is unavailable.');
       await db.$queryRaw`SELECT id FROM company_profit_plans ORDER BY id LIMIT 1 FOR UPDATE`;
       const previous = await db.companyProfitPayout.findUnique({ where: { requestKey: dto.requestKey } });
       if (previous) {
@@ -251,7 +280,7 @@ export class CompanyProfitsService {
           throw new ConflictException('Payout request already used with different details.');
         return previous;
       }
-      const [available] = await balances(db, undefined, account);
+      const [available] = await balances(db, expensesAvailable, undefined, account);
       if (!available || amount.gt(available.balance)) throw new BadRequestException('Amount exceeds available balance.');
       return db.companyProfitPayout.create({ data: { ...account, amount, recordedById: actorId,
         reference: dto.reference, requestKey: dto.requestKey } });
@@ -265,7 +294,11 @@ export class CompanyProfitsController {
   @Get('admin') @Roles('admin')
   admin(@Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number) { return this.service.admin(page); }
 
-  @Get('me')
+  @Get('me/access') @Header('Cache-Control', 'private, no-store')
+  @Roles('admin', 'operator', 'dealer', 'client', 'technician')
+  myEarningsAccess(@Req() req: Request) { return this.service.myEarningsAccess(req.user); }
+
+  @Get('me') @Header('Cache-Control', 'private, no-store')
   mine(@Req() req: Request, @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number) {
     return this.service.mine(req.user, page);
   }
@@ -283,6 +316,6 @@ export class CompanyProfitsController {
   refresh(@Param('estimateId', ParseIntPipe) estimateId: number) { return this.service.refresh(estimateId); }
 }
 
-@Module({ imports: [PrismaModule], controllers: [CompanyProfitsController, CompanyProfitPlanController],
-  providers: [CompanyProfitsService, CompanyProfitPlanService, CompanyProfitRecovery] })
+@Module({ imports: [PrismaModule], controllers: [CompanyProfitsController, CompanyProfitPlanController, CompanyProfitExpensesController],
+  providers: [CompanyProfitsService, CompanyProfitPlanService, CompanyProfitRecovery, CompanyProfitExpensesService] })
 export class CompanyProfitsModule {}

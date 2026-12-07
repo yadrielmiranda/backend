@@ -193,10 +193,11 @@ module.exports.run = async function runEditorTests({ db, http, users, cutoff, cr
   const payout = { beneficiary: 'YADRIEL', userId: users.partnerC.id, amount: '0.70',
     requestKey: randomUUID(), reference: 'Synthetic plan editor partial settlement' };
   await response(post('admin2', '/company-profits/payouts', payout));
-  const own = await response(get('partnerC', '/company-profits/me'));
-  const personal = own.balances.find(b => b.beneficiary === 'YADRIEL');
+  const statement = await response(get('admin', '/company-profits/admin/payouts?beneficiary=YADRIEL&userId=' + users.partnerC.id));
+  const personal = statement.balances.find(b => b.beneficiary === 'YADRIEL');
   assert.deepEqual([personal.earned, personal.paid, personal.balance], ['1.90', '0.70', '1.20']);
-  assert.equal(own.payouts[0].reference, payout.reference);
-  assert.equal((await response(get('admin', '/company-profits/me'))).balances.length, 0);
-  console.log('PASS partial settlement through admin API leaves exact unpaid balance in the explicitly linked account');
+  assert.equal(statement.payouts[0].reference, payout.reference);
+  await get('partnerC', '/company-profits/me').expect(403);
+  await get('admin', '/company-profits/me').expect(403);
+  console.log('PASS admins retain the settlement history of each version; a version alone does not grant personal access');
 };

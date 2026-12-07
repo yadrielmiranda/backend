@@ -7,6 +7,8 @@ import { referralMaterialSettlement, referralRewardEstimateInclude } from '@/ref
 import { cents } from '@/payments/payment-accounting';
 import { internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
 import { inspectLoadedProfitReceiptGroup, inspectProfitReceiptGroup } from './company-profit-receipt-identity';
+import { legacyRoundingChanges, materialRoundingAvailable, resizeMaterialSplit } from './company-profit-material-rounding';
+import { UnknownRoundingPrefixError } from './company-profit-rounding-math';
 
 const estimateInclude = {
   ...referralRewardEstimateInclude,
@@ -19,7 +21,7 @@ const receiptInclude = {
 } satisfies Prisma.PaymentReceiptInclude;
 type Receipt = Prisma.PaymentReceiptGetPayload<{ include: typeof receiptInclude }>;
 type Capture = { stripeChargeId: string; effectiveAt: Date };
-type OrderShares = Pick<CompanyProfitOrder, 'materialImpactBps' | 'authenticYadrielBps' | 'dealerUserId' | 'subdealerUserId'>;
+type OrderShares = Pick<CompanyProfitOrder, 'materialImpactBps' | 'authenticYadrielBps' | 'yadrielUserId' | 'anthonyUserId' | 'dealerUserId' | 'subdealerUserId'>;
 // The original ledger predated editable rates. Its fixed rule is the migration default.
 const originalRates = { materialImpactBps: 5000, authenticYadrielBps: 5000, installationImpactBps: 10000 };
 const omitEditorRates = { materialImpactBps: true, authenticYadrielBps: true, installationImpactBps: true } as const;
@@ -218,8 +220,7 @@ function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefine
   }
 }
 
-// Rounded cumulative entitlements remove installment-count bias and return every last cent
-// on refunds. Authentic is a subtotal, so only its two beneficiaries appear in balances.
+// Original cumulative rule for non-balanced plans and pre-migration reconciliations.
 function splitMaterial(material: number, terms: OrderShares) {
   const impactPlus = ratio(material, terms.materialImpactBps, 10000);
   const authentic = material - impactPlus;
@@ -280,12 +281,7 @@ function amountsForCapture(estimate: Estimate, terms: OrderShares, facts: Captur
       balances[key] += apportioned + current[key] - previous[key];
     }
     progress.principal = totalPrincipal;
-    const before = splitMaterial(progress.company, terms);
     progress.company += balances.material;
-    const after = splitMaterial(progress.company, terms);
-    balances.impactPlus += after.impactPlus - before.impactPlus;
-    balances.yadriel = after.yadriel - before.yadriel;
-    balances.anthony = after.anthony - before.anthony;
   } catch {
     facts.reasons.push('MATERIAL_REVIEW');
   }
@@ -462,18 +458,50 @@ export async function reconcileCompanyProfit(tx: Prisma.TransactionClient, estim
   // Manual settlements lock this same row exclusively while checking the available balance.
   // Shared locks keep independent captures concurrent and order a refund against a payout.
   await tx.$queryRaw`SELECT id FROM company_profit_plans ORDER BY id LIMIT 1 LOCK IN SHARE MODE`;
+  const balanced = (terms.materialImpactBps === 5000 || terms.authenticYadrielBps === 5000) && await materialRoundingAvailable(tx);
+  const handoff = balanced ? await legacyRoundingChanges(tx, estimateId) : null;
+  let authenticBefore = 0;
   for (const [i, row] of captures.entries()) {
+    const previous = { material: signed(row.material), impact: signed(row.impactPlus) - signed(row.installation),
+      authentic: signed(row.yadriel) + signed(row.anthony), yadriel: signed(row.yadriel) };
     if (needsIdentityReview.has(row.stripeChargeId)) {
       const retained = empty();
       for (const key of balanceKeys) retained[key] = signed(row[key]);
       await recordTarget(tx, row, retained, facts[i]);
       progress.principal += facts[i].principal;
       progress.company += retained.material;
+      authenticBefore += previous.authentic;
       progress.fee += facts[i].fee;
       if (facts[i].evidence.materialProcessingCost == null) progress.unknownFee = true;
       continue;
     }
+    const before = { material: progress.company, authentic: authenticBefore };
     const target = amountsForCapture(confirmedEstimate, terms, facts[i], progress, eligiblePrincipal);
+    if (balanced) {
+      let split = { impact: previous.impact, yadriel: previous.yadriel, anthony: previous.authentic - previous.yadriel };
+      if (target.material !== previous.material || handoff?.has(row.stripeChargeId)) {
+        try {
+          split = await resizeMaterialSplit(tx, row, terms, previous, before, target.material);
+        } catch (error) {
+          if (!(error instanceof UnknownRoundingPrefixError)) throw error;
+          // The old journal supports the total but not this particular partial reversal.
+          // Keep the recorded material until it can be resolved; other components still reconcile.
+          facts[i].reasons.push('MATERIAL_ROUNDING_REVIEW');
+          target.material = previous.material;
+          progress.company = before.material + target.material;
+        }
+      }
+      target.impactPlus = target.installation + split.impact;
+      target.yadriel = split.yadriel;
+      target.anthony = split.anthony;
+    } else {
+      const opening = splitMaterial(before.material, terms);
+      const closing = splitMaterial(progress.company, terms);
+      target.impactPlus += closing.impactPlus - opening.impactPlus;
+      target.yadriel = closing.yadriel - opening.yadriel;
+      target.anthony = closing.anthony - opening.anthony;
+    }
+    authenticBefore += target.yadriel + target.anthony;
     await recordTarget(tx, row, target, facts[i]);
     advanceFeeBasis(progress, costByCharge.get(row.stripeChargeId), byCharge.get(row.stripeChargeId));
   }

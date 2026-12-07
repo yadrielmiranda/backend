@@ -10,8 +10,8 @@ import { Roles } from '@/auth/roles.decorator';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { PrismaService } from '@/prisma/prisma.service';
 import { recoverCompanyProfitReceipts } from './company-profit-recovery';
+import { companyProfitPartnerRoles } from './company-profit-accounts';
 
-const allowedRoles = ['admin', 'operator', 'client'];
 const baseRates = { materialImpactBps: 5000, authenticYadrielBps: 5000, installationImpactBps: 10000 } as const;
 function invalid(code: string) { return new BadRequestException({ code, message: code }); }
 function conflict(code: string) { return new ConflictException({ code, message: code }); }
@@ -81,7 +81,7 @@ async function checkAccounts(db: Prisma.TransactionClient, yadriel: number, anth
   // Hold the selected accounts and their roles through commit, including publication revalidation.
   const rows = await db.$queryRaw<{ id: number }[]>`SELECT u.id FROM \`User\` u
     JOIN \`Role\` r ON r.id = u.idRole WHERE u.id IN (${yadriel}, ${anthony})
-    AND u.isActive = TRUE AND u.deletedAt IS NULL AND r.name IN (${Prisma.join(allowedRoles)})
+    AND u.isActive = TRUE AND u.deletedAt IS NULL AND r.name IN (${Prisma.join(companyProfitPartnerRoles)})
     ORDER BY u.id LOCK IN SHARE MODE`;
   if (rows.length !== 2) throw invalid('PLAN_ACCOUNTS_INVALID');
 }
@@ -105,7 +105,7 @@ export class CompanyProfitPlanService {
       return await this.prisma.$transaction(async db => {
         const [drafts, accounts, latest, enrollment] = await Promise.all([
           db.companyProfitPlanDraft.findMany({ where: { publishedPlanId: null }, orderBy: { id: 'desc' } }),
-          db.user.findMany({ where: { isActive: true, deletedAt: null, role: { name: { in: allowedRoles } } },
+          db.user.findMany({ where: { isActive: true, deletedAt: null, role: { name: { in: companyProfitPartnerRoles } } },
             select: { id: true, username: true, firstName: true, lastName: true, role: { select: { name: true } } },
             orderBy: [{ username: 'asc' }, { id: 'asc' }] }),
           latestPublished(db),
