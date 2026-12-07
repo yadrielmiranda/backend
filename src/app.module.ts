@@ -1,6 +1,7 @@
 import { DealerNetworkModule } from './dealer-network/dealer-network.module';
 import { PaymentPlansModule } from './payment-plans/payment-plans.module';
 import { EarningsPlansModule } from './earnings-plans/earnings-plans.module';
+import { CompanyProfitsModule } from './company-profits/company-profits.module';
 import { ContractsModule } from './contracts/contracts.module';
 import { PlatformTermsModule } from './platform-terms/platform-terms.module';
 import { PlatformTermsGuard } from './platform-terms/platform-terms.guard';
@@ -94,6 +95,7 @@ import { FactoryPaymentsModule } from './factory-payments/factory-payments.modul
     PaymentsModule,
     PaymentPlansModule,
     EarningsPlansModule,
+    CompanyProfitsModule,
     LogsModule,
     MuntinPatternsModule,
     MuntinTypesModule,

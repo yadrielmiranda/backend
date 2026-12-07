@@ -23,7 +23,7 @@ export const referralReportMaterialRelations = {
   pieces: { select: { rate: true, qty: true } },
 } satisfies Prisma.EstimateInclude;
 
-function directMaterialProfits(estimate: any, order: any): MaterialProfitsSummary {
+export function directMaterialProfits(estimate: any, order: any): MaterialProfitsSummary {
   const sale = new Decimal(String(order.saleSubtotal));
   const expected = sale.minus(String(order.rate));
   const real = order.rateReal == null ? null : sale.minus(String(order.rateReal));

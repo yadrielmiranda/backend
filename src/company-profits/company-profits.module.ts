@@ -1,0 +1,288 @@
+import {
+  BadRequestException, Body, ConflictException, Controller, DefaultValuePipe, Get,
+  Injectable, Logger, Module, Param, ParseIntPipe, Post, Query, Req,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { Transform } from 'class-transformer';
+import { IsIn, IsInt, IsOptional, IsString, IsUUID, Matches, Max, MaxLength, Min, MinLength } from 'class-validator';
+import { Roles } from '@/auth/roles.decorator';
+import type { AuthUser } from '@/auth/types/auth-user.type';
+import { PrismaModule } from '@/prisma/prisma.module';
+import { PrismaService } from '@/prisma/prisma.service';
+import { reconcileCompanyProfit } from './company-profit-ledger';
+import { CompanyProfitPlanController, CompanyProfitPlanService } from './company-profit-plans';
+import { automaticProfitCutoff, CompanyProfitRecovery, recoverCompanyProfitReceipts } from './company-profit-recovery';
+
+const beneficiaries = ['IMPACT_PLUS', 'YADRIEL', 'ANTHONY', 'DEALER'] as const;
+type Beneficiary = typeof beneficiaries[number];
+type Account = { beneficiary: Beneficiary; userId: number | null };
+type Request = { user: AuthUser };
+const pageSize = 40;
+
+class RecordPayoutDto {
+  @IsIn(beneficiaries) beneficiary: Beneficiary;
+  @IsOptional() @IsInt() @Min(1) @Max(2147483647) userId?: number;
+  @IsString() @Matches(/^\d{1,10}(?:\.\d{1,2})?$/) amount: string;
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
+  @IsString() @MinLength(1) @MaxLength(150) reference: string;
+  @IsUUID('4') requestKey: string;
+}
+
+// Only the IDs frozen on the order own these amounts. The organization has no login.
+const shares = [
+  { beneficiary: 'IMPACT_PLUS', column: 'impactPlus', owner: null },
+  { beneficiary: 'YADRIEL', column: 'yadriel', owner: 'yadrielUserId' },
+  { beneficiary: 'ANTHONY', column: 'anthony', owner: 'anthonyUserId' },
+  { beneficiary: 'DEALER', column: 'dealer', owner: 'dealerUserId' },
+  { beneficiary: 'DEALER', column: 'subdealer', owner: 'subdealerUserId' },
+] as const;
+
+function personalShares(user: AuthUser) {
+  return shares.filter(s => s.owner && (user.role?.name !== 'dealer' || s.beneficiary === 'DEALER'));
+}
+
+function pageOffset(page: number) {
+  if (!Number.isSafeInteger(page) || page < 1 || page > 1000000) throw new BadRequestException('Invalid page.');
+  return (page - 1) * pageSize;
+}
+
+function pageOf<T>(rows: T[]) {
+  return rows.slice(0, pageSize);
+}
+
+function awaitingMigration(error: unknown) {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) return false;
+  if (error.code === 'P2021') return String(error.meta?.table).includes('company_profit_');
+  return error.code === 'P2010' && String(error.meta?.code) === '1146' && String(error.meta?.message).includes('company_profit_');
+}
+
+function missingPercentages(error: unknown) {
+  return error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2022' &&
+    /materialImpactBps|authenticYadrielBps|installationImpactBps/.test(String(error.meta?.column));
+}
+
+async function readPlans(db: Prisma.TransactionClient, legacySchema: boolean) {
+  const orderBy = { version: 'desc' } as const;
+  if (!legacySchema) return db.companyProfitPlan.findMany({ orderBy });
+  const legacy = await db.companyProfitPlan.findMany({ orderBy, select: {
+    id: true, version: true, ruleVersion: true, effectiveAt: true, validatedAt: true, retiredAt: true,
+    enabled: true, yadrielUserId: true, anthonyUserId: true,
+  } });
+  return legacy.map(plan => ({ ...plan, materialImpactBps: 5000, authenticYadrielBps: 5000, installationImpactBps: 10000 }));
+}
+
+// Aggregate in MySQL so balances cover the complete ledger, independently of history pagination.
+async function balances(db: Prisma.TransactionClient, user?: AuthUser, account?: Account) {
+  const lines = (user ? personalShares(user) : shares)
+    .filter(s => !account || s.beneficiary === account.beneficiary)
+    .map(s => {
+      // Identifiers come exclusively from the static list above.
+      const owner = s.owner ? Prisma.raw('o.' + s.owner) : Prisma.sql`NULL`;
+      const id = user?.id ?? account?.userId;
+      const condition = id != null ? Prisma.sql`WHERE ${owner} = ${id}` :
+        s.owner ? Prisma.sql`WHERE ${owner} IS NOT NULL` : Prisma.empty;
+      const group = s.owner ? Prisma.sql`GROUP BY ${owner}` : Prisma.empty;
+      return Prisma.sql`SELECT ${s.beneficiary} AS beneficiary, ${owner} AS userId,
+        SUM(${Prisma.raw('c.' + s.column)}) AS earned
+        FROM company_profit_captures c JOIN company_profit_orders o ON o.estimateId = c.estimateId
+        ${condition} ${group} HAVING COUNT(*) > 0`;
+    });
+  const scope = account ? account : user ? {
+    userId: user.id, ...(user.role?.name === 'dealer' ? { beneficiary: 'DEALER' as const } : {}),
+  } : {};
+  const [earned, paid] = await Promise.all([
+    db.$queryRaw<(Account & { earned: Prisma.Decimal })[]>(Prisma.join(lines, ' UNION ALL ')),
+    db.companyProfitPayout.groupBy({ by: ['beneficiary', 'userId'], where: scope, _sum: { amount: true } }),
+  ]);
+  const totals = new Map<string, Account & { earned: Prisma.Decimal; paid: Prisma.Decimal }>();
+  function row(a: Account) {
+    const key = a.beneficiary + '/' + a.userId;
+    if (!totals.has(key)) totals.set(key, {
+      beneficiary: a.beneficiary, userId: a.userId, earned: new Prisma.Decimal(0), paid: new Prisma.Decimal(0),
+    });
+    return totals.get(key)!;
+  }
+  for (const a of earned) row(a).earned = row(a).earned.plus(a.earned);
+  for (const a of paid) row(a).paid = a._sum.amount;
+  return Array.from(totals.values(), a => ({
+    ...a, earned: a.earned.toFixed(2), paid: a.paid.toFixed(2), balance: a.earned.minus(a.paid).toFixed(2),
+  })).sort((a, b) => beneficiaries.indexOf(a.beneficiary) - beneficiaries.indexOf(b.beneficiary) || a.userId - b.userId);
+}
+
+@Injectable()
+export class CompanyProfitsService {
+  private readonly logger = new Logger(CompanyProfitsService.name);
+  constructor(private readonly prisma: PrismaService) {}
+
+  async admin(page = 1) {
+    const skip = pageOffset(page);
+    const cutoffAt = await automaticProfitCutoff(this.prisma);
+    let recoveryIncomplete = false;
+    if (cutoffAt) {
+      try { await recoverCompanyProfitReceipts(this.prisma); }
+      catch (error) {
+        recoveryIncomplete = true;
+        this.logger.error('Could not finish receipt recovery before reading the company profit statement.', error);
+      }
+    }
+    const read = (legacySchema: boolean) => this.prisma.$transaction(async db => {
+      const [plans, captures, entries, payouts, summary, pending, pendingCount, reviews, receiptReviewCount, unverified] = await Promise.all([
+        readPlans(db, legacySchema),
+        db.companyProfitCapture.findMany({ skip, take: pageSize + 1, orderBy: [{ effectiveAt: 'desc' }, { stripeChargeId: 'desc' }],
+          include: { order: { select: { planVersion: true,
+            estimate: { select: { number: true, order: { select: { id: true, number: true } } } },
+          } } } }),
+        db.companyProfitEntry.findMany({ skip, take: pageSize + 1, orderBy: { id: 'desc' },
+          include: { capture: { select: { estimateId: true, effectiveAt: true } } } }),
+        db.companyProfitPayout.findMany({ skip, take: pageSize + 1, orderBy: { id: 'desc' } }),
+        balances(db),
+        cutoffAt ? db.companyProfitPendingCapture.findMany({ skip, take: pageSize + 1,
+          orderBy: [{ effectiveAt: 'desc' }, { stripeChargeId: 'asc' }],
+          select: { stripeChargeId: true, estimateId: true, effectiveAt: true,
+            estimate: { select: { number: true, order: { select: { number: true } } } } },
+        }) : [],
+        cutoffAt ? db.companyProfitPendingCapture.count() : 0,
+        cutoffAt ? db.companyProfitReceiptReview.findMany({ skip, take: pageSize + 1, orderBy: { receiptId: 'desc' } }) : [],
+        cutoffAt ? db.companyProfitReceiptReview.count() : 0,
+        // Show unresolved observations, including a checkout no longer referenced by the mutable installment.
+        cutoffAt ? db.$queryRaw<{ paymentId: number; estimateId: number; stripeReference: string }[]>`
+          SELECT v.paymentId, v.estimateId, v.stripeReference FROM company_profit_unverified_payments v
+          WHERE NOT EXISTS (SELECT 1 FROM payment_receipts r WHERE r.paymentId = v.paymentId AND r.stripeChargeId IS NOT NULL
+            AND (r.stripePaymentIntentId = v.stripeReference OR r.stripeSessionId = v.stripeReference))
+          ORDER BY v.observedAt DESC, v.paymentId DESC, v.stripeReference LIMIT ${pageSize + 1} OFFSET ${skip}` : [],
+      ]);
+      return { plans, cutoffAt, recoveryIncomplete, pendingCount, receiptReviewCount,
+        pendingCaptures: pageOf(pending), receiptReviews: pageOf(reviews), unverifiedPayments: pageOf(unverified),
+        captures: pageOf(captures).map(c => ({ ...c, authenticSubtotal: c.yadriel.plus(c.anthony).toFixed(2) })),
+        entries: pageOf(entries), payouts: pageOf(payouts), balances: summary,
+        hasMore: [captures, entries, payouts, pending, reviews, unverified].some(rows => rows.length > pageSize) };
+    });
+    try {
+      return await read(false);
+    } catch (error) {
+      // Retry the entire read so the prior transaction and its queued queries have finished.
+      if (missingPercentages(error)) return read(true);
+      if (!awaitingMigration(error)) throw error;
+      return { schemaPending: true, cutoffAt: null, pendingCount: 0, receiptReviewCount: 0, pendingCaptures: [],
+        receiptReviews: [], unverifiedPayments: [], plans: [], balances: [], captures: [], entries: [], payouts: [], hasMore: false };
+    }
+  }
+
+  async payoutHistory(beneficiary: string, userIdParam: string | undefined, page = 1) {
+    const match = beneficiaries.find(value => value === beneficiary);
+    const userId = userIdParam === undefined ? null : Number(userIdParam);
+    if (!match || (match === 'IMPACT_PLUS') !== (userId === null) ||
+      (userId !== null && (typeof userIdParam !== 'string' || !/^[1-9]\d{0,9}$/.test(userIdParam) || userId > 2147483647))) {
+      throw new BadRequestException('Invalid payout account.');
+    }
+    const account: Account = { beneficiary: match, userId };
+    const skip = pageOffset(page);
+    return this.prisma.$transaction(async db => {
+      const [summary, payouts, owner] = await Promise.all([
+        balances(db, undefined, account),
+        db.companyProfitPayout.findMany({ where: account, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
+          select: { id: true, beneficiary: true, userId: true, amount: true, reference: true, createdAt: true, recordedById: true } }),
+        userId === null ? null : db.user.findUnique({ where: { id: userId },
+          select: { firstName: true, lastName: true, username: true } }),
+      ]);
+      return { account, owner, balances: summary, payouts: pageOf(payouts), hasMore: payouts.length > pageSize };
+    }).catch(error => {
+      if (!awaitingMigration(error)) throw error;
+      return { account, owner: null, schemaPending: true, balances: [], payouts: [], hasMore: false };
+    });
+  }
+
+  mine(user: AuthUser, page = 1) {
+    const skip = pageOffset(page);
+    const ownShares = personalShares(user);
+    const ownOrder = { OR: ownShares.map(s => ({ [s.owner]: user.id })) };
+    return this.prisma.$transaction(async db => {
+      const [entries, payouts, summary] = await Promise.all([
+        db.companyProfitEntry.findMany({
+          where: { capture: { order: ownOrder } }, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
+          select: { id: true, kind: true, createdAt: true, evidence: true, yadriel: true, anthony: true, dealer: true, subdealer: true,
+            capture: { select: { estimateId: true, effectiveAt: true,
+              order: { select: { yadrielUserId: true, anthonyUserId: true, dealerUserId: true, subdealerUserId: true,
+                estimate: { select: { number: true, order: { select: { number: true } } } },
+              } } } } },
+        }),
+        db.companyProfitPayout.findMany({
+          where: { userId: user.id, ...(user.role?.name === 'dealer' ? { beneficiary: 'DEALER' as const } : {}) },
+          orderBy: { id: 'desc' }, skip, take: pageSize + 1,
+          select: { id: true, beneficiary: true, amount: true, createdAt: true, reference: true },
+        }),
+        balances(db, user),
+      ]);
+      return { balances: summary, payouts: pageOf(payouts),
+        entries: pageOf(entries).flatMap(e => ownShares.filter(s => e.capture.order[s.owner] === user.id).map(s => ({
+          id: e.id, kind: e.kind, createdAt: e.createdAt, estimateId: e.capture.estimateId,
+          orderNumber: e.capture.order.estimate.order?.number, estimateNumber: e.capture.order.estimate.number,
+          effectiveAt: e.capture.effectiveAt, status: (e.evidence as Prisma.JsonObject)?.status,
+          servicesUnderReview: s.beneficiary === 'DEALER' &&
+            String((e.evidence as Prisma.JsonObject)?.reason ?? '').split(',').includes('DEALER_SERVICES_REVIEW'),
+          beneficiary: s.beneficiary, amount: e[s.column].toFixed(2),
+        }))), hasMore: entries.length > pageSize || payouts.length > pageSize };
+    }).catch(error => {
+      if (!awaitingMigration(error)) throw error;
+      return { schemaPending: true, balances: [], entries: [], payouts: [], hasMore: false };
+    });
+  }
+
+  async refresh(estimateId: number) {
+    // Only charges already enrolled for this estimate can be adjusted here.
+    await this.prisma.$transaction(db => reconcileCompanyProfit(db, estimateId), { timeout: 30000 });
+    return { estimateId };
+  }
+
+  recordPayout(dto: RecordPayoutDto, actorId: number) {
+    const account: Account = { beneficiary: dto.beneficiary, userId: dto.userId ?? null };
+    if ((account.beneficiary === 'IMPACT_PLUS') !== (account.userId == null))
+      throw new BadRequestException('Invalid payout account.');
+    const amount = new Prisma.Decimal(dto.amount);
+    if (amount.lte(0)) throw new BadRequestException('Enter a positive payout.');
+    return this.prisma.$transaction(async db => {
+      // Manual settlements are infrequent. One stable mutex also serializes duplicate
+      // keys submitted to different accounts and payouts by different administrators.
+      await db.$queryRaw`SELECT id FROM company_profit_plans ORDER BY id LIMIT 1 FOR UPDATE`;
+      const previous = await db.companyProfitPayout.findUnique({ where: { requestKey: dto.requestKey } });
+      if (previous) {
+        if (previous.userId !== account.userId || previous.beneficiary !== account.beneficiary ||
+          previous.recordedById !== actorId || previous.reference !== dto.reference || !previous.amount.eq(amount))
+          throw new ConflictException('Payout request already used with different details.');
+        return previous;
+      }
+      const [available] = await balances(db, undefined, account);
+      if (!available || amount.gt(available.balance)) throw new BadRequestException('Amount exceeds available balance.');
+      return db.companyProfitPayout.create({ data: { ...account, amount, recordedById: actorId,
+        reference: dto.reference, requestKey: dto.requestKey } });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+  }
+}
+
+@Controller('company-profits')
+export class CompanyProfitsController {
+  constructor(private readonly service: CompanyProfitsService) {}
+  @Get('admin') @Roles('admin')
+  admin(@Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number) { return this.service.admin(page); }
+
+  @Get('me')
+  mine(@Req() req: Request, @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number) {
+    return this.service.mine(req.user, page);
+  }
+
+  @Get('admin/payouts') @Roles('admin')
+  payoutHistory(@Query('beneficiary') beneficiary: string, @Query('userId') userId: string | undefined,
+    @Query('page', new DefaultValuePipe(1), ParseIntPipe) page: number) {
+    return this.service.payoutHistory(beneficiary, userId, page);
+  }
+
+  @Post('payouts') @Roles('admin')
+  payout(@Body() dto: RecordPayoutDto, @Req() req: Request) { return this.service.recordPayout(dto, req.user.id); }
+
+  @Post('review/:estimateId') @Roles('admin')
+  refresh(@Param('estimateId', ParseIntPipe) estimateId: number) { return this.service.refresh(estimateId); }
+}
+
+@Module({ imports: [PrismaModule], controllers: [CompanyProfitsController, CompanyProfitPlanController],
+  providers: [CompanyProfitsService, CompanyProfitPlanService, CompanyProfitRecovery] })
+export class CompanyProfitsModule {}

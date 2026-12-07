@@ -1,4 +1,5 @@
 import { assertMaterialReadyForFactory } from '@/estimates/material-revisions/material-revision-policy';
+import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger';
 import {
   BadRequestException,
   ConflictException,
@@ -415,6 +416,7 @@ export class FactoryImportService {
                 ),
               },
             });
+            if (!data.order.rateReal?.eq(cost)) await reconcileCompanyProfit(tx, order.idEst);
             // Auditoría mínima y atómica: nunca incluye el JSON ni fichas duplicadas.
             await tx.eventLog.create({
               data: {

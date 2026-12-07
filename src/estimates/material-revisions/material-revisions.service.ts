@@ -1,4 +1,5 @@
 import { readPieceDesignSnapshot, withStoredPieceDesign } from '@/pieces/piece-design';
+import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger';
 import { readDoorDesignSnapshot } from '@/door-designs/piece-door-design';
 import { publicDoorDesignContent } from '@/door-designs/door-design-presentation';
 import { networkSnapshot, canAccessOwner, billingEstimate } from '@/dealer-network/dealer-network';
@@ -631,6 +632,7 @@ export class MaterialRevisionsService {
         await db.materialRevision.update({ where: { id: revisionId }, data: {
           status: dto.decision === 'REJECT' ? 'REJECTED' : 'CANCELED', activeSlot: null, closedAt: new Date(),
         } });
+        await reconcileCompanyProfit(db, estimateId);
         await db.estimateAgreement.updateMany({ where: { materialRevisionId: revisionId, invalidatedAt: null }, data: { invalidatedAt: new Date() } });
         await this.audit(db, revision, actor.id, `${dto.decision === 'REJECT' ? 'Rejected' : 'Canceled'}. Original material and payments preserved.`);
       }
@@ -701,6 +703,7 @@ export class MaterialRevisionsService {
       await synchronizeScheduleChanges(db, estimate.id);
       await refreshScheduledInstallation(db, estimate.id);
     }
+    await reconcileCompanyProfit(db, estimate.id);
     await this.audit(db, revision, actorId, `Approved material revision applied to Estimate #${estimate.number}${estimate.order ? ` / Order #${estimate.order.number}` : ''}. Payments were not modified.`);
     await this.notifications.createAndSendToRoles(['admin'], {
       message: `Material revision v${revision.version} applied to Estimate #${estimate.number}.`,

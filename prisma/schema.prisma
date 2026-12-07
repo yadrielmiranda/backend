@@ -463,6 +463,17 @@ model User {
   orderDeliveriesCreated            OrderDelivery[]              @relation("OrderDeliveryCreatedBy")
   manualPaymentsRecorded            Payment[]                    @relation("PaymentRecordedBy")
   materialPurchases                 MaterialSale[]               @relation("MaterialSaleCustomer")
+  companyPlansYadriel   CompanyProfitPlan[]   @relation("CompanyPlanYadriel")
+  companyPlansAnthony   CompanyProfitPlan[]   @relation("CompanyPlanAnthony")
+  companyOrdersYadriel  CompanyProfitOrder[]  @relation("CompanyOrderYadriel")
+  companyOrdersAnthony  CompanyProfitOrder[]  @relation("CompanyOrderAnthony")
+  companyOrdersDealer   CompanyProfitOrder[]  @relation("CompanyOrderDealer")
+  companyOrdersSubdealer CompanyProfitOrder[] @relation("CompanyOrderSubdealer")
+  companyPayouts        CompanyProfitPayout[] @relation("CompanyPayoutBeneficiary")
+  companyPayoutsEntered CompanyProfitPayout[] @relation("CompanyPayoutRecorder")
+  companyDraftsYadriel  CompanyProfitPlanDraft[] @relation("CompanyDraftYadriel")
+  companyDraftsAnthony  CompanyProfitPlanDraft[] @relation("CompanyDraftAnthony")
+  companyPlanActions    CompanyProfitPlanAction[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1727,6 +1738,8 @@ model Estimate {
   deliveryAcknowledgement EstimateDeliveryAcknowledgement?
   payments          Payment[]
   processingCosts   StripeProcessingCost[]
+  companyProfitOrder CompanyProfitOrder?
+  companyProfitPendingCaptures CompanyProfitPendingCapture[]
   installationJob   InstallationJob?
   agreements        EstimateAgreement[]
   agreementRevision Int                      @default(0)
@@ -3832,6 +3845,7 @@ model Payment {
   @@index([status])
   @@index([installationJobId])
   @@index([recordedById])
+  @@index([paidAt])
   @@map("payments")
 }
 
@@ -3858,11 +3872,13 @@ model PaymentReceipt {
   manualNote               String?                   @db.VarChar(1000)
   recordedById             Int?
   allocations              PaymentRefundAllocation[]
+  companyProfitReview      CompanyProfitReceiptReview?
   createdAt                DateTime                  @default(now())
 
   @@index([paymentId])
   @@index([stripeChargeId])
   @@index([stripePaymentIntentId])
+  @@index([paidAt, stripeChargeId])
   @@map("payment_receipts")
 }
 
@@ -3925,6 +3941,204 @@ model PaymentRefundAllocation {
   @@unique([refundId, receiptId])
   @@index([receiptId])
   @@map("payment_refund_allocations")
+}
+
+// No default plan or beneficiary. Only explicitly validated, dated plans may be frozen.
+model CompanyProfitPlan {
+  id             Int      @id @default(autoincrement())
+  version        Int      @unique
+  ruleVersion    Int      @default(1)
+  materialImpactBps Int   @default(5000)
+  authenticYadrielBps Int @default(5000)
+  installationImpactBps Int @default(10000)
+  effectiveAt    DateTime
+  enabled        Boolean  @default(false)
+  validatedAt    DateTime?
+  retiredAt      DateTime?
+  yadrielUserId  Int?
+  anthonyUserId  Int?
+  yadriel        User?    @relation("CompanyPlanYadriel", fields: [yadrielUserId], references: [id], onDelete: Restrict)
+  anthony        User?    @relation("CompanyPlanAnthony", fields: [anthonyUserId], references: [id], onDelete: Restrict)
+  orders         CompanyProfitOrder[]
+  draft          CompanyProfitPlanDraft?
+  actions        CompanyProfitPlanAction[]
+  firstConfirmations CompanyProfitEnrollment[]
+  @@index([enabled, effectiveAt])
+  @@map("company_profit_plans")
+}
+
+// Estimate is a stable 1:1 order key even when the first installment precedes order approval.
+model CompanyProfitOrder {
+  estimateId     Int      @id
+  planId         Int
+  planVersion    Int
+  ruleVersion    Int      @default(1)
+  materialImpactBps Int   @default(5000)
+  authenticYadrielBps Int @default(5000)
+  installationImpactBps Int @default(10000)
+  effectiveAt    DateTime
+  yadrielUserId  Int
+  anthonyUserId  Int
+  dealerUserId   Int?
+  subdealerUserId Int?
+  createdAt      DateTime @default(now())
+  estimate       Estimate @relation(fields: [estimateId], references: [id], onDelete: Restrict)
+  plan           CompanyProfitPlan @relation(fields: [planId], references: [id], onDelete: Restrict)
+  yadriel        User     @relation("CompanyOrderYadriel", fields: [yadrielUserId], references: [id], onDelete: Restrict)
+  anthony        User     @relation("CompanyOrderAnthony", fields: [anthonyUserId], references: [id], onDelete: Restrict)
+  dealer         User?    @relation("CompanyOrderDealer", fields: [dealerUserId], references: [id], onDelete: Restrict)
+  subdealer      User?    @relation("CompanyOrderSubdealer", fields: [subdealerUserId], references: [id], onDelete: Restrict)
+  captures       CompanyProfitCapture[]
+  @@map("company_profit_orders")
+}
+
+// Drafts never participate in the effective-date lookup for confirmed receipts.
+model CompanyProfitPlanDraft {
+  id                    Int      @id @default(autoincrement())
+  revision              Int      @default(1)
+  yadrielUserId         Int
+  anthonyUserId         Int
+  materialImpactBps     Int      @default(5000)
+  authenticYadrielBps   Int      @default(5000)
+  installationImpactBps Int      @default(10000)
+  publishedPlanId       Int?     @unique
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+  yadriel               User     @relation("CompanyDraftYadriel", fields: [yadrielUserId], references: [id], onDelete: Restrict)
+  anthony               User     @relation("CompanyDraftAnthony", fields: [anthonyUserId], references: [id], onDelete: Restrict)
+  publishedPlan         CompanyProfitPlan? @relation(fields: [publishedPlanId], references: [id], onDelete: Restrict)
+  actions               CompanyProfitPlanAction[]
+  @@map("company_profit_plan_drafts")
+}
+
+// One row serializes changes even before the first version or draft exists.
+model CompanyProfitPlanLock {
+  id Int @id
+  @@map("company_profit_plan_lock")
+}
+
+// The migration writes the UTC boundary once, before any beneficiary accounts are known.
+model CompanyProfitEnrollment {
+  id                   Int      @id
+  cutoffAt             DateTime
+  firstConfirmedPlanId Int?
+  reviewAfterEstimateId Int     @default(0)
+  firstConfirmedPlan   CompanyProfitPlan? @relation(fields: [firstConfirmedPlanId], references: [id], onDelete: Restrict)
+  @@map("company_profit_enrollment")
+}
+
+// A verified capture remains here until its order can freeze a confirmed plan.
+// Promotion to the financial ledger and removal of this record commit together.
+model CompanyProfitPendingCapture {
+  stripeChargeId String   @id @db.VarChar(255)
+  estimateId     Int
+  effectiveAt    DateTime
+  estimate       Estimate @relation(fields: [estimateId], references: [id], onDelete: Restrict)
+  @@index([estimateId, effectiveAt])
+  @@map("company_profit_pending_captures")
+}
+
+// A post-cutoff receipt whose Stripe identity or confirmation time cannot be verified.
+model CompanyProfitReceiptReview {
+  receiptId      Int      @id
+  stripeChargeId String?  @db.VarChar(255)
+  recordedChargeAt DateTime?
+  reason         String   @db.VarChar(255)
+  observedAt     DateTime @default(now())
+  receipt        PaymentReceipt @relation(fields: [receiptId], references: [id], onDelete: Restrict)
+  @@map("company_profit_receipt_reviews")
+}
+
+// The payment row can be reused by another checkout. Keep the first observation per reference.
+model CompanyProfitUnverifiedPayment {
+  paymentId       Int
+  stripeReference String   @db.VarChar(255)
+  estimateId      Int
+  recordedPaidAt  DateTime
+  observedAt      DateTime @default(now())
+  @@id([paymentId, stripeReference])
+  @@index([observedAt, paymentId])
+  @@map("company_profit_unverified_payments")
+}
+
+model CompanyProfitPlanAction {
+  id         Int      @id @default(autoincrement())
+  requestKey String   @unique @db.Char(36)
+  action     String   @db.VarChar(20)
+  actorId    Int
+  draftId    Int
+  planId     Int?
+  payload    Json
+  result     Json
+  createdAt  DateTime @default(now())
+  actor      User     @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  draft      CompanyProfitPlanDraft @relation(fields: [draftId], references: [id], onDelete: Restrict)
+  plan       CompanyProfitPlan? @relation(fields: [planId], references: [id], onDelete: Restrict)
+  @@index([draftId, id])
+  @@map("company_profit_plan_actions")
+}
+
+model CompanyProfitCapture {
+  stripeChargeId String   @id @db.VarChar(255)
+  estimateId     Int
+  effectiveAt    DateTime
+  revision       Int      @default(0)
+  status         String   @default("PROVISIONAL") @db.VarChar(20)
+  reason         String?  @db.VarChar(255)
+  material       Decimal  @default(0) @db.Decimal(15, 2)
+  installation   Decimal  @default(0) @db.Decimal(15, 2)
+  impactPlus     Decimal  @default(0) @db.Decimal(15, 2)
+  yadriel        Decimal  @default(0) @db.Decimal(15, 2)
+  anthony        Decimal  @default(0) @db.Decimal(15, 2)
+  dealer         Decimal  @default(0) @db.Decimal(15, 2)
+  subdealer      Decimal  @default(0) @db.Decimal(15, 2)
+  evidence       Json?
+  order          CompanyProfitOrder @relation(fields: [estimateId], references: [estimateId], onDelete: Restrict)
+  entries        CompanyProfitEntry[]
+  @@index([estimateId, effectiveAt])
+  @@map("company_profit_captures")
+}
+
+// Immutable signed deltas. The Authentic subtotal is always yadriel + anthony.
+model CompanyProfitEntry {
+  id             Int      @id @default(autoincrement())
+  stripeChargeId String   @db.VarChar(255)
+  revision       Int
+  kind           String   @db.VarChar(20)
+  material       Decimal  @db.Decimal(15, 2)
+  installation   Decimal  @db.Decimal(15, 2)
+  impactPlus     Decimal  @db.Decimal(15, 2)
+  yadriel        Decimal  @db.Decimal(15, 2)
+  anthony        Decimal  @db.Decimal(15, 2)
+  dealer         Decimal  @db.Decimal(15, 2)
+  subdealer      Decimal  @db.Decimal(15, 2)
+  evidence       Json
+  createdAt      DateTime @default(now())
+  capture        CompanyProfitCapture @relation(fields: [stripeChargeId], references: [stripeChargeId], onDelete: Restrict)
+  @@unique([stripeChargeId, revision])
+  @@map("company_profit_entries")
+}
+
+enum CompanyProfitBeneficiary {
+  DEALER
+  IMPACT_PLUS
+  YADRIEL
+  ANTHONY
+}
+
+model CompanyProfitPayout {
+  id            Int      @id @default(autoincrement())
+  requestKey    String   @unique @db.VarChar(80)
+  beneficiary   CompanyProfitBeneficiary
+  userId        Int?
+  amount        Decimal  @db.Decimal(15, 2)
+  reference     String   @db.VarChar(150)
+  recordedById  Int
+  createdAt     DateTime @default(now())
+  user          User?    @relation("CompanyPayoutBeneficiary", fields: [userId], references: [id], onDelete: Restrict)
+  recordedBy    User     @relation("CompanyPayoutRecorder", fields: [recordedById], references: [id], onDelete: Restrict)
+  @@index([beneficiary, userId])
+  @@map("company_profit_payouts")
 }
 
 // =======================================

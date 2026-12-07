@@ -6,6 +6,7 @@ import { cents, hasRefundHistory, paidPrincipal, paymentIsCovered, remainingRefu
 import { reconcileChargeRefunds, recordManualReceipt, recordStripeReceipt, refreshPaymentAccounting } from './payment-ledger';
 import { stripePaymentMethod } from './stripe-payment-method';
 import { reconcileStripeProcessingCost } from './processing-costs';
+import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger';
 import { freezeProcessingCostSnapshot } from './processing-cost-snapshot';
 import { allocateInstallationCheckoutShares } from './installation-processing-cost';
 import { allocateCustomPayment, installmentObligation, partialProcessingComponents } from './custom-payment-allocation';
@@ -274,6 +275,8 @@ export class PaymentsService {
       data: { statusId: orderedStatus.id },
     });
 
+    // A deposit may already have a receipt awaiting administrative order approval.
+    await reconcileCompanyProfit(tx, estimate.id);
     await tx.eventLog.create({
       data: {
         action: 'CREATE',
@@ -682,6 +685,7 @@ export class PaymentsService {
         if (current.stripeSessionId === session.id && current.status === PaymentStatus.PAID)
           await this.ensurePaidPaymentEffects(tx, current);
       }
+      await reconcileCompanyProfit(tx, estimateId, { stripeChargeId: charge.id, effectiveAt: new Date(charge.created * 1000) });
       return true;
     }
     // Cada concepto conserva su recibo y asignación, aunque comparta el checkout.
@@ -726,6 +730,9 @@ export class PaymentsService {
       } });
       await this.ensurePaidPaymentEffects(tx, confirmed);
       collection.push(confirmed);
+    }
+    if (charge && recordedAmountCents > 0) {
+      await reconcileCompanyProfit(tx, payments[0].idEst, { stripeChargeId: charge.id, effectiveAt: paidAt });
     }
     // A replay or historical reconciliation may repair milestones, but must not
     // announce an old payment under the new collection-level event key.
@@ -2295,6 +2302,7 @@ export class PaymentsService {
         await tx.paymentReceipt.updateMany({ where: { stripeChargeId: chargeId }, data: method });
         await tx.payment.updateMany({ where: { idEst: estimateId, stripePaymentIntentId: intentId }, data: method });
         await this.applyStripeRefunds(tx, latestCharge);
+        await reconcileCompanyProfit(tx, estimateId);
       }
       await refreshScheduledInstallation(tx, estimateId);
     }, { timeout: 30000 });
@@ -2386,6 +2394,7 @@ export class PaymentsService {
       for (const input of dto.allocations) await tx.paymentRefundAllocation.update({ where: { id: input.id }, data: { creditAmount: input.creditAmount } });
       await tx.paymentRefund.update({ where: { id: refund.id }, data: { reviewedAt: new Date(), reviewedById: actor.id, reviewNote: note } });
       for (const paymentId of new Set(refund.allocations.map(a => a.receipt.paymentId))) await refreshPaymentAccounting(tx, paymentId);
+      await reconcileCompanyProfit(tx, estimateId);
       await refreshScheduledInstallation(tx, estimateId);
       const estimate = await tx.estimate.findUnique({ where: { id: estimateId }, include: { order: true, status: true } });
       const schedule = await getPaymentSchedule(tx, estimateId);

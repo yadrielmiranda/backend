@@ -36,7 +36,9 @@ export async function recordStripeReceipt(
       baseAmount: payment.baseAmount,
       surchargeAmount: payment.surchargeAmount,
       currency: payment.currency,
-      paidAt: payment.paidAt ?? new Date(charge.created * 1000),
+      // A reopened installment may still carry a different payment's timestamp.
+      // This new receipt belongs to the verified Stripe charge, including on a replay.
+      paidAt: new Date(charge.created * 1000),
       ...method,
     },
     // Los importes del recibo original nunca se sobrescriben durante una repetición.

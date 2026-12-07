@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import * as companyProfits from '@/company-profits/company-profit-ledger';
 import { PaymentsService } from './payments.service';
 import { attachLedgerStore } from './testing/ledger-store';
 import { freezeProcessingCostSnapshot, singleProcessingComponent } from './processing-cost-snapshot';
@@ -100,6 +101,37 @@ function fixture({ mixed = false, surcharge = '0.00', historical = false } = {})
 }
 
 describe('Processing cost integration with confirmed payments', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  it('hands the profit ledger a verified capture date after all receipts, then the settled refund on retry', async () => {
+    const f = fixture({ mixed: true });
+    const reconcile = jest.spyOn(companyProfits, 'reconcileCompanyProfit').mockImplementation(async () => {
+      expect(f.ledger.receipts).toHaveLength(2);
+      expect(await f.costs()).toHaveLength(1);
+    });
+    f.session.payment_status = 'unpaid';
+    await expect(f.confirm()).resolves.toBe(false);
+    expect(reconcile).not.toHaveBeenCalled();
+    f.session.payment_status = 'paid';
+    f.charge.captured = false;
+    await expect(f.confirm()).rejects.toThrow('captured funds');
+    expect(reconcile).not.toHaveBeenCalled();
+    f.charge.captured = true;
+    await f.confirm();
+    await f.confirm();
+    const capture = { stripeChargeId: f.charge.id, effectiveAt: new Date(f.charge.created * 1000) };
+    expect(reconcile.mock.calls).toEqual([[f.tx, f.estimate.id, capture], [f.tx, f.estimate.id, capture]]);
+
+    f.refunds.push({ id: 're_shared', amount: 2500, currency: 'usd', created: 1700000001,
+      status: 'succeeded', balance_transaction: { id: 'txn_return', fee: 0, currency: 'usd' } });
+    reconcile.mockImplementation(async () => {
+      expect(f.ledger.refunds).toHaveLength(1);
+      expect(f.payments.map(payment => payment.netPaidBaseAmount.toFixed(2))).toEqual(['60.00', '15.00']);
+    });
+    await f.event('charge.refunded');
+    expect(reconcile).toHaveBeenLastCalledWith(f.tx, f.estimate.id);
+  });
+
   it('copies the checkout snapshot to the immutable receipt and records the cost once', async () => {
     const f = fixture(); const saved = structuredClone(f.payments[0].processingCostSnapshot);
     await expect(f.confirm()).resolves.toBe(true);
@@ -113,6 +145,17 @@ describe('Processing cost integration with confirmed payments', () => {
     expect(f.workflow.markPaymentPaid).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(f.notifications.createAndSend.mock.calls)).not.toContain('txn_fixture');
     expect(JSON.stringify(f.notifications.createAndSendToRoles.mock.calls.map(call => call[1]))).not.toContain('processingCost');
+  });
+
+  it('timestamps a missing receipt from its verified Stripe charge even when the payment already has a date', async () => {
+    const f = fixture();
+    const prior = new Date((f.charge.created - 3600) * 1000);
+    Object.assign(f.payments[0], { status: 'PAID', paidAt: prior });
+    await f.confirm();
+    await f.confirm();
+    expect(f.ledger.receipts).toHaveLength(1);
+    expect(f.ledger.receipts[0].paidAt).toEqual(new Date(f.charge.created * 1000));
+    expect(f.payments[0].paidAt).toEqual(prior);
   });
 
   it('allocates one capture fee across mixed receipts without duplication', async () => {
