@@ -28,6 +28,7 @@ import { OrdersModule } from './orders/orders.module';
 import { PricingRulesModule } from './pricing-rules/pricing-rules.module';
 import { PricingRangesModule } from './pricing-ranges/pricing-ranges.module';
 import { NotificationsModule } from './notifications/notifications.module';
+import { BulkNotificationsModule } from './bulk-notifications/bulk-notifications.module';
 import { GlobalParametersModule } from './global-parameters/global-parameters.module';
 import { DimensionPoliciesModule } from './dimension-policies/dimension-policies.module';
 import { GeoModule } from './geo/geo.module';
@@ -88,6 +89,7 @@ import { FactoryPaymentsModule } from './factory-payments/factory-payments.modul
     PricingRulesModule,
     PricingRangesModule,
     NotificationsModule,
+    BulkNotificationsModule,
     GlobalParametersModule,
     DimensionPoliciesModule,
     GeoModule,

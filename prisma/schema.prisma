@@ -10,6 +10,109 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
+// Bulk dispatch is a simulation. These records never enter the operational notification queue.
+model BulkNotificationLabel {
+  id          Int      @id @default(autoincrement())
+  name        String   @unique @db.VarChar(80)
+  active      Boolean  @default(true)
+  createdById Int
+  updatedById Int
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  drafts      BulkNotificationDraft[]
+  @@map("bulk_notification_labels")
+}
+
+model BulkNotificationDraft {
+  id               String    @id @db.Char(36)
+  title            String    @db.VarChar(160)
+  purpose          String?   @db.VarChar(16)
+  labelId          Int?
+  audience         Json
+  content          Json
+  revision         Int       @default(1)
+  createdById      Int
+  updatedById      Int
+  confirmedById    Int?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+  confirmedAt      DateTime?
+  confirmedSummary Json?
+  deliveries       BulkNotificationDelivery[]
+  label            BulkNotificationLabel? @relation(fields: [labelId], references: [id], onDelete: Restrict)
+  review           BulkNotificationReview?
+  @@index([confirmedAt, updatedAt])
+  @@map("bulk_notification_drafts")
+}
+
+model BulkNotificationDelivery {
+  id               String @id @db.Char(36)
+  draftId          String @db.Char(36)
+  channel          String @db.VarChar(8)
+  destinationToken String @db.Char(64)
+  userId           Int
+  status           String @default("PENDING") @db.VarChar(16)
+  providerSid      String? @db.VarChar(64)
+  errorCode        String? @db.VarChar(48)
+  attemptedAt      DateTime?
+  nextCheckAt      DateTime?
+  createdAt        DateTime @default(now())
+  draft            BulkNotificationDraft @relation(fields: [draftId], references: [id], onDelete: Restrict, map: "bulk_notification_delivery_draft_fk")
+  @@unique([draftId, channel, destinationToken], map: "bulk_notification_delivery_destination_key")
+  @@index([channel, status, createdAt], map: "bulk_notification_delivery_pending_idx")
+  @@index([channel, attemptedAt], map: "bulk_notification_delivery_quota_idx")
+  @@index([status, nextCheckAt], map: "bulk_notification_delivery_poll_idx")
+  @@map("bulk_notification_deliveries")
+}
+
+model BulkNotificationDispatchSlot {
+  channel     String @id @db.VarChar(8)
+  availableAt DateTime
+  @@map("bulk_notification_dispatch_slots")
+}
+
+model BulkNotificationReview {
+  id           String   @id @db.Char(36)
+  draftId      String   @unique @db.Char(36)
+  revision     Int
+  reviewedById Int
+  createdAt    DateTime @default(now())
+  summary      Json
+  tokenKey     String   @db.Char(64)
+  draft        BulkNotificationDraft @relation(fields: [draftId], references: [id], onDelete: Cascade)
+  recipients   BulkNotificationRecipient[]
+  @@map("bulk_notification_reviews")
+}
+
+model BulkNotificationRecipient {
+  reviewId    String   @db.Char(36)
+  channel     String   @db.VarChar(8)
+  destinationToken String @db.Char(64)
+  userId      Int
+  simulatedAt DateTime?
+  review      BulkNotificationReview @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  @@id([reviewId, channel, destinationToken])
+  @@map("bulk_notification_recipients")
+}
+
+// Idempotency receipts for personal previews stay outside dispatch history and statistics.
+model BulkNotificationSelfTest {
+  actorId     Int
+  requestKey  String   @db.Char(36)
+  fingerprint String   @db.Char(64)
+  createdAt   DateTime @default(now())
+  @@id([actorId, requestKey])
+  @@map("bulk_notification_self_tests")
+}
+
+model BulkNotificationPhoto {
+  id          String   @id @db.Char(36)
+  bytes       Bytes    @db.MediumBlob
+  createdById Int
+  createdAt   DateTime @default(now())
+  @@map("bulk_notification_photos")
+}
+
 enum ReferralRewardMode {
   EXTERNAL_MARGIN
   CUSTOM_PERCENT
