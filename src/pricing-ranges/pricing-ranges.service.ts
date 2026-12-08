@@ -19,6 +19,8 @@ import { getRoleName } from "@/auth/utils/get-role-name";
 
 import { CreatePricingRangeDto } from "./dto/create-pricing-range.dto";
 import { FindPricingRangesQueryDto } from "./dto/find-pricing-ranges-query.dto";
+import { PricingRangePageQueryDto } from "./dto/pricing-range-page-query.dto";
+import { readPricingRangePage } from "./pricing-range-page";
 import { AvailablePricingRangeCrystalsQueryDto } from "./dto/available-pricing-range-crystals-query.dto";
 import { UpdatePricingRangeDto } from "./dto/update-pricing-range.dto";
 import { UpsertPricingRangeRuleDto } from "./dto/upsert-pricing-range-rule.dto";
@@ -872,6 +874,13 @@ export class PricingRangesService {
 
   async findOne(id: number) {
     return this.toResponse(await this.findOneOrThrow(id));
+  }
+
+  findPage(query: PricingRangePageQueryDto = {}) {
+    return this.prisma.$transaction(
+      (tx) => readPricingRangePage(tx, query),
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
   }
 
   async create(dto: CreatePricingRangeDto, actor: AuthUser) {

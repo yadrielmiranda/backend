@@ -19,6 +19,7 @@ import type { AuthUser } from "@/auth/types/auth-user.type";
 import { PricingRangesService } from "./pricing-ranges.service";
 import { CreatePricingRangeDto } from "./dto/create-pricing-range.dto";
 import { FindPricingRangesQueryDto } from "./dto/find-pricing-ranges-query.dto";
+import { PricingRangePageQueryDto } from "./dto/pricing-range-page-query.dto";
 import { AvailablePricingRangeCrystalsQueryDto } from "./dto/available-pricing-range-crystals-query.dto";
 import { UpdatePricingRangeDto } from "./dto/update-pricing-range.dto";
 import { UpsertPricingRangeRuleDto } from "./dto/upsert-pricing-range-rule.dto";
@@ -39,6 +40,12 @@ export class PricingRangesController {
     @Query() query: AvailablePricingRangeCrystalsQueryDto,
   ) {
     return this.pricingRangesService.findAvailableCrystals(query);
+  }
+
+  @Get("page")
+  @Roles("admin", "operator")
+  findPage(@Query() query: PricingRangePageQueryDto) {
+    return this.pricingRangesService.findPage(query);
   }
 
   @Get(":id")
