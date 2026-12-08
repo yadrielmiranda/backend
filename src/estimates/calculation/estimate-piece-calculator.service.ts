@@ -60,6 +60,7 @@ export type CalculationCache = {
   sysConf: Map<string, any>;
   pricing: Map<string, any>;
   pivotTransomPricing: Map<string, boolean>;
+  serie155WindowHeightPricing: Map<string, boolean>;
   linearPricing: Map<string, any>;
   systemFrameColor: Map<string, any>;
   systemDesignColorModifier: Map<string, FrameBaseModifier | null>;
@@ -156,6 +157,7 @@ export class EstimatePieceCalculatorService {
       sysConf: new Map(),
       pricing: new Map(),
       pivotTransomPricing: new Map(),
+      serie155WindowHeightPricing: new Map(),
       linearPricing: new Map(),
       systemFrameColor: new Map(),
       systemDesignColorModifier: new Map(),
@@ -222,6 +224,38 @@ export class EstimatePieceCalculatorService {
         })));
     }
     return cache.pivotTransomPricing.get(key)!;
+  }
+
+  private async usesSerie155WindowHeightPricing(
+    piece: CreatePieceDto,
+    productName: string,
+    configuration: string,
+    tx: PrismaTransactionClient,
+    cache: CalculationCache,
+  ): Promise<boolean> {
+    if (productName !== "Single Hung Window" || configuration !== "SH/FX Equal Lites") return false;
+
+    const key = `${piece.idBrand}-${piece.idProd}-${piece.idSyst}-${piece.idCryst}`;
+    const cached = cache.serie155WindowHeightPricing.get(key);
+    if (cached !== undefined) return cached;
+
+    const match = await tx.systemCrystal.findFirst({
+      where: {
+        idSystem: piece.idSyst,
+        idCrystal: Number(piece.idCryst),
+        system: {
+          name: "Serie 155", idBrand: piece.idBrand, idProduct: piece.idProd,
+          brandProduct: { brand: { name: "Eco Windows Systems" } },
+        },
+        crystal: { glass: { in: [
+          "7/16 Lam [3/16 HS + .090 SGP + 3/16 HS]",
+          "7/16 Lam [3/16 HS + 0.090 SGP + 3/16 HS]",
+        ] } },
+      },
+      select: { idCrystal: true },
+    });
+    cache.serie155WindowHeightPricing.set(key, match !== null);
+    return match !== null;
   }
 
   private pricingRangeMatches(
@@ -1509,9 +1543,17 @@ export class EstimatePieceCalculatorService {
       const doorPricing = await this.usesPivotTransomDoorPricing(
         pieceDto, product.diagramFamily, config.conf, tx, cache,
       );
-      const { widthIn: pricingWidthIn, heightIn: pricingHeightIn } = doorPricing
-        ? pivotTransomDoorPricingDimensions(directPricingWidthIn, new Decimal(String(governingDims.heightIn)), pieceDto.doorHeight)
-        : resolveBillablePricingDimensions({
+      let pricingDimensions: { widthIn: Decimal; heightIn: Decimal };
+      if (doorPricing) {
+        pricingDimensions = pivotTransomDoorPricingDimensions(
+          directPricingWidthIn, new Decimal(String(governingDims.heightIn)), pieceDto.doorHeight,
+        );
+      } else if (await this.usesSerie155WindowHeightPricing(pieceDto, product.name, config.conf, tx, cache)) {
+        if (!pieceDto.windowHeight) throw new BadRequestException("Window Height is required for Serie 155 SH/FX SGP pricing.");
+        // These ranges price the entire assembly using the entered height of the upper window.
+        pricingDimensions = { widthIn: directPricingWidthIn, heightIn: new Decimal(pieceDto.windowHeight) };
+      } else {
+        pricingDimensions = resolveBillablePricingDimensions({
           actualWidthIn: directPricingWidthIn,
           actualHeightIn: new Decimal(String(governingDims.heightIn)),
           minimumBillableWidthIn: sysConf.minimumBillableWidthIn,
@@ -1521,6 +1563,8 @@ export class EstimatePieceCalculatorService {
             sysConf.billableHeightPercentOfWidth,
           billableHeightFixedIn: sysConf.billableHeightFixedIn,
         });
+      }
+      const { widthIn: pricingWidthIn, heightIn: pricingHeightIn } = pricingDimensions;
 
       const pricingWidthFt = pricingWidthIn.div(12);
       const pricingHeightFt = pricingHeightIn.div(12);
