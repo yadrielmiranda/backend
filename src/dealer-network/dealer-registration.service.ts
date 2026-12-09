@@ -24,9 +24,17 @@ const applicantSelect = {
   street: true, addressLine2: true, city: true, state: true, postalCode: true,
   companyName: true, estimatedMonthlySales: true, yearsOfExperience: true,
 } as const;
+const parentIdentitySelect = { username: true, firstName: true, lastName: true, parentDealerId: true } as const;
 const pendingSelect = {
-  ...applicantSelect, id: true, createdAt: true, invite: { select: { markupPercent: true } },
+  ...applicantSelect, id: true, createdAt: true, invite: {
+    select: { markupPercent: true, parentDealer: { select: parentIdentitySelect } },
+  },
 } as const;
+
+function parentLabel(parent: { username: string; firstName: string; lastName: string }) {
+  const name = [parent.firstName, parent.lastName].join(' ').trim();
+  return name ? `${name} (${parent.username})` : parent.username;
+}
 
 function actorParentId(actor: AuthUser): number | null {
   if (actor.role?.name === 'admin') return null;
@@ -198,9 +206,21 @@ export class DealerRegistrationService {
           dedupeKey: `dealer-registration:${request.id}:submitted:${invite.parentDealerId === null ? 'admin' : 'inviter'}`,
         };
         if (invite.parentDealerId === null) {
-          await this.notifications.createAndSendToRoles(['admin'], notice, { db: tx });
+          await this.notifications.createAndSendToRoles(['admin'], {
+            ...notice,
+            message: `${notice.message}\nIf approved, the new account will be directly under Authentic Evolution Co.`,
+          }, { db: tx });
         } else {
           await this.notifications.createAndSend({ ...notice, recipientId: invite.parentDealerId }, tx);
+          const inviter = await tx.user.findUniqueOrThrow({
+            where: { id: invite.parentDealerId }, select: parentIdentitySelect,
+          });
+          const parentLevel = inviter.parentDealerId == null ? 'dealer' : 'subdealer';
+          await this.notifications.createAndSendToRoles(['admin'], {
+            ...notice,
+            message: `${notice.message}\nIf approved, the new account will be under ${parentLevel} ${parentLabel(inviter)}.`,
+            dedupeKey: `dealer-registration:${request.id}:submitted:admin`,
+          }, { db: tx });
         }
         return request;
       }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
@@ -213,21 +233,40 @@ export class DealerRegistrationService {
 
   async listPending(actor: AuthUser) {
     const parentDealerId = actorParentId(actor);
-    const level = await this.level(this.prisma, parentDealerId);
+    const isAdmin = parentDealerId === null;
+    const ownLevel = await this.level(this.prisma, parentDealerId);
     const requests = await this.prisma.dealerRegistrationRequest.findMany({
-      where: { invite: { parentDealerId } }, select: pendingSelect, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      where: isAdmin ? {} : { invite: { parentDealerId } },
+      select: pendingSelect, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
     });
-    return requests.map(({ invite, ...request }) => ({
-      ...request, level, estimatedMonthlySales: request.estimatedMonthlySales?.toFixed() ?? null,
-      markupPercent: invite.markupPercent.toFixed(),
-    }));
+    return requests.map(({ invite, ...request }) => {
+      const inviter = invite.parentDealer;
+      const level = isAdmin && inviter
+        ? NETWORK_LABELS[inviter.parentDealerId == null ? 1 : 2]
+        : ownLevel;
+      return {
+        ...request, level, estimatedMonthlySales: request.estimatedMonthlySales?.toFixed() ?? null,
+        markupPercent: invite.markupPercent.toFixed(),
+        ...(isAdmin && { parentLabel: inviter ? parentLabel(inviter) : null }),
+      };
+    });
   }
 
   async review(actor: AuthUser, id: number, approve: boolean) {
-    const parentDealerId = actorParentId(actor);
+    const reviewerParentId = actorParentId(actor);
     if (typeof approve !== 'boolean') throw new BadRequestException('approve must be a boolean.');
     try {
       return await this.prisma.$transaction(async tx => {
+        // An administrator can approve in any branch, but the invitation remains
+        // the source of truth for the parent. Keep the parent/request lock order.
+        let parentDealerId = reviewerParentId;
+        if (reviewerParentId === null && approve) {
+          const pending = await tx.dealerRegistrationRequest.findUnique({
+            where: { id }, select: { invite: { select: { parentDealerId: true } } },
+          });
+          if (!pending) throw new NotFoundException('Pending request not found.');
+          parentDealerId = pending.invite.parentDealerId;
+        }
         const level = await this.level(tx, parentDealerId, true);
         if (approve && parentDealerId === null) {
           // Company invitation edits take this role lock before the invitation. Creating a user also needs the role FK.

@@ -24,7 +24,7 @@ function fixture(parentDealerId: number | null) {
   jest.mocked(captureDealerRegistrationConsent).mockReset();
   jest.mocked(applyDealerRegistrationConsent).mockReset();
   const members = new Map([1, 2, 3, 4].map((id) => [
-    id, { id, username: `network${id}`, idRole: role.id, role, dealerMode: 'EXTERNAL',
+    id, { id, username: `network${id}`, firstName: 'Ana', lastName: `Example${id}`, idRole: role.id, role, dealerMode: 'EXTERNAL',
       parentDealerId: id === 2 ? 1 : id === 3 ? 2 : null,
       isActive: true, deletedAt: null, networkSuspended: false },
   ]));
@@ -42,7 +42,7 @@ function fixture(parentDealerId: number | null) {
     role: { findUnique: jest.fn().mockResolvedValue(role) },
     user: {
       findUnique: jest.fn().mockImplementation(async ({ where }) => members.get(where.id) ?? null),
-      findUniqueOrThrow: jest.fn(),
+      findUniqueOrThrow: jest.fn().mockImplementation(async ({ where }) => members.get(where.id)),
       findMany: jest.fn().mockResolvedValue([]),
       findFirst: jest.fn().mockResolvedValue(null),
       create: jest.fn().mockResolvedValue({ id: 80, username: person.username, parentDealerId }),
@@ -225,7 +225,7 @@ describe('Dealer invitation registration', () => {
     expect(pending).not.toHaveProperty('invite');
   });
 
-  it.each([null, 1, 2])('notifies only the authorized reviewers when parent is %p', async parentId => {
+  it.each([null, 1, 2])('notifies administrators and preserves the original inviter notice when parent is %p', async parentId => {
     const { service, db, invite, request, notifications } = fixture(parentId);
     await service.submit(invite.token, person);
     const notice = expect.objectContaining({
@@ -240,12 +240,42 @@ describe('Dealer invitation registration', () => {
     } else {
       expect(notifications.createAndSend).toHaveBeenCalledWith(notice, db);
       expect(notifications.createAndSend.mock.calls[0][0].recipientId).toBe(parentId);
-      expect(notifications.createAndSendToRoles).not.toHaveBeenCalled();
+      expect(notifications.createAndSend.mock.calls[0][0].message).toBe(
+        `${person.username} submitted a ${parentId === 1 ? 'subdealer' : 'distributor'} application.`,
+      );
+      expect(notifications.createAndSendToRoles).toHaveBeenCalledWith(['admin'], expect.objectContaining({
+        dedupeKey: `dealer-registration:${request.id}:submitted:admin`,
+        message: expect.stringContaining(`Ana Example${parentId} (network${parentId})`),
+        actionUrl: `/dealers?registrationRequest=${request.id}`,
+      }), { db });
     }
+    expect(notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+  });
+
+  it('lists all branches for admin but only own requests for a dealer', async () => {
+    const { service, db, members, invite, request } = fixture(1);
+    const base = { id: request.id, estimatedMonthlySales: null };
+    db.dealerRegistrationRequest.findMany.mockResolvedValueOnce([
+      { ...base, invite: { ...invite, parentDealer: null } },
+      { ...base, invite: { ...invite, parentDealer: members.get(1) } },
+      { ...base, invite: { ...invite, parentDealer: members.get(2) } },
+    ]);
+    const result = await service.listPending(actor(9, 'admin'));
+    expect(result.map(({ level, parentLabel }) => [level, parentLabel])).toEqual([
+      ['Dealer', null], ['Subdealer', 'Ana Example1 (network1)'], ['Distributor', 'Ana Example2 (network2)'],
+    ]);
+    expect(db.dealerRegistrationRequest.findMany).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      where: {},
+    }));
+    await service.listPending(actor(1));
+    expect(db.dealerRegistrationRequest.findMany).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      where: { invite: { parentDealerId: 1 } },
+    }));
   });
 
   it.each([
     [null, actor(9, 'admin'), '-4.25', '-0.0425'], [1, actor(1), '35.125', '0.35125'], [2, actor(2), '0', '0'],
+    [1, actor(9, 'admin'), '4.25', '0.0425'], [2, actor(9, 'admin'), '6.5', '0.065'],
   ] as const)('creates the external account with the current invitation markup under parent %p', async (parentId, reviewer, currentPercent, expectedRatio) => {
     const { service, db, invite, request, welcome, notifications, rejections } = fixture(parentId);
     invite.markupPercent = new Prisma.Decimal(currentPercent);
@@ -274,7 +304,7 @@ describe('Dealer invitation registration', () => {
   });
 
   it.each([
-    [null, actor(4)], [1, actor(4)], [2, actor(1)], [2, actor(9, 'admin')],
+    [null, actor(4)], [1, actor(4)], [2, actor(1)],
   ] as const)('denies a reviewer outside the direct approval scope for parent %p', async (parentId, reviewer) => {
     const { service, db, request } = fixture(parentId);
     await expect(service.review(reviewer, request.id, true)).rejects.toThrow();
