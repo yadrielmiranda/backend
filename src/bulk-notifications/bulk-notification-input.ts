@@ -47,7 +47,7 @@ export function channels(content: BulkContent): BulkChannel[] {
 }
 
 export function displayChannels(content: BulkContent, archivedSharedPhoto = false) {
-  return channels(content).map(channel => channel === 'SMS' && archivedSharedPhoto && content.photoId ? 'MMS' : channel);
+  return channels(content).map(channel => channel === 'SMS' && (content.photoForPhone === true || archivedSharedPhoto) && content.photoId ? 'MMS' : channel);
 }
 
 export function draftInput(value: unknown, complete = false): NotificationDraft {

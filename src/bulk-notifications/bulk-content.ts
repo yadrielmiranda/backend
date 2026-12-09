@@ -6,6 +6,7 @@ export type BulkContent = {
   email: { subject: string; text: string; link: string | null } | null;
   sms: { text: string; link: string | null } | null;
   photoId: string | null;
+  photoForPhone?: true;
 };
 
 function invalid() {
@@ -43,15 +44,18 @@ function plain(value: unknown, limit: number, complete: boolean, singleLine = fa
 }
 
 export function normalizeBulkContent(value: unknown, complete: boolean): BulkContent {
-  const input = fields(value, ['email', 'sms', 'photoId']);
+  const input = fields(value, ['email', 'sms', 'photoId', 'photoForPhone']);
   const email = input.email == null ? null : fields(input.email, ['subject', 'text', 'link']);
   const sms = input.sms == null ? null : fields(input.sms, ['text', 'link']);
   if (complete && !email && !sms) throw invalid();
   if (input.photoId != null && (typeof input.photoId !== 'string' || !isUUID(input.photoId, '4'))) throw invalid();
+  if (input.photoForPhone != null && typeof input.photoForPhone !== 'boolean') throw invalid();
+  const phonePhoto = !!(sms && input.photoId && input.photoForPhone === true);
   return {
     email: email && { subject: plain(email.subject, 180, complete, true), text: plain(email.text, 8000, complete), link: safeLink(email.link) },
     sms: sms && { text: plain(sms.text, 1600, complete), link: safeLink(sms.link) },
-    photoId: email ? (input.photoId as string ?? null) : null,
+    photoId: email || phonePhoto ? (input.photoId as string ?? null) : null,
+    ...(phonePhoto ? { photoForPhone: true } : {}),
   };
 }
 
@@ -60,5 +64,6 @@ export function markBulkTest(content: BulkContent): BulkContent {
     email: content.email && { ...content.email, subject: '[PRUEBA] ' + content.email.subject, text: '[PRUEBA] ' + content.email.text },
     sms: content.sms && { ...content.sms, text: '[PRUEBA] ' + content.sms.text },
     photoId: content.photoId,
+    ...(content.photoForPhone ? { photoForPhone: true } : {}),
   };
 }

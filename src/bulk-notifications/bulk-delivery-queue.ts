@@ -4,6 +4,7 @@ import { createHmac } from 'node:crypto';
 import { PrismaService } from '@/prisma/prisma.service';
 import { SmsConsentService } from '@/sms/sms-consent.service';
 import { bulkRoles, parseBulkAudience, resolveBulkAudience, type BulkAudience, type BulkChannel, type BulkPurpose, type BulkRecipient } from './bulk-audience';
+import { BulkMmsMedia } from './bulk-mms-media';
 import { normalizeBulkContent, type BulkContent } from './bulk-content';
 import { BulkLiveTransport, bulkPromotionAddress, type BulkOutcome } from './bulk-live-transport';
 
@@ -18,7 +19,7 @@ export class BulkDeliveryQueue {
   private readonly logger = new Logger(BulkDeliveryQueue.name);
   private processing = false;
 
-  constructor(private readonly db: PrismaService, private readonly transport: BulkLiveTransport, private readonly consent: SmsConsentService) {}
+  constructor(private readonly db: PrismaService, private readonly transport: BulkLiveTransport, private readonly consent: SmsConsentService, private readonly mms: BulkMmsMedia) {}
 
   @Interval(interval)
   async processPending() {
@@ -82,9 +83,9 @@ export class BulkDeliveryQueue {
     }
     let content: BulkContent, audience: BulkAudience;
     try {
-      const { email, sms, photoId, deliveryMode } = entry.draft.content as BulkContent & { deliveryMode?: string };
+      const { email, sms, photoId, photoForPhone, deliveryMode } = entry.draft.content as BulkContent & { deliveryMode?: string };
       if (deliveryMode !== "LIVE") throw new Error("Invalid delivery mode");
-      content = normalizeBulkContent({ email, sms, photoId }, true);
+      content = normalizeBulkContent({ email, sms, photoId, photoForPhone }, true);
       audience = parseBulkAudience(entry.draft.audience);
     } catch {
       await finish({ status: 'SKIPPED', errorCode: 'UNAVAILABLE_CONTENT' }); return;
@@ -109,8 +110,13 @@ export class BulkDeliveryQueue {
       await finish({ status: 'SKIPPED', errorCode: Object.keys(check.summary.channels[channel]?.reasons ?? {})[0] ?? 'NO_LONGER_ELIGIBLE' });
       return;
     }
+    const mediaUrl = channel === 'SMS' && content.photoForPhone && content.photoId
+      ? this.mms.url(entry.draftId, content.photoId, snapshot.tokenKey, now) : undefined;
+    if (channel === 'SMS' && content.photoForPhone && !mediaUrl) {
+      await finish({ status: 'SKIPPED', errorCode: 'MMS_UNAVAILABLE' }); return;
+    }
     const result = channel === 'EMAIL' && content.email ? await this.transport.email(recipient.destination, content.email, photo, promotionAddress ?? undefined)
-      : channel === 'SMS' && content.sms ? await this.transport.sms(recipient.destination, content.sms)
+      : channel === 'SMS' && content.sms ? await this.transport.sms(recipient.destination, content.sms, mediaUrl)
       : { status: 'SKIPPED' as const, errorCode: 'CHANNEL_MISMATCH' };
     await finish(result);
     if (channel === 'SMS' && result.errorCode === '21610') await this.consent.recordProviderChoice(recipient.destination, null, 'STOP');

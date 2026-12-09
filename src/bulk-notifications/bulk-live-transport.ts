@@ -20,7 +20,7 @@ export async function bulkPromotionAddress(db: Prisma.TransactionClient) {
 
 export type BulkOutcome = { status: 'ACCEPTED' | 'DELIVERED' | 'FAILED' | 'UNKNOWN' | 'SKIPPED'; errorCode?: string; providerSid?: string };
 const escape = (text: string) => text.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
-const validSid = (sid: string) => /^SM[\da-f]{32}$/i.test(sid);
+const validSid = (sid: string) => /^(?:SM|MM)[\da-f]{32}$/i.test(sid);
 
 @Injectable()
 export class BulkLiveTransport {
@@ -92,12 +92,12 @@ export class BulkLiveTransport {
     }
   }
 
-  async sms(destination: string, content: NonNullable<BulkContent['sms']>): Promise<BulkOutcome> {
+  async sms(destination: string, content: NonNullable<BulkContent['sms']>, mediaUrl?: string): Promise<BulkOutcome> {
     const settings = this.smsSettings();
     if (!settings) return { status: 'SKIPPED', errorCode: 'SMS_UNAVAILABLE' };
     const message = this.messageForSms(content);
     if (message.length > 1600) return { status: 'FAILED', errorCode: 'SMS_TOO_LONG' };
-    const result = await deliverSms(settings, destination, message);
+    const result = await (mediaUrl ? deliverSms(settings, destination, message, mediaUrl) : deliverSms(settings, destination, message));
     const sid = result.providerMessageSid;
     if (result.status === 'ACCEPTED') return validSid(result.providerMessageSid)
       ? { status: 'ACCEPTED', providerSid: result.providerMessageSid } : { status: 'UNKNOWN', errorCode: 'INVALID_PROVIDER_RESPONSE' };

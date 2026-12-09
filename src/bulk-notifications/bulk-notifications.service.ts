@@ -8,11 +8,13 @@ import { BulkContent, markBulkTest, normalizeBulkContent } from './bulk-content'
 import { NotificationDraft, channels, displayChannels, draftInput, fields, integer, invalid, labelName, requiredPurpose, uuid } from './bulk-notification-input';
 
 import { destinationToken } from './bulk-delivery-queue';
+import { BulkMmsMedia } from './bulk-mms-media';
 import { BulkLiveTransport, bulkPromotionAddress } from './bulk-live-transport';
 
 type Tx = Prisma.TransactionClient;
 const pageSize = 25;
-// New simulations use email-only images. Untagged confirmed simulations keep their original preview.
+// Untagged confirmed simulations retain their original shared-photo preview.
+// New MMS deliveries require the explicit photoForPhone flag.
 type ArchivedContent = BulkContent & { photoDelivery?: 'EMAIL_ONLY'; deliveryMode?: 'LIVE' };
 const labelFields = { id: true, name: true, active: true } as const;
 const listFields = { id: true, title: true, labelId: true, purpose: true, revision: true, updatedAt: true } as const;
@@ -60,9 +62,21 @@ async function lockedDraft(db: Tx, id: string) {
 
 @Injectable()
 export class BulkNotificationsService {
-  constructor(private readonly db: PrismaService, private readonly transport: BulkLiveTransport) {}
+  constructor(private readonly db: PrismaService, private readonly transport: BulkLiveTransport, private readonly mms: BulkMmsMedia) {}
+
+  private async ensureMmsPhoto(tx: Tx, content: BulkContent, live: boolean) {
+    if (content.photoForPhone && content.photoId) {
+      const photo = await tx.bulkNotificationPhoto.findUnique({ where: { id: content.photoId }, select: { bytes: true } });
+      if (!photo) invalid('PHOTO_UNAVAILABLE');
+      if (photo.bytes.byteLength + Buffer.byteLength(this.transport.messageForSms(content.sms!), 'utf8') > 5_000_000)
+        invalid('BULK_MMS_TOO_LARGE');
+      if (live && !this.mms.origin())
+        throw new ServiceUnavailableException({ code: 'BULK_MMS_UNAVAILABLE', message: 'The public MMS media origin is not configured.' });
+    }
+  }
 
   private async ensureLiveChannels(tx: Tx, content: BulkContent, purpose: string | null) {
+    await this.ensureMmsPhoto(tx, content, this.transport.production);
     if (!this.transport.production) return;
     if (content.sms && (!this.transport.ready('SMS')))
       throw new ServiceUnavailableException({ code: 'BULK_SMS_UNAVAILABLE', message: 'Bulk SMS is unavailable.' });
@@ -167,8 +181,8 @@ export class BulkNotificationsService {
       where: { id, confirmedAt: { not: null } }, select: { content: true },
     });
     if (!row) throw new NotFoundException();
-    const { email, sms, photoId } = row.content as ArchivedContent;
-    const content = { email, sms, photoId };
+    const { email, sms, photoId, photoForPhone } = row.content as ArchivedContent;
+    const content = { email, sms, photoId, ...(photoForPhone ? { photoForPhone } : {}) };
     if ((row.content as ArchivedContent).deliveryMode !== "LIVE") return { content };
     const byStatus = await this.db.bulkNotificationDelivery.groupBy({ where: { draftId: id },
       by: ['channel', 'status'], _count: { _all: true } });
@@ -286,6 +300,7 @@ export class BulkNotificationsService {
         return response;
       }
       await requirePhoto(tx, content.photoId);
+      await this.ensureMmsPhoto(tx, content, false);
       for (const channel of channels(content)) {
         if (!await ownBulkTestDestination(tx, actorId, channel, purpose)) throw conflict('TEST_DESTINATION_UNAVAILABLE');
       }

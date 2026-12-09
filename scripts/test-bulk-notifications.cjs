@@ -27,7 +27,7 @@ let created = false, app, db, queue, transport;
 const delivered = [];
 const useMockLive = { production: false, ready: () => true, emailLimit: () => 50, messageForSms: content => content.text,
   email: async (to, content, photo, promotionAddress) => { delivered.push({ channel: 'EMAIL', to, content, photo, promotionAddress }); return { status: 'ACCEPTED' }; },
-  sms: async (to, content) => { delivered.push({ channel: 'SMS', to, content }); return { status: 'ACCEPTED', providerSid: 'SM' + 'a'.repeat(32) }; },
+  sms: async (to, content, mediaUrl) => { delivered.push({ channel: 'SMS', to, content, mediaUrl }); return { status: 'ACCEPTED', providerSid: (mediaUrl ? 'MM' : 'SM') + 'a'.repeat(32) }; },
   smsStatus: async () => ({ status: 'DELIVERED' })
 };
 async function seed() {
@@ -78,12 +78,15 @@ async function fixture() {
   assert.equal(configuredProduction.ready('SMS'), true);
   const { Reflector } = require('@nestjs/core');
   const { ValidationPipe, UnauthorizedException } = require('@nestjs/common');
+  const { BulkMmsMedia } = require('../src/bulk-notifications/bulk-mms-media');
+  const { IS_PUBLIC_KEY } = require('../src/auth/public.decorator');
   const { PrismaService } = require('../src/prisma/prisma.service');
   const { BulkNotificationsModule } = require('../src/bulk-notifications/bulk-notifications.module');
   const { JwtAuthGuard } = require('../src/auth/guards/auth/auth.guard');
   const { RolesGuard } = require('../src/auth/guards/roles/roles.guard');
   const { ResponsePrivacyInterceptor } = require('../src/common/response-privacy.interceptor');
   const auth = { canActivate(ctx) {
+    if (Reflect.getMetadata(IS_PUBLIC_KEY, ctx.getHandler())) return true;
     const req = ctx.switchToHttp().getRequest();
     const user = actors[req.get('fixture-actor')];
     if (!user) throw new UnauthorizedException();
@@ -92,6 +95,7 @@ async function fixture() {
   } };
   const module = await Test.createTestingModule({ imports: [BulkNotificationsModule] })
     .overrideProvider(PrismaService).useValue(db)
+    .overrideProvider(BulkMmsMedia).useValue(new BulkMmsMedia({ get: () => 'https://api.example.invalid' }))
     .overrideProvider(BulkLiveTransport).useValue(useMockLive).overrideGuard(JwtAuthGuard).useValue(auth).compile();
   queue = module.get(BulkDeliveryQueue);
   app = module.createNestApplication();
@@ -348,6 +352,26 @@ async function exerciseLive(http) {
   await queue.processPending();
   assert.deepEqual((await get('/history/' + sms2.id).expect(200)).body.delivery, [{ channel: 'SMS', status: 'DELIVERED', count: 1 }]);
   assert.equal(delivered.filter(m => m.channel === 'SMS').length, 1);
+  const photo = await db.bulkNotificationPhoto.create({ data: { id: randomUUID(), createdById: actors.admin.id,
+    bytes: new Uint8Array([255, 216, 255, 217]) } });
+  const mms = await ready('SERVICE', { email: null, sms: { text: 'Photo and caption', link: null }, photoId: photo.id, photoForPhone: true });
+  await mms.confirm().expect(201);
+  await db.bulkNotificationDispatchSlot.updateMany({ data: { availableAt: new Date(0) } });
+  await queue.processPending();
+  const phoneSends = delivered.filter(m => m.channel === 'SMS');
+  assert.equal(phoneSends.length, 2, 'One earlier SMS and one MMS only');
+  assert.equal(phoneSends[0].mediaUrl, undefined);
+  assert.equal(phoneSends[1].content.text, 'Photo and caption');
+  const url = new URL(phoneSends[1].mediaUrl);
+  const route = url.pathname + url.search;
+  await http.head(route).expect('Content-Type', /image\/jpeg/).expect(200);
+  const fetched = await http.get(route).expect('Content-Type', /image\/jpeg/).expect(200);
+  assert.deepEqual(fetched.body, Buffer.from(photo.bytes));
+  await http.get(route.replace(photo.id, randomUUID())).expect(404);
+  await http.get(url.pathname).expect(404);
+  await http.get(root + '/media/' + photo.id).expect(401);
+  const mmsHistory = (await get('/overview').expect(200)).body.history.find(item => item.id === mms.id);
+  assert.deepEqual(mmsHistory.channels, ['MMS']);
   useMockLive.production = false;
   console.log('PASS live queue with fake providers, local transport lockout, service and promotional email without preferences, STOP before dispatch and SMS delivery receipt, and no duplicate sends');
 }

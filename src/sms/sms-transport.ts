@@ -7,8 +7,9 @@ export type SmsDeliveryResult =
 type TwilioResponse = { sid?: string; status?: string; code?: number; error_code?: number };
 
 /** One provider attempt. Callers enforce environment, consent, claiming and retries. */
-export async function deliverSms(settings: SmsSettings, phone: string, message: string): Promise<SmsDeliveryResult> {
+export async function deliverSms(settings: SmsSettings, phone: string, message: string, mediaUrl?: string): Promise<SmsDeliveryResult> {
   const body = new URLSearchParams({ To: phone, MessagingServiceSid: settings.service, Body: message });
+  if (mediaUrl) body.set('MediaUrl', mediaUrl);
   let response: AxiosResponse<TwilioResponse>;
   try {
     response = await axios.post<TwilioResponse>(

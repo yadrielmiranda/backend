@@ -19,6 +19,14 @@ describe('notification content', () => {
     expect(() => normalizeBulkContent(sms('<b>Hours</b>'), true)).toThrow();
     expect(() => normalizeBulkContent({ ...sms('Hours'), photoId: 'https://example.org/photo.jpg' }, true)).toThrow();
   });
+  it('keeps existing email photos private to email unless phone media is explicitly selected', () => {
+    const photoId = 'a37e3f4c-1912-406a-b0df-40a7083b3622';
+    expect(normalizeBulkContent({ ...sms('Hours'), photoId }, true).photoId).toBeNull();
+    const next = normalizeBulkContent({ ...sms('Hours'), photoId, photoForPhone: true }, true);
+    expect(next).toMatchObject({ photoId, photoForPhone: true });
+    expect(markBulkTest(next)).toMatchObject({ photoId, photoForPhone: true, sms: { text: '[PRUEBA] Hours' } });
+    expect(() => normalizeBulkContent({ ...sms('Hours'), photoId, photoForPhone: 'true' }, true)).toThrow();
+  });
   it('marks both channels for a self-test without editing the notification', () => {
     const content = normalizeBulkContent({ ...sms('Short'), email: { subject: 'Hours', text: 'Long version' } }, true);
     const marked = markBulkTest(content);

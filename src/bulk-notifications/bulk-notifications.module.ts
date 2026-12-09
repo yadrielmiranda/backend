@@ -6,6 +6,7 @@ import { ConfigModule } from '@nestjs/config';
 import { SmsConsentModule } from '@/sms/sms-consent.module';
 import { BulkLiveTransport } from './bulk-live-transport';
 import { BulkDeliveryQueue } from './bulk-delivery-queue';
+import { BulkMmsMedia, BulkMmsMediaController } from './bulk-mms-media';
 import { BulkMediaController } from './bulk-content-media.controller';
 import { BulkNotificationsService } from './bulk-notifications.service';
 
@@ -68,6 +69,6 @@ export class BulkNotificationsController {
 }
 
 @Module({ imports: [PrismaModule, ConfigModule, SmsConsentModule],
-  controllers: [BulkNotificationsController, BulkMediaController],
-  providers: [BulkNotificationsService, BulkLiveTransport, BulkDeliveryQueue] })
+  controllers: [BulkNotificationsController, BulkMediaController, BulkMmsMediaController],
+  providers: [BulkNotificationsService, BulkLiveTransport, BulkDeliveryQueue, BulkMmsMedia] })
 export class BulkNotificationsModule {}
