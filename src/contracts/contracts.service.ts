@@ -1,3 +1,6 @@
+import { NotificationsService } from '@/notifications/notifications.service';
+import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
+import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 import { canAccessOwner } from '@/dealer-network/dealer-network';
 import { canShareEstimate } from '@/estimates/public-share/estimate-share-access';
 import { materialChangePreview } from './material-change-preview';
@@ -76,6 +79,7 @@ export class ContractsService {
     private readonly storage: ContractStorageService,
     private readonly pdf: ContractPdfService,
     @Optional() private readonly materialRevisions?: MaterialRevisionsService,
+    private readonly notifications?: NotificationsService,
   ) {}
 
   private transaction<T>(
@@ -746,6 +750,8 @@ export class ContractsService {
       });
       const receiptKey = `${randomUUID()}.receipt.pdf`;
       await this.storage.put(receiptKey, receipt);
+      const before = this.notifications
+        ? await readInstallmentNoticeEligibility(db, estimate.id) : null;
       const signed = await db.estimateAgreement.update({
         where: { id },
         data: {
@@ -776,6 +782,10 @@ export class ContractsService {
           message: `Estimate #${estimate.number} agreement revision ${agreement.revision} signed by ${name}.`,
         },
       });
+      if (this.notifications) {
+        const after = await readInstallmentNoticeEligibility(db, estimate.id);
+        await sendNewInstallmentNotices(db, this.notifications, before, after);
+      }
       return { current: this.agreementInfo(signed) };
     });
   }

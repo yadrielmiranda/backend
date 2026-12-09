@@ -12,6 +12,7 @@ export function registrationReviewerRole({ dedupeKey }: NotificationEvent): 'adm
 // Keep account/network notices and repeated public-view pings out of this scope.
 const ownerProjectEvents = [
   /^estimate:\d+:order-review:owner$/,
+  /^estimate:\d+:due:(?:installment|material|installation_deposit|installation|permit|delivery|extra):\d+$/,
   /^order:\d+:created:owner$/,
   /^order:\d+:status:\d+:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/,
   /^order:\d+:installation-balance-due$/,

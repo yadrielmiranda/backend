@@ -1,6 +1,7 @@
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { PlanSnapshot, planRows } from '@/payment-plans/payment-plan';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
+import { InstallationWorkflowController } from './installation-workflow.controller';
 import { InstallationWorkflowService } from './installation-workflow.service';
 import { InstallationAppointmentResponse } from './dto/installation-workflow.dto';
 
@@ -97,6 +98,36 @@ describe('Installation scheduling follows the payment plan', () => {
     expect(buildPaymentSchedule(f.estimate)?.next).toMatchObject({ kind: 'CITY_FEE', balance: '200.00', status: 'DUE' });
     expect(buildPaymentSchedule(f.estimate)?.rows.find(row => row.sequence === 3)?.status).toBe('UPCOMING');
     expect(f.estimate.payments).toHaveLength(3);
+  });
+
+  it.each([false, true])('announces the final installment on completion only if City Fee is already settled (%s)', async cityFeeSettled => {
+    const f = fixture();
+    f.job.status = 'IN_PROGRESS';
+    f.estimate.order.status.name = 'Installation in progress';
+    if (cityFeeSettled) f.estimate.payments.push({ type: 'INSTALLMENT', status: 'PAID', sequence: 101, baseAmount: '200.00' });
+    f.estimate.user = {
+      id: 7, role: { name: 'client' }, isActive: true, firstName: 'Robin', lastName: 'Test',
+      email: 'robin@example.test', phone: '+12025550100', street: '100 Test Street',
+      city: 'Miami', state: 'FL', postalCode: '33101',
+    };
+    f.tx.orderStatus.findUnique.mockResolvedValue({ id: 7, name: 'Installed' });
+    f.tx.order.update.mockImplementation(async () => Object.assign(f.estimate.order, { status: { name: 'Installed' } }));
+    f.tx.eventLog.findMany = jest.fn(async () => []);
+    f.tx.eventLog.createMany = jest.fn();
+    const controller = new InstallationWorkflowController(f.workflow);
+    await controller.complete(20, { user: admin } as never);
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    const [notice, db] = f.notifications.createAndSend.mock.calls[0];
+    expect(db).toBe(f.tx);
+    expect(notice.recipientId).toBe(7);
+    if (cityFeeSettled) {
+      expect(notice.message).toContain('The status of your order #ORD-1012 has changed to "Installed".');
+      expect(notice.message).toContain('$238.51');
+    } else {
+      expect(notice.message).toBe('Installation completed for Order #ORD-1012.');
+    }
+    expect(notice.message).not.toContain('City Fee');
+    expect(notice.actionUrl).toContain('/orders/12');
   });
 
   it('keeps scheduling and starting blocked when the required release installment is unpaid', async () => {

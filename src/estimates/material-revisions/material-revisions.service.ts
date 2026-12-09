@@ -19,6 +19,8 @@ import { savedPromotions } from '@/promotions/promotion-pricing';
 import { EstimatePieceCalculatorService, type CalculatedPieceCombined } from '@/estimates/calculation/estimate-piece-calculator.service';
 import { InstallationWorkflowService, revisionPieceInclude, type RevisionPieceRecord } from '@/installation/installation-workflow.service';
 import { agreementEstimateInclude, invalidateChangedAgreements } from '@/contracts/agreement-content';
+import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
+import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 import { refreshScheduledInstallation, synchronizeScheduleChanges } from '@/payment-plans/payment-schedule';
 import { calculateEstimateDiscount } from '@/estimates/discounts/estimate-discount';
 import { calculateMaterialFinancials } from '@/orders/order-material-financials';
@@ -72,11 +74,20 @@ export class MaterialRevisionsService {
     return estimate;
   }
 
-  private transaction<T>(estimateId: number, work: (db: Prisma.TransactionClient) => Promise<T>) {
+  private transaction<T>(
+    estimateId: number,
+    work: (db: Prisma.TransactionClient) => Promise<T>,
+    compareInstallments = false,
+  ) {
     return this.prisma.$transaction(async db => {
       await db.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
+      const before = compareInstallments ? await readInstallmentNoticeEligibility(db, estimateId) : null;
       const result = await work(db);
       await invalidateChangedAgreements(db, estimateId);
+      if (compareInstallments) {
+        const after = await readInstallmentNoticeEligibility(db, estimateId);
+        await sendNewInstallmentNotices(db, this.notifications, before, after);
+      }
       return result;
     }, { maxWait: 15000, timeout: 90000 });
   }
@@ -599,7 +610,7 @@ export class MaterialRevisionsService {
           actionUrl: `/estimates/${estimateId}/material-revisions`, actionLabel: 'Review material changes',
           dedupeKey: `material-revision:${revisionId}:approval` }, db);
       }
-    });
+    }, true);
     return this.get(estimateId, actor);
   }
 
@@ -636,7 +647,7 @@ export class MaterialRevisionsService {
         await db.estimateAgreement.updateMany({ where: { materialRevisionId: revisionId, invalidatedAt: null }, data: { invalidatedAt: new Date() } });
         await this.audit(db, revision, actor.id, `${dto.decision === 'REJECT' ? 'Rejected' : 'Canceled'}. Original material and payments preserved.`);
       }
-    });
+    }, true);
     return this.get(estimateId, actor);
   }
 

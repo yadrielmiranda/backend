@@ -826,7 +826,7 @@ describe('PaymentsService reconciliation', () => {
       const f = receiptHarness();
       const effects = jest.spyOn(f.service as any, 'ensurePaidPaymentEffects').mockResolvedValue(false);
       const notice = jest.spyOn(f.service as any, 'notifyPaymentCollection').mockResolvedValue(undefined);
-      const tx = { $queryRaw: jest.fn().mockResolvedValue([]), payment: {
+      const tx = { $queryRaw: jest.fn().mockResolvedValue([]), estimate: { findUnique: jest.fn().mockResolvedValue(null) }, payment: {
         findMany: jest.fn().mockResolvedValue([payment]), findUniqueOrThrow: jest.fn().mockResolvedValue(confirmed), update: jest.fn().mockResolvedValue(confirmed),
       } };
       await (f.service as any).processPaidCheckoutSession(tx, { id: payment.stripeSessionId, payment_status: 'paid', payment_intent: 'pi_test_125000', amount_total: 125000, currency: 'usd' });
@@ -1006,7 +1006,7 @@ describe('PaymentsService reconciliation', () => {
           status: { id: 1, name: 'Pending' },
         }),
       },
-      estimate: { update: jest.fn().mockResolvedValue({}) },
+      estimate: { findUnique: jest.fn().mockResolvedValue(null), update: jest.fn().mockResolvedValue({}) },
       eventLog: { create: jest.fn().mockResolvedValue({}) },
     };
     const prisma = {

@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { InstallationWorkflowController } from './installation-workflow.controller';
 import { InstallationWorkflowService } from './installation-workflow.service';
 import { installationQuoteContent } from './installation-quote-comparison';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
@@ -116,6 +117,155 @@ function fixture() {
   }
   return { workflow, job, estimate, piece, original, tx, notifications, calculator, ensureRevision, upsert, deposit, confirm };
 }
+
+async function readyForSubmit() {
+  const f = fixture();
+  await f.deposit();
+  await f.confirm();
+  const contact = {
+    firstName: 'Robin', lastName: 'Example', email: 'robin@example.test', phone: '+12025550100',
+    street: '100 Test Street', city: 'Miami', state: 'FL', postalCode: '33101',
+  };
+  Object.assign(f.estimate, {
+    user: { id: 7, role: { name: 'dealer' }, isActive: true, dealerMode: 'EXTERNAL', ...contact },
+    ...Object.fromEntries(Object.entries(contact).map(([k, v]) => ['customer' + k[0].toUpperCase() + k.slice(1), v])),
+    dealerModeSnapshot: 'EXTERNAL', customerTotalPayable: '528.30',
+    installationJob: f.job, payments: f.job.payments, materialRevisions: [],
+    paymentPlanSnapshot: { version: 1, name: 'Split', planId: null, definition: {
+      withInstallation: [{ milestone: 'ORDER', basis: 'PROJECT', percent: 50 }, { milestone: 'RELEASE', basis: 'PROJECT', percent: 50 }],
+      withoutInstallation: [{ milestone: 'ORDER', basis: 'MATERIAL', percent: 100 }],
+    } },
+  });
+  // Run the submit controller through the actual agreement/estimate transaction and notification routing.
+  f.workflow.withAgreementJobTransaction.mockRestore();
+  f.workflow.prisma = f.tx;
+  f.tx.$transaction = async (work: (db: typeof f.tx) => unknown) => work(f.tx);
+  f.tx.$queryRaw = jest.fn(async () => [{ id: f.estimate.id, paymentPlanSnapshot: f.estimate.paymentPlanSnapshot }]);
+  f.tx.estimateAgreement = { findMany: jest.fn(async () => []), findFirst: jest.fn(async () => null) };
+  f.tx.eventLog.findMany = jest.fn(async () => []);
+  f.tx.eventLog.createMany = jest.fn();
+  f.notifications.createAndSend.mockClear();
+  f.notifications.createAndSendToRoles.mockClear();
+  const controller = new InstallationWorkflowController(f.workflow);
+  return { ...f, submit: () => controller.submit(22, {}, { user: admin } as never) };
+}
+
+describe('First unchanged remeasurement payment notice', () => {
+  it.each(['EXTERNAL', 'INTERNAL'])('uses the %s payer price, including deposit credit, once', async mode => {
+    const f = await readyForSubmit();
+    f.estimate.user.dealerMode = f.estimate.dealerModeSnapshot = mode;
+    await f.submit();
+    await expect(f.submit()).rejects.toThrow('already ready');
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    const [notice, tx] = f.notifications.createAndSend.mock.calls[0];
+    expect(tx).toBe(f.tx);
+    expect(notice.recipientId).toBe(7);
+    expect(notice.message).toMatch(/unchanged/i);
+    expect(notice.message).toMatch(/no approval/i);
+    expect(notice.message).toContain(mode === 'INTERNAL' ? '$264.15' : '$164.15');
+    expect(notice.message).not.toContain(mode === 'INTERNAL' ? '$164.15' : '$264.15');
+    expect(notice.message).toMatch(mode === 'INTERNAL' ? /share.*customer/i : /first order payment/i);
+    expect(notice.actionUrl).toContain('/estimates/22/edit');
+    expect(f.estimate.order).toBeNull();
+  });
+
+  it('keeps the owner update private from the parent payment and uses the parent price', async () => {
+    const f = await readyForSubmit();
+    f.estimate.networkBillingPriceT = dec(600);
+    f.estimate.dealerNetworkSnapshot = {
+      version: 1, payerType: 'ACCOUNT_OWNER', billingIndex: 0, billingAccountId: 5, billingTaxRate: '0',
+      payer: { name: 'Parent', email: null, phone: null },
+      nodes: [{ id: 5, mode: 'EXTERNAL' }, { id: 7, mode: 'EXTERNAL' }],
+    };
+    f.tx.user = { findUnique: jest.fn(async ({ where }) => where.id === 5
+      ? { id: 5, role: { name: 'dealer' }, isActive: true } : { parentDealerId: 5, parentDealer: null }) };
+    await f.submit();
+    const notices = f.notifications.createAndSend.mock.calls.map(([notice]) => notice);
+    expect(notices).toHaveLength(2);
+    expect(notices.find(n => n.recipientId === 7)?.message).toBe(
+      'Remeasurement for Estimate #190931 is complete. Measurements and prices are unchanged; no approval is required.',
+    );
+    const parent = notices.find(n => n.recipientId === 5);
+    expect(parent.message).toContain('$300.00');
+    expect(parent.message).not.toContain('$164.15');
+    expect(parent.actionUrl).toContain('/estimates/22/edit');
+  });
+
+  it('keeps the legacy parent-billed remeasurement operational when the edit page has the child price', async () => {
+    const f = await readyForSubmit();
+    Object.assign(f.estimate, {
+      paymentPlanSnapshot: null, priceT: dec(1300), taxRate: dec(0), taxAmount: dec(0), totalPayable: dec(1300), networkBillingPriceT: dec(1000),
+      dealerNetworkSnapshot: {
+        version: 1, payerType: 'ACCOUNT_OWNER', billingIndex: 0, billingAccountId: 5, billingTaxRate: '0',
+        payer: { name: 'Parent', email: null, phone: null },
+        nodes: [{ id: 5, mode: 'EXTERNAL' }, { id: 7, mode: 'EXTERNAL' }],
+      },
+    });
+    f.piece.price = dec(650);
+    f.tx.piece = { findMany: jest.fn(async () => [{ price: f.piece.price, qty: f.piece.qty }]) };
+    const parent = { id: 5, role: { name: 'dealer' }, isActive: true };
+    f.tx.user = { findUnique: jest.fn(async ({ where }) => where.id === parent.id
+      ? parent : { parentDealerId: parent.id, parentDealer: null }) };
+    f.tx.globalParameter = { findUnique: jest.fn(async () => null) };
+
+    await f.submit();
+    const checkout = await f.workflow.getPaymentContext(22, 'MATERIAL', undefined, undefined, parent, f.tx, { preview: true });
+    expect(checkout.baseAmount.toFixed(2)).toBe('1000.00');
+    expect(f.estimate.totalPayable.toFixed(2)).toBe('1300.00');
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSend.mock.calls[0][0]).toMatchObject({
+      recipientId: 7, message: 'Remeasurement for Estimate #190931 is complete. Measurements and prices are unchanged; no approval is required.',
+      actionLabel: 'Open estimate', actionUrl: '/estimates/22/edit',
+    });
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+    expect(f.tx.eventLog.createMany).not.toHaveBeenCalled();
+  });
+
+  it('preserves the admin approval notice when Submit Quote finds changed measurements', async () => {
+    const f = await readyForSubmit();
+    await f.workflow.updateMeasurement(22, 1, { widthIn: 54 }, admin);
+    f.notifications.createAndSend.mockClear();
+    f.notifications.createAndSendToRoles.mockClear();
+    await f.submit();
+    expect(f.job.status).toBe('ADMIN_APPROVAL_PENDING');
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles.mock.calls[0][1].message).toMatch(/awaiting admin approval/);
+    expect(f.tx.eventLog.createMany).not.toHaveBeenCalled();
+  });
+
+  it('announces confirmation when the deposit covers the first installment', async () => {
+    const f = await readyForSubmit();
+    f.job.payments[0].baseAmount = '450.00';
+    await f.submit();
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    const [notice] = f.notifications.createAndSend.mock.calls[0];
+    expect(notice.message).toMatch(/confirm/i);
+    expect(notice.message).toContain('$0.00');
+    expect(notice.actionLabel).toBe('Review and confirm');
+  });
+
+  it.each(['pending', 'missing contact', 'no paid deposit', 'legacy permit'])('preserves just the original owner notice for %s', async condition => {
+    const f = await readyForSubmit();
+    if (condition === 'pending') f.job.payments.push({ type: 'INSTALLMENT', sequence: 1, status: 'PENDING' });
+    if (condition === 'missing contact') f.estimate.customerPhone = null;
+    if (condition === 'no paid deposit') {
+      f.job.depositAmountSnapshot = dec(0);
+      f.job.payments.splice(0);
+    }
+    if (condition === 'legacy permit') {
+      f.estimate.paymentPlanSnapshot = null;
+      f.job.permit = { status: 'PAYMENT_PENDING', cityFee: null };
+    }
+    await f.submit();
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSend.mock.calls[0][0].message).toBe(
+      'Remeasurement for Estimate #190931 is complete. Measurements and prices are unchanged; no approval is required.',
+    );
+    expect(f.tx.eventLog.createMany).not.toHaveBeenCalled();
+  });
+});
 
 describe('Submitting remeasurement', () => {
   it('retains the quote and enables the first installment with the deposit credit', async () => {

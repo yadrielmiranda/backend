@@ -166,6 +166,92 @@ describe('NotificationSmsService', () => {
     });
   });
 
+  describe('pending order payments', () => {
+    it.each([
+      ['INTERNAL', 'estimate:22:due:installment:2', '#estimate-payment',
+        'Order #ORD-1021. Material release $700.00 due. Share the payment link with your customer.'],
+      ['EXTERNAL', 'estimate:22:due:extra:3', '#order-additional-payments',
+        'Order #ORD-1021. Extra charge #3 $250.00 due. Review and pay in the portal.'],
+      ['INTERNAL', 'order:21:status:4:2026-11-18T14:30:00.000Z', '#pickup-delivery',
+        'The status of your order #ORD-1021 has changed to "Preparing for pickup". Material release $700.00 due. Choose Pickup or Delivery. Share the payment link with your customer.'],
+    ] as const)('texts the authorized %s dealer the portal action for %s', async (mode, key, anchor, message) => {
+      const f = fixture();
+      const recipientId = mode === 'INTERNAL' ? 7 : 91;
+      f.user.role.name = 'dealer';
+      f.user.dealerMode = mode;
+      Object.assign(f.notification, { recipientId, dedupeKey: key, message, actionUrl: '/orders/21' + anchor });
+      await f.service.enqueue(f.notification, f.db as never);
+      expect(f.db.user.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: recipientId } }));
+      expect(f.db.notificationSms.create).toHaveBeenCalledWith({
+        data: { notificationId: 10, phone, consentedAt: acceptedAt },
+      });
+      await f.service.processPending();
+      expect(post).toHaveBeenCalledTimes(1);
+      const form = new URLSearchParams(post.mock.calls[0][1] as string);
+      expect(form.get('To')).toBe(phone);
+      expect(form.get('Body')).toContain(message);
+      expect(form.get('Body')).toContain('https://portal.example.test/orders/21' + anchor);
+      expect(form.get('Body')).toContain('Reply STOP');
+    });
+
+    it.each(['missing consent', 'revoked after enqueue', 'provider STOP'])('suppresses installment SMS for %s', async reason => {
+      const f = fixture();
+      f.user.role.name = 'dealer';
+      f.user.dealerMode = 'INTERNAL';
+      f.notification.dedupeKey = 'estimate:22:due:installment:2';
+      if (reason === 'missing consent') f.user.smsConsent.enabled = false;
+      await f.service.enqueue(f.notification, f.db as never);
+      expect(f.db.notificationSms.create).toHaveBeenCalledTimes(reason === 'missing consent' ? 0 : 1);
+      if (reason === 'revoked after enqueue') f.user.smsConsent.revokedAt = new Date();
+      if (reason === 'provider STOP') f.db.smsPhoneBlock.findUnique.mockResolvedValue({ phone });
+      await f.service.processPending();
+      expect(post).not.toHaveBeenCalled();
+      expect(f.row.status).toBe('SKIPPED');
+    });
+  });
+
+  describe('unchanged remeasurement before order creation', () => {
+    const path = '/estimates/22/edit#estimate-payment';
+
+    it.each([
+      ['installation:5:remeasurement-unchanged:owner', path, true],
+      ['estimate:22:due:installment:1', path, true],
+      ['estimate:22:due:material:1', path, true],
+      ['installation:5:remeasurement-unchanged:owner', '/estimates/22/edit', false],
+      ['estimate:22:due:installment:1', '/estimates/33/edit#estimate-payment', false],
+      ['estimate:22:due:delivery:1', path, false],
+      ['installation:5:completed:owner', path, false],
+      ['estimate:22:due:material:1', 'https://outside.example.test' + path, false],
+    ] as const)('links the estimate payment action only for the matching event (%s, %s)', async (key, actionUrl, linked) => {
+      const f = fixture();
+      f.user.role.name = 'dealer';
+      f.user.dealerMode = key.startsWith('estimate:') ? 'EXTERNAL' : 'INTERNAL';
+      Object.assign(f.notification, { dedupeKey: key, actionUrl, message: 'Remeasurement completed for Estimate #190931.' });
+      await f.service.enqueue(f.notification, f.db as never);
+      await f.service.processPending();
+      expect(post).toHaveBeenCalledTimes(1);
+      const body = new URLSearchParams(post.mock.calls[0][1] as string).get('Body')!;
+      expect(body).toContain(f.notification.message);
+      expect(body.includes('https://')).toBe(linked);
+      if (linked) expect(body).toContain('https://portal.example.test' + path);
+      expect(body).toContain('Reply STOP');
+    });
+
+    it.each(['revoked', 'STOP'])('skips an already queued parent installment SMS after %s', async reason => {
+      const f = fixture();
+      f.user.role.name = 'dealer';
+      f.user.dealerMode = 'EXTERNAL';
+      Object.assign(f.notification, { recipientId: 91, dedupeKey: 'estimate:22:due:installment:1', actionUrl: path });
+      await f.service.enqueue(f.notification, f.db as never);
+      expect(f.db.notificationSms.create).toHaveBeenCalledTimes(1);
+      if (reason === 'STOP') f.db.smsPhoneBlock.findUnique.mockResolvedValue({ phone });
+      else f.user.smsConsent.revokedAt = new Date();
+      await f.service.processPending();
+      expect(post).not.toHaveBeenCalled();
+      expect(f.row.status).toBe('SKIPPED');
+    });
+  });
+
   describe('dealer application reviewers', () => {
     function reviewerFixture(audience: string) {
       const f = fixture();

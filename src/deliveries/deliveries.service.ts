@@ -1,5 +1,7 @@
 import { decimalAmount, paidPrincipal, paymentIsCovered } from '@/payments/payment-accounting';
 import { normalizeAddressLine2 } from '@/common/address-line2';
+import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
+import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 import { companySalesTaxRate } from '@/dealer-network/dealer-network';
 import { assertScheduleMilestone } from '@/payment-plans/payment-schedule';
 import { assertDirectFactoryPickup, recordDirectFactoryPickup } from '@/warehouse/factory-fulfillment';
@@ -602,10 +604,12 @@ export class DeliveriesService {
     }
 
     const delivery = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${order.idEst} FOR UPDATE`;
       const currentSettings = await tx.warehouseDeliverySettings.findUnique({ where: { id: 1 } });
       if (currentSettings?.revision !== configuration.revision) {
         throw new ConflictException('Delivery settings changed. Please calculate delivery again.');
       }
+      const before = await readInstallmentNoticeEligibility(tx, order.idEst);
       const latest = await tx.orderDelivery.findFirst({
         where: { orderId },
         orderBy: { sequence: 'desc' },
@@ -673,6 +677,8 @@ export class DeliveriesService {
           },
         });
       }
+      const after = await readInstallmentNoticeEligibility(tx, order.idEst);
+      await sendNewInstallmentNotices(tx, this.notifications, before, after);
       return created;
     });
 
@@ -692,16 +698,7 @@ export class DeliveriesService {
       },
     });
 
-    if (isStaff(role)) {
-      await this.notifications.createAndSend({
-        recipientId: order.userId,
-        actorId: actor.id,
-        message: `${deliveryLabel(type)} for Order #${order.number} is ready for payment.`,
-        actionUrl: `/orders/${order.id}`,
-        actionLabel: 'Open payment',
-        dedupeKey: `order:${order.id}:delivery:${delivery.id}:payment:owner`,
-      });
-    } else {
+    if (!isStaff(role)) {
       await this.notifications.createAndSendToRoles(['admin'], {
         message: `Delivery was selected for Order #${order.number}.`,
         actionUrl: `/orders/${order.id}`,

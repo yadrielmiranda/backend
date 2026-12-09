@@ -43,7 +43,9 @@ import {
 import { calculateEstimateDiscount, discountedInstallationTotal } from '@/estimates/discounts/estimate-discount';
 import { buildEstimateInstallationSummary, estimateInstallationSummarySelect } from '@/estimates/reporting/estimate-installation-summary';
 import { buildEstimateCustomerChargeSummary } from '@/estimates/estimate-customer-charges.summary';
-import { orderStatusNotification } from './order-status-notification';
+import { orderStatusChangedMessage, orderStatusNotification } from './order-status-notification';
+import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
+import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 
 const orderDetailsInclude = {
   ...referralReportOrderInclude,
@@ -381,27 +383,52 @@ export class OrdersService {
       if (!live || live.statusId !== current.statusId || live.updatedAt.getTime() !== current.updatedAt.getTime())
         throw new ConflictException('This order changed. Refresh it before updating its status.');
       if (statusWillChange) await assertMaterialReadyForFactory(tx, current.idEst);
-      return tx.order.update({
-      where: { id },
-      data,
-      include: {
-        status: true,
-        estimate: { include: { user: true } },
-        user: { include: { role: true } },
-        payment: true,
-        extraCharges: {
-          orderBy: { sequence: 'asc' },
-          include: {
-            lines: { orderBy: { sortOrder: 'asc' } },
-            payment: true,
+      const before = statusWillChange ? await readInstallmentNoticeEligibility(tx, current.idEst) : null;
+      const saved = await tx.order.update({
+        where: { id },
+        data,
+        include: {
+          status: true,
+          estimate: { include: { user: true } },
+          user: { include: { role: true } },
+          payment: true,
+          extraCharges: {
+            orderBy: { sequence: 'asc' },
+            include: {
+              lines: { orderBy: { sortOrder: 'asc' } },
+              payment: true,
+            },
+          },
+          deliveries: {
+            orderBy: { sequence: 'asc' },
+            include: { payment: true },
           },
         },
-        deliveries: {
-          orderBy: { sequence: 'asc' },
-          include: { payment: true },
-        },
-      },
       });
+      if (statusWillChange) {
+        if (saved.status.name === 'Preparing for pickup') {
+          await this.installationWorkflow.markOrderReady(tx, saved.idEst);
+        }
+        const after = await readInstallmentNoticeEligibility(tx, saved.idEst);
+        const status = {
+          orderId: saved.id,
+          orderNumber: saved.number,
+          statusName: saved.status.name,
+          fulfillmentMethod: saved.fulfillmentMethod,
+          installationActive: Boolean(current.estimate.installationJob
+            && current.estimate.installationJob.status !== InstallationJobStatus.CANCELED),
+        };
+        await sendNewInstallmentNotices(tx, this.notificationsService, before, after, {
+          status: {
+            ...orderStatusNotification(status),
+            changedMessage: orderStatusChangedMessage(status),
+            recipientId: saved.estimate.idUser,
+            actorId: actor.id,
+            dedupeKey: `order:${saved.id}:status:${saved.statusId}:${saved.updateStatus.toISOString()}`,
+          },
+        });
+      }
+      return saved;
     });
 
     // =====================================================
@@ -453,48 +480,6 @@ export class OrdersService {
         targetUserId: current.userId, // dueño de la orden (para auditoría)
       },
     });
-
-    // notificación al dueño (solo si cambia el status)
-    if (statusWillChange) {
-      await this.notificationsService.createAndSend({
-        recipientId: updated.estimate.idUser,
-        actorId: actor.id,
-        ...orderStatusNotification({
-          orderId: updated.id,
-          orderNumber: updated.number,
-          statusName: updated.status.name,
-          fulfillmentMethod: updated.fulfillmentMethod,
-          installationActive: Boolean(current.estimate.installationJob
-            && current.estimate.installationJob.status !== InstallationJobStatus.CANCELED),
-        }),
-        dedupeKey: `order:${updated.id}:status:${updated.statusId}:${updated.updateStatus.toISOString()}`,
-      });
-    }
-
-    if (statusWillChange && updated.status.name === 'Preparing for pickup') {
-      await this.prisma.$transaction((tx) =>
-        this.installationWorkflow.markOrderReady(tx, updated.idEst),
-      );
-      const installation = await this.prisma.installationJob.findUnique({
-        where: { estimateId: updated.idEst },
-        select: { id: true, status: true },
-      });
-      if (
-        installation?.status ===
-        InstallationJobStatus.INSTALLATION_PAYMENT_PENDING
-      ) {
-        await this.notificationsService.createAndSend({
-          recipientId: updated.estimate.idUser,
-          actorId: actor.id,
-          message: updated.estimate.paymentPlanSnapshot
-            ? `The next project installment is due for Order #${updated.number}.`
-            : `Installation balance is due for Order #${updated.number}.`,
-          actionUrl: `/orders/${updated.id}`,
-          actionLabel: 'Open payment',
-          dedupeKey: `order:${updated.id}:installation-balance-due`,
-        });
-      }
-    }
 
     return updated;
   }
@@ -694,12 +679,10 @@ export class OrdersService {
     }
 
     const approved = dto.decision === OrderExtraChargeDecision.APPROVE;
-    const updated = await this.prisma.orderExtraCharge.update({
+    const response = {
       where: { id: chargeId },
       data: {
-        status: approved
-          ? OrderExtraChargeStatus.PAYMENT_DUE
-          : OrderExtraChargeStatus.REJECTED,
+        status: approved ? OrderExtraChargeStatus.PAYMENT_DUE : OrderExtraChargeStatus.REJECTED,
         decisionComment: dto.comment?.trim() || null,
         respondedById: actor.id,
         respondedAt: new Date(),
@@ -708,7 +691,15 @@ export class OrdersService {
         lines: { orderBy: { sortOrder: 'asc' } },
         payment: true,
       },
-    });
+    } satisfies Prisma.OrderExtraChargeUpdateArgs;
+    const updated = approved ? await this.prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${charge.order.idEst} FOR UPDATE`;
+      const before = await readInstallmentNoticeEligibility(tx, charge.order.idEst);
+      const saved = await tx.orderExtraCharge.update(response);
+      const after = await readInstallmentNoticeEligibility(tx, charge.order.idEst);
+      await sendNewInstallmentNotices(tx, this.notificationsService, before, after);
+      return saved;
+    }) : await this.prisma.orderExtraCharge.update(response);
 
     await this.logsService.log({
       action: 'UPDATE',

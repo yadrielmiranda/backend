@@ -8,6 +8,10 @@ type OrderStatusNotificationInput = {
   installationActive: boolean;
 };
 
+export function orderStatusChangedMessage(input: Pick<OrderStatusNotificationInput, 'orderNumber' | 'statusName'>) {
+  return `The status of your order #${input.orderNumber} has changed to "${input.statusName}".`;
+}
+
 export function orderStatusNotification(input: OrderStatusNotificationInput) {
   const needsSelection = input.statusName === 'Preparing for pickup'
     && input.fulfillmentMethod === 'UNDECIDED'
@@ -18,7 +22,7 @@ export function orderStatusNotification(input: OrderStatusNotificationInput) {
     actionUrl: `/orders/${input.orderId}#pickup-delivery`,
     actionLabel: 'Choose pickup or delivery',
   } : {
-    message: `The status of your order #${input.orderNumber} has changed to "${input.statusName}".`,
+    message: orderStatusChangedMessage(input),
     actionUrl: `/orders/${input.orderId}`,
     actionLabel: 'Open order',
   };

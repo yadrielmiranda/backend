@@ -30,6 +30,7 @@ function fixture() {
   estimate.payments = payments;
   const tx: any = {
     $queryRaw: jest.fn(async () => []),
+    estimateAgreement: { findFirst: jest.fn(async () => null) },
     estimate: { findUnique: jest.fn(async () => estimate),
       update: jest.fn(async ({ data }) => Object.assign(estimate, data)) },
     order: { findUnique: jest.fn(async () => estimate.order) },

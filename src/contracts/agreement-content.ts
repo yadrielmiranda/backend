@@ -1,3 +1,6 @@
+import type { NotificationsService } from '@/notifications/notifications.service';
+import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
+import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 import { pieceDesignContent } from '@/pieces/piece-design';
 import { publicDoorDesignContent } from '@/door-designs/door-design-presentation';
 import { synchronizeScheduleChanges, refreshScheduledInstallation, withCurrentPaymentPlan } from '@/payment-plans/payment-schedule';
@@ -520,6 +523,12 @@ export async function invalidateChangedAgreements(
     });
 }
 
+type InstallmentStatus = NonNullable<Parameters<typeof sendNewInstallmentNotices>[4]>['status'];
+export type AgreementInstallmentNotices<T> = {
+  notifications: NotificationsService;
+  status?: (result: T, db: Prisma.TransactionClient) => InstallmentStatus | Promise<InstallmentStatus>;
+};
+
 // Todos los escritores del contenido contratado y el firmante utilizan el mismo bloqueo de Estimate.
 export function withAgreementTransaction<T>(
   prisma: any,
@@ -527,23 +536,32 @@ export function withAgreementTransaction<T>(
   work: (db: Prisma.TransactionClient) => Promise<T>,
   options?: {
     allowCanceled?: boolean;
+    installmentNotices?: AgreementInstallmentNotices<T>;
     maxWait?: number;
     timeout?: number;
     isolationLevel?: Prisma.TransactionIsolationLevel;
   },
 ): Promise<T> {
-  const { allowCanceled = false, ...transactionOptions } = options ?? {};
+  const { allowCanceled = false, installmentNotices, ...transactionOptions } = options ?? {};
   return prisma.$transaction(async (db: Prisma.TransactionClient) => {
     const locked = await db.$queryRaw<Array<{ id: number; paymentPlanSnapshot: unknown }>>`SELECT id, paymentPlanSnapshot FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
     if (!allowCanceled) assertEstimateNotCanceled(await db.estimate.findUnique({
       where: { id: estimateId }, select: { status: { select: { name: true } } },
     }));
+    const before = installmentNotices?.notifications
+      ? await readInstallmentNoticeEligibility(db, estimateId) : null;
     const result = await work(db);
     if (locked?.[0]?.paymentPlanSnapshot) {
       await synchronizeScheduleChanges(db, estimateId);
       await refreshScheduledInstallation(db, estimateId);
     }
     await invalidateChangedAgreements(db, estimateId);
+    if (installmentNotices?.notifications) {
+      const after = await readInstallmentNoticeEligibility(db, estimateId);
+      await sendNewInstallmentNotices(db, installmentNotices.notifications, before, after, {
+        status: await installmentNotices.status?.(result, db),
+      });
+    }
     return result;
   }, transactionOptions);
 }

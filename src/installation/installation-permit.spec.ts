@@ -1,4 +1,5 @@
 import { InstallationPermitStatus, Prisma } from '@prisma/client';
+import { InstallationWorkflowController } from './installation-workflow.controller';
 import { InstallationWorkflowService } from './installation-workflow.service';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
 import { planRows, PlanSnapshot } from '@/payment-plans/payment-plan';
@@ -41,6 +42,7 @@ function fixture(status: InstallationPermitStatus = 'PAID', planned = false) {
         jobStatus = data.status;
       }),
     },
+    eventLog: { findMany: jest.fn(async () => []), createMany: jest.fn() },
     installationPermit: {
       findUnique: jest.fn(async () => ({ ...permit })),
       update: jest.fn(async ({ data }) => {
@@ -114,6 +116,18 @@ describe('Permit processing and repeated saves', () => {
       f.workflow.updatePermit(3, { status: 'SUBMITTED', cityFee: 300 }, admin),
     ).rejects.toThrow('only be entered');
     expect(f.db.installationPermit.update).not.toHaveBeenCalled();
+  });
+
+  it('preserves the existing pre-order payment action on legacy permit approval', async () => {
+    const f = fixture('SUBMITTED');
+    f.estimate.order = null;
+    f.estimate.status.name = 'Active';
+    await f.workflow.updatePermit(3, { status: 'APPROVED', cityFee: 300 }, admin);
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      message: 'Permit status for Estimate #190999 changed to approved.',
+      actionLabel: 'Open payment', actionUrl: '/estimates/7/edit',
+    }), f.db);
   });
 
   it('requires submission before approval', async () => {
@@ -226,10 +240,17 @@ describe('Permits in a project payment plan', () => {
 
   it('adds a late City Fee once inside the permit transaction without resetting the order stage', async () => {
     const f = fixture('SUBMITTED', true);
+    const controller = new InstallationWorkflowController(f.workflow);
+    const request = { user: admin } as never;
+    f.estimate.user = {
+      id: 9, role: { name: 'client' }, isActive: true, firstName: 'Robin', lastName: 'Test',
+      email: 'robin@example.test', phone: '+12025550100', street: '100 Test Street',
+      city: 'Miami', state: 'FL', postalCode: '33101',
+    };
     const originalRows = structuredClone(f.estimate.paymentPlanSnapshot.locked.rows);
     await Promise.all([
-      f.workflow.updatePermit(3, { status: 'APPROVED', cityFee: 300 }, admin),
-      f.workflow.updatePermit(3, { status: 'APPROVED', cityFee: 300 }, admin),
+      controller.updatePermit(3, { status: 'APPROVED', cityFee: 300 }, request),
+      controller.updatePermit(3, { status: 'APPROVED', cityFee: 300 }, request),
     ]);
     expect(f.estimate.paymentPlanSnapshot.adjustments).toHaveLength(1);
     expect(f.estimate.paymentPlanSnapshot.adjustments[0]).toMatchObject({ kind: 'CITY_FEE', amount: '300.00' });
@@ -237,6 +258,14 @@ describe('Permits in a project payment plan', () => {
     expect(f.estimate.installationJob.status).toBe('MATERIAL_PAID');
     expect(f.db.installationPermit.update).toHaveBeenCalledTimes(1);
     expect(buildPaymentSchedule(f.estimate)?.next?.title).toBe('City Fee adjustment');
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      recipientId: 9, message: expect.stringMatching(/City Fee.*\$300\.00/), actionUrl: expect.stringContaining('/orders/10'),
+    }), f.db);
+    await controller.updatePermit(3, { status: 'APPROVED', notes: 'Receipt filed' }, request);
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(2);
+    expect(f.notifications.createAndSend.mock.calls[1][0]).toMatchObject({ actionLabel: 'View permit' });
+    expect(f.notifications.createAndSend.mock.calls[1][0].message).not.toContain('$300.00');
   });
 
   it('does not change a City Fee while a checkout is open', async () => {

@@ -1,3 +1,4 @@
+import { publicPaymentTitle, resolveNextPaymentRequest } from './legacy-payment-option';
 import { networkSnapshot, billingAccountId, billingEstimate } from '@/dealer-network/dealer-network';
 import { estimateNewBusinessBlocked } from '@/dealer-network/network-access';
 import { assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
@@ -57,7 +58,9 @@ import { NotificationsService } from '@/notifications/notifications.service';
 import { assertClientDeliveryDecision } from '@/deliveries/client-delivery-decision';
 import { snapshotReferralReward } from '@/referrals/referral-terms';
 import { MaterialsSalesService } from '@/materials/materials-sales.service';
-import { orderStatusNotification } from '@/orders/order-status-notification';
+import { orderStatusChangedMessage, orderStatusNotification } from '@/orders/order-status-notification';
+import { readInstallmentNoticeEligibility, type InstallmentNoticeEligibility } from './installment-notice-eligibility';
+import { sendNewInstallmentNotices, type InstallmentStatusNotice } from './installment-notices';
 
 const MATERIAL_ACCEPTANCE_TEXT =
   'I have reviewed and accept the products, dimensions, configurations and prices in this estimate.';
@@ -69,6 +72,10 @@ type UnavailablePublicPaymentContext = {
   materialRevisionPending?: never;
 };
 
+type AutomaticOrderStatusChange = {
+  status: InstallmentStatusNotice;
+  beforeChange: InstallmentNoticeEligibility | null;
+};
 type PaymentSelection = { type: PaymentType; sequence: number };
 type SelectedPaymentContext = Awaited<ReturnType<InstallationWorkflowService['getPaymentContext']>> & { installmentBalance?: Decimal };
 const paymentSelectionKey = (item: { type: PaymentType; sequence?: number }) => `${item.type}:${item.sequence}`;
@@ -329,8 +336,10 @@ export class PaymentsService {
       const payment = await tx.payment.findUniqueOrThrow({ where: { id: firstPayment.id }, include: {
         estimate: { include: { order: true, status: true, installationJob: true, user: { include: { role: true } } } },
       } });
+      const before = await readInstallmentNoticeEligibility(tx, estimateId, [], { includePreOrder: true });
       await this.ensureOrderForInitialPayment(tx, payment, actor);
       if (schedule) await refreshScheduledInstallation(tx, estimateId);
+      await sendNewInstallmentNotices(tx, this.notifications, before, await readInstallmentNoticeEligibility(tx, estimateId));
       return tx.order.findUniqueOrThrow({ where: { idEst: estimateId }, include: { status: true } });
     });
   }
@@ -356,7 +365,7 @@ export class PaymentsService {
     tx: Prisma.TransactionClient,
     estimateId: number,
     actorId: number,
-  ): Promise<boolean> {
+  ): Promise<AutomaticOrderStatusChange | false> {
     const order = await tx.order.findUnique({
       where: { idEst: estimateId },
       include: {
@@ -385,6 +394,9 @@ export class PaymentsService {
       order.estimate.installationJob &&
         order.estimate.installationJob.status !== InstallationJobStatus.CANCELED,
     );
+    // A replay can repair a real status transition today. Compare that transition
+    // in isolation instead of treating the old captured payment as a new one.
+    const beforeChange = await readInstallmentNoticeEligibility(tx, estimateId);
     const changedAt = new Date();
     await tx.order.update({
       where: { id: order.id },
@@ -407,29 +419,25 @@ export class PaymentsService {
         message: `Order status changed automatically: "Awaiting release" -> "Preparing for pickup" after the release installment was covered.`,
       },
     });
-    await this.notifications.createAndSend(
-      {
-        recipientId: order.estimate.idUser,
-        ...orderStatusNotification({
-          orderId: order.id,
-          orderNumber: order.number,
-          statusName: preparing.name,
-          fulfillmentMethod: installationActive
-            ? OrderFulfillmentMethod.INSTALLATION_DELIVERY
-            : OrderFulfillmentMethod.UNDECIDED,
-          installationActive,
-        }),
-        dedupeKey: `order:${order.id}:status:${preparing.id}:${changedAt.toISOString()}`,
-      },
-      tx,
-    );
-    return true;
+    const change = { orderNumber: order.number, statusName: preparing.name };
+    const status: InstallmentStatusNotice = {
+      recipientId: order.estimate.idUser,
+      ...orderStatusNotification({
+        ...change, orderId: order.id, installationActive,
+        fulfillmentMethod: installationActive
+          ? OrderFulfillmentMethod.INSTALLATION_DELIVERY
+          : OrderFulfillmentMethod.UNDECIDED,
+      }),
+      changedMessage: orderStatusChangedMessage(change),
+      dedupeKey: `order:${order.id}:status:${preparing.id}:${changedAt.toISOString()}`,
+    };
+    return { status, beforeChange };
   }
 
   private async ensurePaidPaymentEffects(
     tx: Prisma.TransactionClient,
     payment: PaymentWithEstimate,
-  ): Promise<boolean> {
+  ) {
     let installmentRemaining: string | null = null;
     if (payment.type === PaymentType.INSTALLMENT) {
       const schedule = await getPaymentSchedule(tx, payment.idEst);
@@ -483,46 +491,42 @@ export class PaymentsService {
       payment.idEst,
       payment.recordedById ?? payment.estimate.idUser,
     );
-    changed = advancedToPreparing || changed;
 
     if (payment.type === PaymentType.INSTALLMENT) {
-      changed =
-        (await refreshScheduledInstallation(tx, payment.idEst)) || changed;
-
-      // Si RELEASE llevo automaticamente la orden a Preparing for pickup,
-      // conserva el mismo aviso de la proxima cuota que el cambio manual.
-      if (advancedToPreparing) {
-        const orderAfterRelease = await tx.order.findUnique({
-          where: { idEst: payment.idEst },
-          select: {
-            id: true,
-            number: true,
-            estimate: {
-              select: {
-                idUser: true,
-                installationJob: { select: { status: true } },
-              },
-            },
-          },
-        });
-        if (
-          orderAfterRelease?.estimate.installationJob?.status ===
-          InstallationJobStatus.INSTALLATION_PAYMENT_PENDING
-        ) {
-          await this.notifications.createAndSend(
-            {
-              recipientId: orderAfterRelease.estimate.idUser,
-              message: `The next project installment is due for Order #${orderAfterRelease.number}.`,
-              actionUrl: `/orders/${orderAfterRelease.id}`,
-              actionLabel: 'Open payment',
-              dedupeKey: `order:${orderAfterRelease.id}:installation-balance-due`,
-            },
-            tx,
-          );
-        }
-      }
+      changed = (await refreshScheduledInstallation(tx, payment.idEst)) || changed;
     }
-    return changed;
+    return advancedToPreparing || changed;
+  }
+
+  private async applyCollectedPaymentEffects(
+    tx: Prisma.TransactionClient,
+    estimateId: number,
+    paymentIds: number[],
+    before: InstallmentNoticeEligibility | null | undefined,
+  ) {
+    const collection: PaymentWithEstimate[] = [];
+    let change: AutomaticOrderStatusChange | undefined;
+    for (const id of paymentIds) {
+      const confirmed = await tx.payment.findUniqueOrThrow({ where: { id }, include: {
+        estimate: { include: { order: true, installationJob: true, status: true, user: { include: { role: true } } } },
+      } });
+      const effect = await this.ensurePaidPaymentEffects(tx, confirmed);
+      if (typeof effect === 'object') change = effect;
+      collection.push(confirmed);
+    }
+    const baseline = before === undefined ? change?.beforeChange : before;
+    const after = baseline === undefined ? null : await readInstallmentNoticeEligibility(tx, estimateId);
+    await sendNewInstallmentNotices(tx, this.notifications, baseline ?? null, after, { status: change?.status });
+    return collection;
+  }
+
+  private async repairPaidPaymentEffects(tx: Prisma.TransactionClient, payment: PaymentWithEstimate) {
+    const effect = await this.ensurePaidPaymentEffects(tx, payment);
+    if (typeof effect === 'object') {
+      const after = await readInstallmentNoticeEligibility(tx, payment.idEst);
+      await sendNewInstallmentNotices(tx, this.notifications, effect.beforeChange, after, { status: effect.status });
+    }
+    return Boolean(effect);
   }
 
   private paymentNotificationCopy(type: PaymentType, sequence: number) {
@@ -683,7 +687,7 @@ export class PaymentsService {
           estimate: { include: { order: true, installationJob: true, status: true, user: { include: { role: true } } } },
         } });
         if (current.stripeSessionId === session.id && current.status === PaymentStatus.PAID)
-          await this.ensurePaidPaymentEffects(tx, current);
+          await this.repairPaidPaymentEffects(tx, current);
       }
       await reconcileCompanyProfit(tx, estimateId, { stripeChargeId: charge.id, effectiveAt: new Date(charge.created * 1000) });
       return true;
@@ -702,6 +706,9 @@ export class PaymentsService {
     const method = charge ? stripePaymentMethod(charge) : { paymentMethod: PaymentMethod.OTHER, paymentMethodLabel: 'No payment required' };
     const paidAt = charge ? new Date(charge.created * 1000) : new Date();
     const newlyConfirmed = payments.some(payment => ![PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(payment.status as any));
+    // Ignore only this checkout's temporary pending flag in the baseline. A
+    // partial capture alone must not reannounce a currently due installment.
+    const before = newlyConfirmed ? await readInstallmentNoticeEligibility(tx, payments[0].idEst, payments, { includePreOrder: true }) : undefined;
     for (const payment of payments) {
       if ([PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(payment.status as any)) continue;
       await tx.payment.update({ where: { id: payment.id }, data: {
@@ -723,14 +730,7 @@ export class PaymentsService {
       await this.applyStripeRefunds(tx, charge);
     }
     // Aplica los efectos cuando todos los conceptos ya están pagados, con datos actuales.
-    const collection: PaymentWithEstimate[] = [];
-    for (const payment of payments) {
-      const confirmed = await tx.payment.findUniqueOrThrow({ where: { id: payment.id }, include: {
-        estimate: { include: { order: true, installationJob: true, status: true, user: { include: { role: true } } } },
-      } });
-      await this.ensurePaidPaymentEffects(tx, confirmed);
-      collection.push(confirmed);
-    }
+    const collection = await this.applyCollectedPaymentEffects(tx, payments[0].idEst, payments.map(payment => payment.id), before);
     if (charge && recordedAmountCents > 0) {
       await reconcileCompanyProfit(tx, payments[0].idEst, { stripeChargeId: charge.id, effectiveAt: paidAt });
     }
@@ -838,7 +838,7 @@ export class PaymentsService {
           });
           if (!payment || !paymentIsCovered(payment)) return false;
 
-          const changed = await this.ensurePaidPaymentEffects(tx, payment);
+          const changed = await this.repairPaidPaymentEffects(tx, payment);
           if (changed) {
             await tx.eventLog.create({
               data: {
@@ -1064,59 +1064,6 @@ export class PaymentsService {
     return { estimate, normalizedToken };
   }
 
-  private resolveNextPaymentRequest(estimate: {
-    status: { name: string };
-    order: {
-      extraCharges: Array<{ sequence: number }>;
-      deliveries: Array<{ sequence: number }>;
-    } | null;
-    installationJob: {
-      status: InstallationJobStatus;
-    } | null;
-  }): { type: PaymentType; sequence?: number } | null {
-    const job =
-      estimate.installationJob?.status === InstallationJobStatus.CANCELED
-        ? null
-        : estimate.installationJob;
-
-    if (!job && !estimate.order && estimate.status.name === 'Active') {
-      return { type: PaymentType.MATERIAL };
-    }
-
-    if (job?.status === InstallationJobStatus.DEPOSIT_PAYMENT_PENDING) {
-      return { type: PaymentType.INSTALLATION_DEPOSIT };
-    }
-    if (job?.status === InstallationJobStatus.PERMIT_PAYMENT_PENDING) {
-      return { type: PaymentType.PERMIT };
-    }
-    if (job?.status === InstallationJobStatus.MATERIAL_PAYMENT_PENDING) {
-      return { type: PaymentType.MATERIAL };
-    }
-    if (job?.status === InstallationJobStatus.INSTALLATION_PAYMENT_PENDING) {
-      return { type: PaymentType.INSTALLATION };
-    }
-
-    const delivery = estimate.order?.deliveries[0];
-    if (delivery) {
-      return { type: PaymentType.DELIVERY, sequence: delivery.sequence };
-    }
-    const extraCharge = estimate.order?.extraCharges[0];
-    return extraCharge
-      ? { type: PaymentType.EXTRA, sequence: extraCharge.sequence }
-      : null;
-  }
-
-  private publicPaymentTitle(type: PaymentType, sequence: number) {
-    if (type === PaymentType.INSTALLATION_DEPOSIT) {
-      return 'Installation deposit';
-    }
-    if (type === PaymentType.PERMIT) return 'Permit Fee';
-    if (type === PaymentType.MATERIAL) return 'Material payment';
-    if (type === PaymentType.INSTALLATION) return 'Installation balance';
-    if (type === PaymentType.DELIVERY) return `Delivery #${sequence}`;
-    return `Extra charge #${sequence}`;
-  }
-
   private async publicPaymentOptions(
     tx: Prisma.TransactionClient,
     estimate: Awaited<ReturnType<PaymentsService['findPublicEstimateForPayment']>>['estimate'],
@@ -1146,7 +1093,7 @@ export class PaymentsService {
         if (row.status === 'DUE' || row.sequence === schedule.next?.sequence) add(PaymentType.INSTALLMENT, row.sequence);
       }
     } else {
-      const next = this.resolveNextPaymentRequest(estimate);
+      const next = resolveNextPaymentRequest(estimate);
       if (next) add(next.type, next.sequence);
     }
     for (const delivery of estimate.order?.deliveries ?? []) {
@@ -1183,7 +1130,7 @@ export class PaymentsService {
         type: request.type, sequence: context.paymentSequence, advanceOnly: request.advanceOnly,
         title: request.type === PaymentType.INSTALLMENT
           ? schedule!.rows.find(row => row.sequence === context.paymentSequence)!.title
-          : this.publicPaymentTitle(request.type, context.paymentSequence),
+          : publicPaymentTitle(request.type, context.paymentSequence),
         description: context.description,
         baseAmount: context.baseAmount.toFixed(2), surchargePercent: context.surchargePercent.toFixed(4),
         surchargeAmount: context.surchargeAmount.toFixed(2), totalAmount: context.totalAmount.toFixed(2),
@@ -2129,6 +2076,7 @@ export class PaymentsService {
         if (current?.stripeSessionId && !confirmedInstallment) throw new ConflictException('A new checkout was opened. Close it before recording a manual payment.');
         priorPayments.set(context.paymentSequence, current);
       }
+      const before = await readInstallmentNoticeEligibility(tx, params.estimateId, [], { includePreOrder: true });
       const paymentIds: number[] = [];
       let collectionSource: string | undefined;
       for (const context of contexts) {
@@ -2226,14 +2174,7 @@ export class PaymentsService {
         });
 
       }
-      const collection: PaymentWithEstimate[] = [];
-      for (const id of paymentIds) {
-        const confirmed = await tx.payment.findUniqueOrThrow({ where: { id }, include: {
-          estimate: { include: { order: true, installationJob: true, status: true, user: { include: { role: true } } } },
-        } });
-        await this.ensurePaidPaymentEffects(tx, confirmed);
-        collection.push(confirmed);
-      }
+      const collection = await this.applyCollectedPaymentEffects(tx, params.estimateId, paymentIds, before);
       if (collectionSource) await this.notifyPaymentCollection(tx, collection, collectionSource);
       return tx.payment.findUniqueOrThrow({
         where: { id: paymentIds[0] },
@@ -2391,6 +2332,7 @@ export class PaymentsService {
       if (await tx.payment.count({ where: { idEst: estimateId, status: PaymentStatus.PENDING, stripeSessionId: { not: null } } })) {
         throw new ConflictException('Finish or cancel the active checkout before reviewing the refund.');
       }
+      const before = await readInstallmentNoticeEligibility(tx, estimateId);
       for (const input of dto.allocations) await tx.paymentRefundAllocation.update({ where: { id: input.id }, data: { creditAmount: input.creditAmount } });
       await tx.paymentRefund.update({ where: { id: refund.id }, data: { reviewedAt: new Date(), reviewedById: actor.id, reviewNote: note } });
       for (const paymentId of new Set(refund.allocations.map(a => a.receipt.paymentId))) await refreshPaymentAccounting(tx, paymentId);
@@ -2407,6 +2349,9 @@ export class PaymentsService {
       }
       await tx.eventLog.create({ data: { action: 'UPDATE', entityType: 'Payment', entityId: refund.allocations[0].receipt.paymentId,
         userId: actor.id, message: `Refund ${refund.id} reviewed. Approved additional principal reduction: $${dto.allocations.reduce((sum, a) => sum.add(a.creditAmount), new Prisma.Decimal(0)).toFixed(2)}. ${note}` } });
+      // Reopening a previously collected balance is not a new installment.
+      const excludeKeys = refund.allocations.map(({ receipt: { payment } }) => `${payment.type.toLowerCase()}:${payment.sequence}`);
+      await sendNewInstallmentNotices(tx, this.notifications, before, await readInstallmentNoticeEligibility(tx, estimateId), { excludeKeys });
       return { reviewed: true };
     });
   }

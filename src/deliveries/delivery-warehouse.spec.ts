@@ -8,6 +8,10 @@ import { CreateDeliveryDto } from './dto/delivery.dto';
 import { AddressCorrectionRequiredException, AddressLocationRequiredException } from './google-address-validation.service';
 import { presentApiResponse } from '@/common/response-privacy.interceptor';
 
+import { readInstallmentNoticeEligibility, type InstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
+
+jest.mock('@/payments/installment-notice-eligibility', () => ({ readInstallmentNoticeEligibility: jest.fn() }));
+
 const actor: any = { id: 1, role: { name: 'admin' } };
 const address = {
   street: '100 Warehouse Road',
@@ -47,6 +51,8 @@ function fixture(distanceMeters = 160934) {
     deliveries: [],
   };
   const db: any = {
+    $queryRaw: jest.fn(),
+    eventLog: { findMany: jest.fn(async () => []), createMany: jest.fn() },
     factoryPickupRunOrder: { findFirst: jest.fn(async () => null) },
     warehouseStock: { findMany: jest.fn(async () => []) },
     order: {
@@ -102,6 +108,32 @@ function fixture(distanceMeters = 160934) {
 }
 
 describe('Delivery warehouse origin and coverage', () => {
+  it.each(['admin', 'client'])('checks a new delivery charge at creation when selected by %s', async role => {
+    const f = fixture();
+    const before: InstallmentNoticeEligibility = {
+      estimateId: 7, estimateNumber: 'EST-7', orderId: 40, orderNumber: 'ORD-40',
+      ownerId: 2, recipientId: 8, shareWithCustomer: false, actionUrl: '/orders/40#estimate-payment', installments: [],
+    };
+    const after = { ...before, installments: [{
+      key: 'delivery:1', title: 'Delivery #1', sequence: 1, amount: '600.00', actionUrl: '/orders/40#order-additional-payments',
+    }] };
+    const read = jest.mocked(readInstallmentNoticeEligibility);
+    read.mockClear().mockResolvedValueOnce(before).mockResolvedValueOnce(after);
+    await new DeliveriesController(f.service).createDelivery(40, {}, {
+      user: role === 'admin' ? actor : { id: 2, role: { name: 'client' } },
+    } as any);
+    expect(f.db.$queryRaw.mock.invocationCallOrder[0]).toBeLessThan(f.db.warehouseDeliverySettings.findUnique.mock.invocationCallOrder[0]);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenNthCalledWith(1, f.db, 7);
+    expect(read.mock.invocationCallOrder[0]).toBeLessThan(f.db.orderDelivery.create.mock.invocationCallOrder[0]);
+    expect(read.mock.invocationCallOrder[1]).toBeGreaterThan(f.db.orderDelivery.create.mock.invocationCallOrder[0]);
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      recipientId: 8, message: expect.stringContaining('$600.00'), actionUrl: '/orders/40#order-additional-payments',
+    }), f.db);
+    expect(f.db.eventLog.createMany).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(role === 'client' ? 1 : 0);
+  });
   it.each([
     ['manual address', address],
     ['saved address', {}],

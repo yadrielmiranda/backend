@@ -155,6 +155,81 @@ describe('NotificationEmailService', () => {
     });
   });
 
+  describe('pending order payments', () => {
+    it.each([
+      ['INTERNAL', 'Share the payment link with your customer.', 'Open order'],
+      ['EXTERNAL', 'Review and pay in the portal.', 'Review and pay'],
+    ] as const)('emails the addressed %s dealer with their order link and no email opt-in', async (mode, instruction, label) => {
+      const f = fixture();
+      const recipientId = mode === 'INTERNAL' ? 7 : 91;
+      const address = mode === 'INTERNAL' ? 'dealer@example.test' : 'parent@example.test';
+      const path = '/orders/21#estimate-payment';
+      f.user.role.name = 'dealer';
+      f.user.dealerMode = mode;
+      f.user.email = f.row.email = address;
+      f.user.registrationConsent = null;
+      Object.assign(f.notification, {
+        recipientId, dedupeKey: 'estimate:22:due:installment:2',
+        message: `Order #ORD-1021. Material release $700.00 due. ${instruction}`,
+        actionUrl: path, actionLabel: label,
+      });
+      sendMail.mockResolvedValue({ accepted: [address], messageId: '<test-id>' });
+      await f.service.enqueue(f.notification, f.db as never);
+      expect(f.db.user.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: recipientId } }));
+      expect(f.db.notificationEmail.create).toHaveBeenCalledWith({ data: { notificationId: 10, email: address } });
+      await f.service.processPending();
+      expect(sendMail).toHaveBeenCalledTimes(1);
+      const mail = sendMail.mock.calls[0][0];
+      expect(mail.to).toBe(address);
+      expect(mail.text).toContain(f.notification.message);
+      expect(mail.text).toContain(`https://portal.example.test${path}`);
+      expect(mail.html).toContain(label);
+      expect(f.row.status).toBe('ACCEPTED');
+    });
+
+    it('skips a pending installment email for a deactivated payer', async () => {
+      const f = fixture();
+      f.user.role.name = 'dealer';
+      f.user.dealerMode = 'EXTERNAL';
+      f.notification.dedupeKey = 'estimate:22:due:installment:2';
+      await f.service.enqueue(f.notification, f.db as never);
+      expect(f.db.notificationEmail.create).toHaveBeenCalledTimes(1);
+      f.user.isActive = false;
+      await f.service.processPending();
+      expect(sendMail).not.toHaveBeenCalled();
+      expect(f.row.status).toBe('SKIPPED');
+    });
+  });
+
+  describe('unchanged remeasurement before order creation', () => {
+    it.each([
+      [7, 'INTERNAL', 'installation:5:remeasurement-unchanged:owner', '/estimates/22/edit#estimate-payment',
+        'Remeasurement complete. Material payment ($720.00). Share the payment link with your customer.'],
+      [91, 'EXTERNAL', 'estimate:22:due:installment:1', '/estimates/22/edit#estimate-payment',
+        'Estimate #190931. Material payment ($720.00). Review and pay in the portal.'],
+      [8, 'EXTERNAL', 'installation:5:remeasurement-unchanged:owner', '/estimates/22/edit',
+        'Remeasurement for Estimate #190931 is complete. Measurements and prices are unchanged.'],
+    ] as const)('renders only account %i’s own action and amount', async (id, mode, key, path, message) => {
+      const f = fixture();
+      const address = `dealer-${id}@example.test`;
+      f.user.role.name = 'dealer';
+      f.user.dealerMode = mode;
+      f.user.email = f.row.email = address;
+      f.user.registrationConsent = null;
+      Object.assign(f.notification, { recipientId: id, dedupeKey: key, actionUrl: path, message });
+      sendMail.mockResolvedValue({ accepted: [address], messageId: '<test-id>' });
+      await f.service.enqueue(f.notification, f.db as never);
+      expect(f.db.user.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id } }));
+      await f.service.processPending();
+      expect(sendMail).toHaveBeenCalledTimes(1);
+      const mail = sendMail.mock.calls[0][0];
+      expect(mail.to).toBe(address);
+      expect(mail.text).toContain(message);
+      expect(mail.html).toContain(`href="https://portal.example.test${path}"`);
+      expect(mail.text.match(/\$[\d,.]+/g) ?? []).toEqual(id === 8 ? [] : ['$720.00']);
+    });
+  });
+
   describe('dealer application reviewers', () => {
     it.each([
       ['admin', null, 'admin'], ['dealer', 'INTERNAL', 'inviter'], ['dealer', 'EXTERNAL', 'inviter'],

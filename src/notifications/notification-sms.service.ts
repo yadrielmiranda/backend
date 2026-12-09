@@ -163,6 +163,24 @@ export class NotificationSmsService {
         /^\/dealers\?registrationRequest=\d+$/.test(path);
       lines.push(linked ? `Review application: ${new URL(path, origin).href}` : 'Review the application in your dealer network.');
     }
+    const path = notification.actionUrl ?? '';
+    const paymentPath = /^\/orders\/\d+#(?:estimate-payment|order-additional-payments)$/.test(path);
+    const combinedPickup = /^\/orders\/\d+#pickup-delivery$/.test(path)
+      && notification.message.startsWith('The status of your order #');
+    // The unchanged-remeasurement exception can unlock the first material installment before an order exists.
+    const estimateId = /^\/estimates\/(\d+)\/edit#estimate-payment$/.exec(path)?.[1];
+    const key = notification.dedupeKey ?? '';
+    const estimatePayment = estimateId && (
+      /^installation:\d+:remeasurement-unchanged:owner$/.test(key)
+      || /^estimate:(\d+):due:(?:installment|material):\d+$/.exec(key)?.[1] === estimateId
+    );
+    if (isOwnerProjectNotification(notification) && (paymentPath || combinedPickup || estimatePayment)) {
+      const configured = this.config.get<string>('PUBLIC_FRONTEND_URL');
+      const origin = configured && URL.canParse(configured) ? new URL(configured) : null;
+      if (origin?.protocol === 'https:' && !origin.username && !origin.password) {
+        lines.push(new URL(path, origin).href);
+      }
+    }
     lines.push('Reply STOP to unsubscribe.');
     return lines.join('\n');
   }

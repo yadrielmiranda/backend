@@ -468,6 +468,7 @@ function databaseFixture() {
       if (key === 'OR')
         return value.some((clause: any) => matches(row, clause));
       if (value && typeof value === 'object' && !(value instanceof Date)) {
+        if ('isNot' in value && value.isNot === null) return row[key] != null;
         if ('in' in value) return value.in.includes(row[key]);
         if ('not' in value) return row[key] !== value.not;
       }
@@ -850,6 +851,37 @@ describe('Agreement acceptance, access and history', () => {
     expect(second.id).toBe(first.id);
     expect(pdf.quote).toHaveBeenCalledTimes(1);
   });
+  it('notifies the internal dealer once when a signature unlocks an existing order installment', async () => {
+    const estimate = f.state().estimate[0];
+    estimate.units = 1;
+    estimate.user.dealerMode = estimate.dealerModeSnapshot = 'INTERNAL';
+    estimate.order = { id: 20, number: 'ORD-20', status: { name: 'Awaiting release' }, deliveries: [], extraCharges: [] };
+    estimate.status = { name: 'Ordered' };
+    estimate.paymentPlanSnapshot = {
+      version: 1, planId: 4, name: 'Material split',
+      definition: { ...defaultPlan, withoutInstallation: [
+        { milestone: 'ORDER', basis: 'MATERIAL', percent: 50 },
+        { milestone: 'RELEASE', basis: 'MATERIAL', percent: 50 },
+      ] },
+    };
+    estimate.payments = [{ type: 'INSTALLMENT', status: 'PAID', sequence: 1, baseAmount: '535.00' }];
+    const notifications = { createAndSend: jest.fn() };
+    f.db.eventLog.createMany = jest.fn();
+    service = new ContractsService(f.db, storage, pdf, undefined, notifications as never);
+    const agreement = await ready();
+    expect((await getAgreementPaymentRequirement(f.db, 1, token)).satisfied).toBe(false);
+    await service.sign(token, agreement.id, input(agreement), {});
+    await service.sign(token, agreement.id, input(agreement), {});
+    expect((await getAgreementPaymentRequirement(f.db, 1, token)).satisfied).toBe(true);
+    expect(notifications.createAndSend).toHaveBeenCalledTimes(1);
+    const [notice, db] = notifications.createAndSend.mock.calls[0];
+    expect(db).toBe(f.db);
+    expect(notice.recipientId).toBe(dealer.id);
+    expect(notice.actionUrl).toContain('/orders/20');
+    expect(notice.message).toContain('$535.00');
+    expect(notice.message).toContain('Share the payment link with your customer.');
+  });
+
   it('records a direct signature and returns a combined estimate, contract and receipt', async () => {
     const a = await ready();
     const result = await service.sign(token, a.id, input(a), {

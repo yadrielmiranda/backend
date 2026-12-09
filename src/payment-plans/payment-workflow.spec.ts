@@ -105,6 +105,7 @@ function fixture({
       baseAmount: decimal(deposit),
       amount: decimal(deposit),
     });
+  const installmentMarkers: Array<{ entityId: number; message: string }> = [];
   const tx: any = {
     $queryRaw: jest.fn().mockResolvedValue([{ id: 1 }]),
     referralAttribution: { findUnique: jest.fn().mockResolvedValue(null) },
@@ -199,7 +200,11 @@ function fixture({
       }),
       findUnique: jest.fn(async () => estimate.order),
     },
-    eventLog: { create: jest.fn(async () => ({})) },
+    eventLog: {
+      create: jest.fn(async () => ({})),
+      findMany: jest.fn(async ({ where }) => installmentMarkers.filter(row => row.entityId === where.entityId && where.message.in.includes(row.message))),
+      createMany: jest.fn(async ({ data }) => { installmentMarkers.push(...data); return { count: data.length }; }),
+    },
   };
   tx.payment.findUniqueOrThrow = tx.payment.findUnique;
   const ledger = attachLedgerStore(tx, () => estimate.payments);
@@ -655,6 +660,65 @@ describe('Installment payment workflow', () => {
 });
 
 
+describe('Release payment notifications through the payment controller', () => {
+  it.each(['manual', 'stripe', 'repair'] as const)('combines the changed status and the unpaid installation installment after %s confirmation', async method => {
+    const f = fixture({ role: 'client', deposit: 0 });
+    Object.assign(f.estimate.user, { street: '123 Example Street', city: 'Miami', state: 'FL', postalCode: '33101' });
+    f.estimate.paymentPlanSnapshot.definition = {
+      ...plan, withInstallation: [
+        { milestone: 'ORDER', basis: 'PROJECT', percent: 50 },
+        { milestone: 'RELEASE', basis: 'PROJECT', percent: 30 },
+        { milestone: 'INSTALL', basis: 'PROJECT', percent: 20 },
+      ],
+    };
+    await f.manual(1);
+    await f.approve();
+    const order = f.estimate.order;
+    Object.assign(order, {
+      status: { name: 'Awaiting release' },
+      estimate: { idUser: 7, installationJob: f.estimate.installationJob },
+      deliveries: [], extraCharges: [],
+    });
+    f.tx.orderStatus.findUnique.mockResolvedValue({ id: 4, name: 'Preparing for pickup' });
+    f.tx.order.update = jest.fn(async ({ data }) => Object.assign(order, data, { status: { id: 4, name: 'Preparing for pickup' } }));
+    f.tx.eventLog.findMany = jest.fn(async () => []);
+    f.tx.eventLog.createMany = jest.fn(async () => ({ count: 1 }));
+    f.notifications.createAndSend.mockClear();
+    f.notifications.createAndSendToRoles.mockClear();
+    const controller = new PaymentsController(f.service);
+    const request = { estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 2 };
+    if (method === 'manual') {
+      await controller.recordManualPayment({ ...request, method: PaymentMethod.CASH, fundsVerified: true, reference: 'release-2' }, { user: { id: 1, role: { name: 'admin' } } } as any);
+    } else {
+      await controller.createCheckoutSession(request, { user: f.actor } as any);
+      const payment = f.estimate.payments.find(p => p.stripeSessionId === 'cs_simulated');
+      // The original capture is recorded. Only the automatic status change was missed.
+      if (method === 'repair') Object.assign(payment, { status: 'PAID', paidAt: new Date() });
+      const session = { id: payment.stripeSessionId, status: 'complete', payment_status: 'paid',
+        amount_total: Math.round(Number(payment.amount) * 100), currency: 'usd', payment_intent: 'pi_cs_simulated',
+        customer_details: { email: 'receipt-only@example.test' } };
+      jest.spyOn(f.stripe.webhooks, 'constructEvent').mockReturnValue({ type: 'checkout.session.completed', data: { object: session } } as any);
+      const res = { status: jest.fn().mockReturnThis(), json: jest.fn() };
+      for (let delivery = 0; delivery < 2; delivery++) {
+        await controller.webhook({ rawBody: Buffer.from('{}') } as any, 'fixture-signature', res as any);
+      }
+      expect(res.status).toHaveBeenCalledWith(200);
+    }
+    expect(order.status.name).toBe('Preparing for pickup');
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    const [[notice]] = f.notifications.createAndSend.mock.calls;
+    expect(notice.recipientId).toBe(7);
+    expect(notice.message).toContain('The status of your order #ORD-1022 has changed to "Preparing for pickup".');
+    expect(notice.message).toMatch(/install/i);
+    expect(notice.message).toContain('$2,000.00');
+    expect(notice.message).toMatch(/pay/i);
+    expect(notice.actionUrl).toMatch(/^\/orders\/22/);
+    expect(f.tx.eventLog.createMany).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(method === 'repair' ? 0 : 1);
+    if (method !== 'repair') expect(f.notifications.createAndSendToRoles.mock.calls[0][1].message).toMatch(/confirmed/);
+  });
+});
+
 describe('Order review and permit installments', () => {
   it.each([false, true])('requires admin review for all active installations (company permit: %s)', async (withPermit) => {
     const f = fixture({ material: 1313.10 });
@@ -813,6 +877,25 @@ describe('Selectable due installments', () => {
     };
     return { ...f, stripe, sessions, checkout, confirm, retrieve, expire };
   }
+
+  it('announces material release after the City Fee clears at the same order status', async () => {
+    const f = await readyFixture();
+    const status = f.estimate.order.status.name;
+    expect(buildPaymentSchedule(f.estimate)?.next?.sequence).toBe(101);
+    f.notifications.createAndSend.mockClear();
+    const controller = new PaymentsController(f.service);
+    await controller.createCheckoutSession({ estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 101, cityFeeAccepted: true }, { user: f.actor } as any);
+    await f.confirm('cs_selection_1');
+    await f.confirm('cs_selection_1');
+    expect(f.estimate.order.status.name).toBe(status);
+    expect(buildPaymentSchedule(f.estimate)?.next?.sequence).toBe(2);
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    const [[notice]] = f.notifications.createAndSend.mock.calls;
+    expect(notice.recipientId).toBe(7);
+    expect(notice.message).toMatch(/Release/i);
+    expect(notice.message).toContain('$954.02');
+    expect(notice.message).not.toContain('changed to');
+  });
 
   describe('H06/H09 — Independent delivery, extras and public selections', () => {
     async function mixedFixture() {
@@ -2017,5 +2100,29 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     expect(f.estimate.payments.every(p => p.type === 'INSTALLMENT')).toBe(true);
     expect(f.sessions.get('cs_custom_1').amount_total).toBe(10300);
     await expect(f.checkout(100, 5495.64)).rejects.toThrow('balance changed');
+  });
+});
+
+describe('Confirmation from the unchanged remeasurement notice', () => {
+  it('allows the internal customer to submit for order review from the public link when the deposit covers the first installment', async () => {
+    const f = fixture({ mode: 'INTERNAL', installation: 100, material: 300, deposit: 250 });
+    const controller = new PaymentsController(f.service);
+    const context = await controller.getPublicPaymentContext('customer-link');
+    expect(context.payment).toMatchObject({ type: 'INSTALLMENT', sequence: 1, baseAmount: '0.00', advanceOnly: false });
+    expect(context.schedule?.requiresOrderReview).toBe(true);
+    await controller.createPublicCheckoutSession('customer-link', {
+      items: [{ type: PaymentType.INSTALLMENT, sequence: 1 }], expectedBalance: 0,
+    });
+    expect(f.createSession).toHaveBeenCalledTimes(1);
+    expect(f.createSession).toHaveBeenCalledWith(expect.objectContaining({
+      line_items: [expect.objectContaining({ price_data: expect.objectContaining({ unit_amount: 0 }) })],
+    }));
+    await (f.service as any).processPaidCheckoutSession(f.tx, {
+      id: 'cs_simulated', status: 'complete', payment_status: 'no_payment_required', amount_total: 0, currency: 'usd', payment_intent: null,
+    });
+    expect(f.estimate.status.name).toBe('Pending order review');
+    expect(f.estimate.order).toBeNull();
+    expect(f.estimate.payments.find(p => p.type === 'INSTALLMENT')).toMatchObject({ status: 'PAID', paymentMethodLabel: 'No payment required' });
+    expect(f.intent).not.toHaveBeenCalled();
   });
 });

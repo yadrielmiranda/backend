@@ -1,7 +1,10 @@
+import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
+import { sendNewInstallmentNotices } from '@/payments/installment-notices';
+import { getCheckoutPaymentContext } from './checkout-payment-context';
 import { pieceDesignContent, pieceDesignPersistence, readPieceDesignSnapshot, resolvePieceDesign, withStoredPieceDesign } from '@/pieces/piece-design';
 import { pieceFrameColorName } from '@/pieces/piece-frame-color';
 import { doorDesignContent, readDoorDesignSnapshot, type DoorDesignSnapshot } from '@/door-designs/piece-door-design';
-import { networkSnapshot, networkPieceTotals, billingAccountId, billingEstimate, canAccessOwner, descendantIds } from '@/dealer-network/dealer-network';
+import { networkSnapshot, networkPieceTotals, billingAccountId, canAccessOwner, descendantIds } from '@/dealer-network/dealer-network';
 import { assertNetworkEstimateCanProceed } from '@/dealer-network/network-access';
 import { assertNoOpenMaterialCheckout, assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
 import { CANCELED_ESTIMATE, assertEstimateNotCanceled } from '@/estimates/estimate-lifecycle-policy';
@@ -12,15 +15,15 @@ import { operationalInstallationListWhere } from './installation-list-visibility
 import type { InstallationDuplicationSource } from './installation-duplication';
 import { Inject } from '@nestjs/common';
 import { InstallationCoverageCalculationService, installationSurchargeCalculation, installationBaseForSurcharge, type CoverageSnapshot } from './installation-coverage-calculation.service';
-import { decimalAmount, hasRefundHistory, paidPrincipal, paymentIsCovered, remainingRefundBalance } from '@/payments/payment-accounting';
-import { advanceProcessingComponents, buildInstallationProcessingShare, withInstallationProcessingShare, installmentProcessingComponents, refundedProcessingComponents, singleProcessingComponent, type ProcessingComponents } from '@/payments/processing-cost-snapshot';
+import { decimalAmount, paidPrincipal, paymentIsCovered } from '@/payments/payment-accounting';
+
 import { aggregateInstallationProcessingCosts } from '@/payments/installation-processing-cost';
-import { assertScheduleMilestone, getPaymentSchedule, installmentContext, refreshScheduledInstallation, scheduleAmounts } from '@/payment-plans/payment-schedule';
-import { withAgreementTransaction } from '@/contracts/agreement-content';
+import { assertScheduleMilestone, getPaymentSchedule, refreshScheduledInstallation } from '@/payment-plans/payment-schedule';
+import { withAgreementTransaction, type AgreementInstallmentNotices } from '@/contracts/agreement-content';
 import { buildEnergyPersistence, stripEnergySnapshotMetadata } from '@/energy-ratings/energy-rating-lookup';
-import { assertCompleteEstimateCustomer } from '@/estimates/estimate-customer-details';
-import { calculateEstimateDiscount, discountedInstallationTotal, discountAllocations, estimateDiscountConfig, withoutInstallationDiscount } from '@/estimates/discounts/estimate-discount';
-import { buildEstimateCustomerChargeSummary, internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
+
+import { calculateEstimateDiscount, discountedInstallationTotal, estimateDiscountConfig, withoutInstallationDiscount } from '@/estimates/discounts/estimate-discount';
+import { buildEstimateCustomerChargeSummary } from '@/estimates/estimate-customer-charges.summary';
 import { buildEstimateInstallationSummary } from '@/estimates/reporting/estimate-installation-summary';
 import { buildInstallationRevisionComparison } from './installation-revision-comparison';
 import { savedPromotions, promotionExpired, expiredPromotionMessage } from '@/promotions/promotion-pricing';
@@ -413,7 +416,7 @@ export class InstallationWorkflowService {
     }
   }
 
-  private async withAgreementJobTransaction<T>(jobId: number, work: (db: Prisma.TransactionClient) => Promise<T>, options?: { maxWait?: number; timeout?: number }) {
+  private async withAgreementJobTransaction<T>(jobId: number, work: (db: Prisma.TransactionClient) => Promise<T>, options?: { maxWait?: number; timeout?: number; installmentNotices?: AgreementInstallmentNotices<T> }) {
     const job = await this.prisma.installationJob.findUnique({ where: { id: jobId }, select: { estimateId: true } });
     if (!job) throw new NotFoundException('Installation job not found.');
     return withAgreementTransaction(this.prisma, job.estimateId, work, {
@@ -2693,7 +2696,7 @@ export class InstallationWorkflowService {
           cancellationReason: dto.reason?.trim() || null,
         },
       });
-    });
+    }, { installmentNotices: { notifications: this.notifications } });
 
     await this.logs.log({
       action: 'UPDATE',
@@ -3772,7 +3775,20 @@ export class InstallationWorkflowService {
         await tx.installationQuote.update({ where: { id: draft.id }, data: { needsRecalculation: false } });
         current = (await this.getJobRecord(jobId, tx))!;
       }
-      if (await this.finishUnchangedRemeasurement(current, dto.notes, user.id, tx)) return true;
+      const paidDeposit = !current.estimate.order && !current.dealerMeasurementsAcceptedAt &&
+        current.payments.some(payment => payment.type === PaymentType.INSTALLATION_DEPOSIT &&
+          paymentIsCovered(payment) && paidPrincipal(payment).gt(0));
+      const before = paidDeposit
+        ? await readInstallmentNoticeEligibility(tx, current.estimateId, [], { afterRemeasurement: true })
+        : null;
+      if (await this.finishUnchangedRemeasurement(current, dto.notes, user.id, tx)) {
+        const message = `Remeasurement for Estimate #${current.estimate.number} is complete. Measurements and prices are unchanged; no approval is required.`;
+        return { estimateId: current.estimateId, before, paidDeposit, notice: {
+          recipientId: current.estimate.idUser, actorId: user.id, message, changedMessage: message,
+          actionLabel: 'Open estimate', actionUrl: `/estimates/${current.estimateId}/edit`,
+          dedupeKey: `installation:${jobId}:remeasurement-unchanged:owner`,
+        } };
+      }
 
       const quote = await this.ensureDraftQuote(jobId, user.id, tx);
       if (!current.estimate.order) {
@@ -3864,21 +3880,21 @@ export class InstallationWorkflowService {
         where: { id: jobId },
         data: { status: InstallationJobStatus.ADMIN_APPROVAL_PENDING },
       });
-      return false;
+      return null;
+    }, {
+      installmentNotices: {
+        notifications: this.notifications,
+        status: async (outcome, tx) => {
+          if (!outcome?.paidDeposit) return outcome?.notice;
+          // The schedule and any signed agreement have been reconciled under the estimate lock.
+          const after = await readInstallmentNoticeEligibility(tx, outcome.estimateId, [], { afterRemeasurement: true });
+          await sendNewInstallmentNotices(tx, this.notifications, outcome.before, after, { remeasurement: outcome.notice });
+          return undefined;
+        },
+      },
     });
     const result = await this.findJob(jobId, user);
-    if (unchanged) {
-      await this.notifyInstallationOwner({
-        jobId,
-        ownerId: result.estimate.idUser,
-        message: `Remeasurement for Estimate #${result.estimate.number} is complete. Measurements and prices are unchanged; no approval is required.`,
-        actionLabel: 'Open estimate',
-        actionUrl: `/estimates/${result.estimateId}/edit`,
-        dedupeKey: `installation:${jobId}:remeasurement-unchanged:owner`,
-        actorId: user.id,
-      });
-      return result;
-    }
+    if (unchanged) return result;
     const submittedQuote = result.quotes[0];
     await this.notifyInstallationAdmins({
       jobId,
@@ -4578,7 +4594,7 @@ export class InstallationWorkflowService {
         where: { id: jobId },
         data: { status: nextStatus },
       });
-    });
+    }, { installmentNotices: { notifications: this.notifications } });
     const result = await this.findJob(jobId, user);
     const decidedQuote = result.quotes[0];
     await this.notifyInstallationAdmins({
@@ -4601,9 +4617,9 @@ export class InstallationWorkflowService {
         'Only company staff can update permit processing.',
       );
     }
-    await this.findJob(jobId, user);
+    const job = await this.findJob(jobId, user);
 
-    const changed = await this.withAgreementJobTransaction(jobId, async (tx) => {
+    await this.withAgreementJobTransaction(jobId, async (tx) => {
       await this.assertNoPendingJobMaterialRevision(jobId, tx);
       const permit = await tx.installationPermit.findUnique({
         where: { jobId },
@@ -4612,7 +4628,9 @@ export class InstallationWorkflowService {
         throw new BadRequestException(
           'This installation did not request a permit.',
         );
-      const estimate = await tx.estimate.findFirst({ where: { installationJob: { id: jobId } } });
+      const estimate = await tx.estimate.findFirst({
+        where: { installationJob: { id: jobId } }, include: { order: { select: { id: true } } },
+      });
       const usesPaymentPlan = Boolean(estimate?.paymentPlanSnapshot);
       const materialPayment = await tx.payment.findFirst({
         where: {
@@ -4717,7 +4735,7 @@ export class InstallationWorkflowService {
         !cityFeeChanged &&
         (notes ?? '') === (permit.notes ?? '')
       )
-        return false;
+        return null;
 
       const updated = await tx.installationPermit.update({
         where: { jobId },
@@ -4746,28 +4764,32 @@ export class InstallationWorkflowService {
             : InstallationJobStatus.PERMIT_PROCESSING;
         await tx.installationJob.update({ where: { id: jobId }, data: { status: nextJobStatus } });
       }
-      return true;
+      return {
+        updatedAt: updated.updatedAt,
+        hasOrder: Boolean(estimate?.order),
+        materialPending: usesPaymentPlan
+          ? job.status === InstallationJobStatus.MATERIAL_PAYMENT_PENDING
+          : updated.status === InstallationPermitStatus.APPROVED && updated.cityFee != null && Boolean(quote),
+      };
+    }, {
+      installmentNotices: {
+        notifications: this.notifications,
+        status: async (change, db) => {
+          if (!change) return undefined;
+          const permitMessage = `Permit status for Estimate #${job.estimate.number} changed to ${dto.status.toLowerCase().replaceAll('_', ' ')}.`;
+          const cityFeeDue = !change.hasOrder && (await getPaymentSchedule(db, job.estimateId))?.next?.kind === 'CITY_FEE';
+          const openMaterial = !change.hasOrder && change.materialPending;
+          const message = cityFeeDue ? `City Fee for Estimate #${job.estimate.number} is ready for review and payment.` : permitMessage;
+          return {
+            recipientId: job.estimate.idUser, actorId: user.id, message, changedMessage: permitMessage,
+            actionLabel: cityFeeDue ? 'Review City Fee' : openMaterial ? 'Open payment' : 'View permit',
+            actionUrl: cityFeeDue || openMaterial ? `/estimates/${job.estimateId}/edit` : `/installations/${jobId}`,
+            dedupeKey: `installation:${jobId}:permit:${change.updatedAt.toISOString()}:owner`,
+          };
+        },
+      },
     });
-    const result = await this.findJob(jobId, user);
-    if (!changed) return result;
-    const permit = result.permit;
-    const cityFeeDue = result.paymentSchedule?.next?.kind === "CITY_FEE";
-    await this.notifyInstallationOwner({
-      ownerId: result.estimate.idUser,
-      actorId: user.id,
-      jobId,
-      message: cityFeeDue ? `City Fee for Estimate #${result.estimate.number} is ready for review and payment.` : `Permit status for Estimate #${result.estimate.number} changed to ${dto.status.toLowerCase().replaceAll('_', ' ')}.`,
-      actionLabel: cityFeeDue ? 'Review City Fee' :
-        result.status === InstallationJobStatus.MATERIAL_PAYMENT_PENDING
-          ? 'Open payment'
-          : 'View permit',
-      dedupeKey: `installation:${jobId}:permit:${permit?.updatedAt?.toISOString?.() ?? dto.status}:owner`,
-      actionUrl: cityFeeDue ? (result.estimate.order ? `/orders/${result.estimate.order.id}` : `/estimates/${result.estimateId}/edit`) :
-        result.status === InstallationJobStatus.MATERIAL_PAYMENT_PENDING
-          ? `/estimates/${result.estimateId}/edit`
-          : undefined,
-    });
-    return result;
+    return this.findJob(jobId, user);
   }
 
   async proposeAppointment(
@@ -5148,18 +5170,19 @@ export class InstallationWorkflowService {
           message: `Installation completed for Order #${job.estimate.order!.number}.`,
         },
       });
+    }, {
+      installmentNotices: {
+        notifications: this.notifications,
+        status: () => ({
+          recipientId: job.estimate.idUser, actorId: user.id,
+          message: `Installation completed for Order #${job.estimate.order!.number}.`,
+          changedMessage: `The status of your order #${job.estimate.order!.number} has changed to "Installed".`,
+          actionLabel: 'Open order', actionUrl: `/orders/${job.estimate.order!.id}`,
+          dedupeKey: `installation:${jobId}:completed:owner`,
+        }),
+      },
     });
-    const result = await this.findJob(jobId, user);
-    await this.notifyInstallationOwner({
-      ownerId: result.estimate.idUser,
-      actorId: user.id,
-      jobId,
-      message: `Installation completed for Order #${result.estimate.order?.number}.${result.paymentSchedule?.next?.milestone === 'COMPLETE' ? ' The final project installment is now due.' : ''}`,
-      actionLabel: 'Open order',
-      actionUrl: `/orders/${result.estimate.order?.id}`,
-      dedupeKey: `installation:${jobId}:completed:owner`,
-    });
-    return result;
+    return this.findJob(jobId, user);
   }
 
   async refreshUnpaidDealerMeasurements(
@@ -5479,419 +5502,7 @@ export class InstallationWorkflowService {
     tx: PrismaTransactionClient,
     options: { preview?: boolean; allowAdvance?: boolean } = {},
   ) {
-    if (!options.preview) await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
-    const estimate = await tx.estimate.findUnique({
-      where: { id: estimateId },
-      include: {
-        customerCharges: true,
-        payments: true,
-        user: {
-          select: {
-            dealerMode: true,
-            id: true,
-            parentDealerId: true,
-            networkSuspended: true,
-            isActive: true,
-            deletedAt: true,
-            firstName: true,
-            lastName: true,
-            email: true,
-            phone: true,
-            street: true,
-            addressLine2: true,
-            city: true,
-            state: true,
-            postalCode: true,
-            role: { select: { name: true } },
-          },
-        },
-        status: true,
-        order: {
-          include: {
-            status: true,
-            deliveries: { orderBy: { sequence: 'asc' } },
-          },
-        },
-        installationJob: {
-          include: {
-            permit: true,
-            quotes: { orderBy: { version: 'desc' }, take: 1, include: { lines: true } },
-          },
-        },
-      },
-    });
-    if (!estimate || billingAccountId(estimate) !== user.id) {
-      throw new NotFoundException(`Estimate #${estimateId} not found.`);
-    }
-    const billing = billingEstimate(estimate);
-    assertEstimateNotCanceled(estimate);
-    await assertNetworkEstimateCanProceed(tx, estimate);
-
-    if (!options.preview && [PaymentType.MATERIAL, PaymentType.INSTALLMENT, PaymentType.INSTALLATION, PaymentType.PERMIT].includes(type as any))
-      await assertNoPendingMaterialRevision(tx, estimateId);
-    if (promotionExpired(estimate)) throw new BadRequestException(expiredPromotionMessage);
-
-    const job =
-      estimate.installationJob?.status === InstallationJobStatus.CANCELED
-        ? null
-        : estimate.installationJob;
-    if (job?.dealerMeasurementsAcceptedAt && !options.preview && type !== PaymentType.INSTALLATION_DEPOSIT) {
-      assertCompleteEstimateCustomer(estimate, 'installation-payment');
-    }
-    if (estimate.paymentPlanSnapshot && [PaymentType.MATERIAL, PaymentType.INSTALLATION, PaymentType.PERMIT].includes(type as any)) throw new BadRequestException('Use the payment schedule for this estimate.');
-    const manualDiscount = calculateEstimateDiscount(estimate, job);
-    const additions = internalCustomerChargeAdditionsForEstimate(estimate, job);
-    if (manualDiscount && !options.preview) {
-      const config = estimateDiscountConfig(estimate.manualDiscount)!;
-      if (!config.lockedAt) {
-        estimate.manualDiscount = {
-          ...config,
-          checkoutAllocations: discountAllocations(manualDiscount),
-          ...(manualDiscount.materialDiscountBasis === 'BEFORE_TAX' ? {
-            materialDiscountBasis: 'BEFORE_TAX',
-            checkoutMaterialNetDiscount: manualDiscount.material.netDiscount,
-          } : {}),
-        };
-        await tx.estimate.update({ where: { id: estimateId }, data: { manualDiscount: estimate.manualDiscount } });
-      }
-    }
-    let baseAmount: Decimal;
-    let processingComponents: ProcessingComponents | undefined;
-    let description: string;
-    let requiresCityFeeAcceptance = false;
-    let cityFeeAmount: string | undefined;
-    let paymentSequence = 1;
-    let extraCharge: Prisma.OrderExtraChargeGetPayload<{}> | null = null;
-    let delivery: Prisma.OrderDeliveryGetPayload<{}> | null = null;
-
-    const refundedPayment = estimate.payments.find(p => p.type === type && p.sequence === (sequence ?? 1));
-    if (refundedPayment?.refundReviewPending && type !== PaymentType.INSTALLMENT) {
-      throw new ConflictException('This refund is under administrative review. No replacement payment is available yet.');
-    }
-    if (type !== PaymentType.INSTALLMENT && hasRefundHistory(refundedPayment)) {
-      baseAmount = remainingRefundBalance(refundedPayment!);
-      // Reutiliza el desglose congelado; un histórico sin él conserva asignación pendiente.
-      if ([PaymentType.MATERIAL, PaymentType.INSTALLATION, PaymentType.INSTALLATION_DEPOSIT].includes(type as any)) {
-        processingComponents = refundedProcessingComponents(refundedPayment!.processingCostSnapshot, baseAmount);
-      }
-      paymentSequence = refundedPayment!.sequence;
-      description = `Reviewed ${type.toLowerCase().replaceAll('_', ' ')} balance — Estimate #${estimate.number}`;
-      if (refundedPayment!.deliveryId) delivery = await tx.orderDelivery.findUnique({ where: { id: refundedPayment!.deliveryId } });
-      if (refundedPayment!.extraChargeId) extraCharge = await tx.orderExtraCharge.findUnique({ where: { id: refundedPayment!.extraChargeId } });
-      if (baseAmount.lte(0)) throw new ConflictException('This charge is already covered.');
-    } else if (type === PaymentType.INSTALLATION_DEPOSIT) {
-      if (
-        !job ||
-        job.dealerMeasurementsAcceptedAt ||
-        job.status !== InstallationJobStatus.DEPOSIT_PAYMENT_PENDING
-      ) {
-        throw new BadRequestException(
-          'The installation deposit is not available for payment.',
-        );
-      }
-      const quote = job.quotes[0];
-      if (!quote || quote.status !== InstallationQuoteStatus.DRAFT) {
-        throw new BadRequestException(
-          'A preliminary installation quote is required before deposit payment.',
-        );
-      }
-      if (!options.preview && job.installationAddressConfirmedAt === null && !hasStartedInstallationPayment(estimate.payments)) {
-        throw new BadRequestException('Edit the installation request and confirm its address before paying the deposit.');
-      }
-      if (!options.preview) {
-        assertCompleteEstimateCustomer(estimate, 'deposit');
-      }
-      if (
-        !options.preview &&
-        installationDepositTermsAccepted !== true &&
-        !job.depositTermsAcceptedAt
-      ) {
-        throw new BadRequestException(
-          'Accept the non-refundable installation deposit terms before payment.',
-        );
-      }
-      if (!options.preview && !job.depositTermsAcceptedAt) {
-        await tx.installationJob.update({
-          where: { id: job.id },
-          data: { depositTermsAcceptedAt: new Date() },
-        });
-      }
-      baseAmount = manualDiscount
-        ? Decimal.min(job.depositAmountSnapshot.toString(), manualDiscount.installation.total)
-        : new Decimal(job.depositAmountSnapshot.toString());
-      paymentSequence = 1;
-      description = `Non-refundable installation deposit — Estimate #${estimate.number}`;
-    } else if (type === PaymentType.PERMIT) {
-      if (
-        !job?.permit ||
-        job.permit.status !== InstallationPermitStatus.PAYMENT_PENDING
-      ) {
-        throw new BadRequestException(
-          'Permit Fee is not available for payment.',
-        );
-      }
-      const quote = job.quotes[0];
-      if (
-        !quote ||
-        quote.status !== InstallationQuoteStatus.APPROVED ||
-        job.status !== InstallationJobStatus.PERMIT_PAYMENT_PENDING
-      ) {
-        throw new BadRequestException(
-          'Remeasurement and customer approval must be completed before Permit payment.',
-        );
-      }
-      baseAmount = new Decimal(manualDiscount?.permit.total ?? job.permit.permitFeeSnapshot.toString()).add(additions.permit);
-      description = `Permit Fee — Estimate #${estimate.number}`;
-    } else if (type === PaymentType.INSTALLMENT) {
-      const installment = await installmentContext(tx, estimateId, sequence, Boolean(options.preview), Boolean(options.allowAdvance));
-      if (job && !options.preview) assertCompleteEstimateCustomer(estimate, 'installation-payment');
-      requiresCityFeeAcceptance = installment.row.kind === 'CITY_FEE';
-      if (requiresCityFeeAcceptance) cityFeeAmount = installment.row.amount;
-      baseAmount = new Decimal(installment.row.balance);
-      processingComponents = installmentProcessingComponents({
-        snapshot: installment.snapshot, amounts: scheduleAmounts(estimate),
-        customMaterialAmount: job ? '0.00' : additions.custom,
-        withInstallation: Boolean(job), row: installment.row,
-      });
-      paymentSequence = installment.row.sequence;
-      description = `${installment.row.title} — Estimate #${estimate.number}`;
-    } else if (type === PaymentType.MATERIAL) {
-      if (estimate.order)
-        throw new ConflictException('This estimate already has an order.');
-      if (estimate.status.name !== 'Active') {
-        throw new BadRequestException(
-          'Material payment requires an active estimate.',
-        );
-      }
-
-      let cityFee = new Decimal(0);
-      if (job) {
-        const quote = job.quotes[0];
-        if (!quote || quote.status !== InstallationQuoteStatus.APPROVED) {
-          throw new BadRequestException(
-            'The final installation quote must be approved before material payment.',
-          );
-        }
-        if (job.status !== InstallationJobStatus.MATERIAL_PAYMENT_PENDING) {
-          throw new BadRequestException(
-            'Material payment is not the current installation step.',
-          );
-        }
-        if (job.permit) {
-          if (
-            job.permit.status !== InstallationPermitStatus.APPROVED ||
-            job.permit.cityFee == null
-          ) {
-            throw new BadRequestException(
-              'The permit and City Fee must be approved before material payment.',
-            );
-          }
-          cityFee = new Decimal(manualDiscount?.city.total ?? job.permit.cityFee.toString()).add(additions.city);
-        }
-      }
-      const materialTotal =
-        billing.dealerModeSnapshot === 'INTERNAL'
-          ? billing.customerTotalPayable
-          : billing.totalPayable;
-      const materialCharge = new Decimal(manualDiscount?.material.total ?? materialTotal.toString());
-      const customCharge = job ? new Decimal(0) : new Decimal(additions.custom);
-      baseAmount = materialCharge.add(cityFee).add(customCharge);
-      processingComponents = {
-        ...singleProcessingComponent('material', materialCharge),
-        city: cityFee.toFixed(2),
-        other: customCharge.toFixed(2),
-      };
-      description = job
-        ? `Material${cityFee.gt(0) ? ' + City Fee' : ''} — Estimate #${estimate.number}`
-        : `Estimate #${estimate.number}`;
-    } else if (type === PaymentType.INSTALLATION) {
-      if (!job || !estimate.order) {
-        throw new BadRequestException(
-          'Material must be paid before installation payment.',
-        );
-      }
-      const quote = job.quotes[0];
-      if (!quote || quote.status !== InstallationQuoteStatus.APPROVED) {
-        throw new BadRequestException(
-          'No approved installation quote is available.',
-        );
-      }
-      const paidInstallation = estimate.payments.filter(p => p.installationJobId === job.id &&
-        [PaymentType.INSTALLATION_DEPOSIT, PaymentType.INSTALLATION].includes(p.type as any));
-      const paidBase = new Decimal(
-        paidInstallation.reduce((sum, p) => sum.add(paidPrincipal(p)).add(decimalAmount(p.refundCreditAmount)), new Decimal(0)),
-      );
-      const paidBalance = estimate.payments.filter(p => p.installationJobId === job.id && p.type === PaymentType.INSTALLATION);
-      const paidBalanceBase = new Decimal(
-        paidBalance.reduce((sum, p) => sum.add(paidPrincipal(p)).add(decimalAmount(p.refundCreditAmount)), new Decimal(0)),
-      );
-      if (
-        !['Preparing for pickup', 'Ready to pick up', 'Delivered'].includes(
-          estimate.order.status.name,
-        ) &&
-        paidBalanceBase.eq(0)
-      ) {
-        throw new BadRequestException(
-          'Installation payment becomes available after the material release stage.',
-        );
-      }
-      baseAmount = calculateInstallationBalance(discountedInstallationTotal(estimate, job).toString(), [
-        paidBase,
-      ]);
-      paymentSequence = quote.version;
-      description = paidBalanceBase.gt(0)
-        ? `Installation change order — Estimate #${estimate.number}`
-        : job.dealerMeasurementsAcceptedAt
-          ? `Installation balance — Estimate #${estimate.number}`
-        : `Installation balance after deposit — Estimate #${estimate.number}`;
-    } else if (type === PaymentType.DELIVERY) {
-      if (!estimate.order) {
-        throw new BadRequestException(
-          'Delivery is paid from an existing material order.',
-        );
-      }
-      if (!Number.isInteger(sequence) || Number(sequence) < 1) {
-        throw new BadRequestException('Delivery sequence is required.');
-      }
-      delivery = await tx.orderDelivery.findFirst({
-        where: {
-          orderId: estimate.order.id,
-          sequence: Number(sequence),
-        },
-      });
-      if (!delivery || delivery.status !== DeliveryStatus.PAYMENT_DUE) {
-        throw new BadRequestException(
-          'This delivery charge is not available for payment.',
-        );
-      }
-      baseAmount = new Decimal(delivery.total.toString());
-      paymentSequence = delivery.sequence;
-      description = `Delivery — Order #${estimate.order.number}`;
-    } else if (type === PaymentType.EXTRA) {
-      if (!job || !estimate.order) {
-        throw new BadRequestException(
-          'Extra charges are paid from an existing installation order.',
-        );
-      }
-      if (!Number.isInteger(sequence) || Number(sequence) < 1) {
-        throw new BadRequestException('Extra charge sequence is required.');
-      }
-      extraCharge = await tx.orderExtraCharge.findFirst({
-        where: {
-          orderId: estimate.order.id,
-          sequence: Number(sequence),
-        },
-      });
-      if (
-        !extraCharge ||
-        extraCharge.status !== OrderExtraChargeStatus.PAYMENT_DUE
-      ) {
-        throw new BadRequestException(
-          'This extra charge is not available for payment.',
-        );
-      }
-
-      const quote = job.quotes[0];
-      if (!quote || quote.status !== InstallationQuoteStatus.APPROVED) {
-        throw new BadRequestException(
-          'An approved installation quote is required.',
-        );
-      }
-      const paidInstallation = estimate.payments.filter(p => p.installationJobId === job.id &&
-        [PaymentType.INSTALLATION_DEPOSIT, PaymentType.INSTALLATION].includes(p.type as any));
-      const paidInstallationTotal = new Decimal(
-        paidInstallation.reduce((sum, p) => sum.add(paidPrincipal(p)).add(decimalAmount(p.refundCreditAmount)), new Decimal(0)),
-      );
-      if (!estimate.paymentPlanSnapshot && paidInstallationTotal.lt(discountedInstallationTotal(estimate, job))) {
-        throw new BadRequestException(
-          'Installation must be paid before extra charges.',
-        );
-      }
-
-      baseAmount = new Decimal(extraCharge.total.toString());
-      paymentSequence = extraCharge.sequence;
-      description = `Extra charge #${extraCharge.sequence} — Order #${estimate.order.number}`;
-    } else {
-      throw new BadRequestException(`Unsupported payment type: ${type}.`);
-    }
-
-    const scheduledNoCharge = type === PaymentType.INSTALLMENT && baseAmount.eq(0);
-    const discountedNoCharge = baseAmount.eq(0) && Number(manualDiscount?.discount) > 0 &&
-      [PaymentType.MATERIAL, PaymentType.INSTALLATION_DEPOSIT, PaymentType.PERMIT, PaymentType.INSTALLATION].includes(type as any);
-    if (baseAmount.lte(0) && !scheduledNoCharge && !discountedNoCharge && !(type === PaymentType.MATERIAL && baseAmount.eq(0) && estimate.units > 0 && Number(estimate.discountAmount) > 0))
-      throw new BadRequestException(
-        'Payment amount must be greater than zero.',
-      );
-
-    const surchargeParameter = await tx.globalParameter.findUnique({
-      where: { key: GlobalParameterKey.CARD_SURCHARGE_PERCENT },
-    });
-    const surchargeFraction = new Decimal(
-      surchargeParameter?.value.toString() ?? 0,
-    );
-    if (surchargeFraction.lt(0) || surchargeFraction.gt(1)) {
-      throw new BadRequestException(
-        'Card surcharge must be stored as a decimal fraction between 0 and 1.',
-      );
-    }
-    const surchargePercent = surchargeFraction.mul(100);
-    const surchargeAmount = baseAmount
-      .mul(surchargeFraction)
-      .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
-
-    if (!processingComponents && type === PaymentType.INSTALLATION_DEPOSIT && estimate.paymentPlanSnapshot) {
-      processingComponents = advanceProcessingComponents({
-        snapshot: estimate.paymentPlanSnapshot, amounts: scheduleAmounts(estimate),
-        withInstallation: Boolean(job), amount: baseAmount,
-      });
-    }
-    processingComponents ??= singleProcessingComponent(
-      type === PaymentType.INSTALLATION || type === PaymentType.INSTALLATION_DEPOSIT ? 'installation'
-        : type === PaymentType.PERMIT ? 'permit' : 'other',
-      baseAmount,
-    );
-
-    const installationShare = buildInstallationProcessingShare({
-      quote: job?.quotes[0],
-      discountedTotal: manualDiscount?.installation.total,
-      dealerAdditions: new Decimal(additions.installation).add(additions.custom),
-    });
-    // No atribuir el saldo de una revisión con capturas previas usando solamente
-    // las proporciones de la versión nueva. Los reemplazos conservan su snapshot.
-    const revisedAfterCapture = (job?.quotes[0]?.version ?? 1) > 1 && estimate.payments.some(payment => {
-      if (paidPrincipal(payment).lte(0)) return false;
-      const saved = payment.processingCostSnapshot as { version?: number; allocationPending?: boolean; components?: { installation?: string } } | null;
-      if (saved?.version === 1 && !saved.allocationPending && saved.components?.installation != null) {
-        try {
-          const amount = new Decimal(saved.components.installation);
-          return !amount.isFinite() || !amount.eq(0);
-        } catch {
-          return true;
-        }
-      }
-      return [PaymentType.INSTALLATION_DEPOSIT, PaymentType.INSTALLATION, PaymentType.INSTALLMENT].includes(payment.type as any);
-    });
-    processingComponents = withInstallationProcessingShare(processingComponents,
-      revisedAfterCapture && installationShare ? { ...installationShare, allocationPending: true } : installationShare);
-
-    return {
-      estimate,
-      job,
-      extraCharge,
-      delivery,
-      type,
-      description,
-      requiresCityFeeAcceptance,
-      cityFeeAmount,
-      baseAmount: baseAmount.toDecimalPlaces(2, Decimal.ROUND_HALF_UP),
-      processingComponents,
-      surchargePercent,
-      surchargeAmount,
-      totalAmount: baseAmount
-        .add(surchargeAmount)
-        .toDecimalPlaces(2, Decimal.ROUND_HALF_UP),
-      paymentSequence,
-    };
+    return getCheckoutPaymentContext(estimateId, type, sequence, installationDepositTermsAccepted, user, tx, options);
   }
 
   private async beginRemeasurementAfterDeposit(
