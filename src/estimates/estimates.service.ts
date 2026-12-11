@@ -64,6 +64,7 @@ import { EstimateDimensionValidationService } from './dimensions/estimate-dimens
 import { EstimateMuntinService } from './muntins/estimate-muntin.service';
 import {
   EstimatePieceCalculatorService,
+  EstimatePieceDimensionsNotAllowedException,
   type CalculatedPieceCombined,
 } from './calculation/estimate-piece-calculator.service';
 import { EstimateAuditSnapshotBuilder } from './audit/estimate-audit-snapshot.builder';
@@ -2434,6 +2435,9 @@ export class EstimatesService {
           pieces: {
             orderBy: { id: 'asc' },
             include: {
+              prod: { select: { name: true } },
+              syst: { select: { name: true } },
+              conf: { select: { conf: true } },
               activeOption: true,
               preparationOption: true,
               sillOption: true,
@@ -2649,15 +2653,36 @@ export class EstimatesService {
       const calculatedPieces: CalculatedPieceCombined[] = [];
 
       for (const p of pieceDtos) {
-        withStoredPieceDesign(p, beforeEstimate.pieces.find(piece => piece.id === p.id));
-        const result = await this.pieceCalculator.calculatePieceMetrics(
-          p,
-          effectiveMarkupDecimal,
-          tx as PrismaTransactionClient,
-          cache,
-        );
-
-        calculatedPieces.push(result);
+        const storedPiece = beforeEstimate.pieces.find(piece => piece.id === p.id);
+        withStoredPieceDesign(p, storedPiece);
+        try {
+          const result = await this.pieceCalculator.calculatePieceMetrics(
+            p,
+            effectiveMarkupDecimal,
+            tx as PrismaTransactionClient,
+            cache,
+          );
+          calculatedPieces.push(result);
+        } catch (error) {
+          if (!reactivating && error instanceof EstimatePieceDimensionsNotAllowedException) {
+            const pieceLabel = p.mark?.trim() || `ID #${p.id}`;
+            const inch = (value: string | null | undefined) => value == null ? null : `${value}″`;
+            const width = inch(p.width);
+            const height = inch(p.height);
+            const dimensions = [
+              [width, height].filter(Boolean).join(" × "),
+              p.heightLeft != null && `H-L ${inch(p.heightLeft)}`,
+              p.heightRight != null && `H-R ${inch(p.heightRight)}`,
+              p.doorHeight != null && `Door H ${inch(p.doorHeight)}`,
+              p.windowHeight != null && `Window H ${inch(p.windowHeight)}`,
+            ].filter(Boolean).join(", ");
+            const detail = [storedPiece?.prod?.name, storedPiece?.syst?.name, storedPiece?.conf?.conf, dimensions]
+              .filter(Boolean).join(" · ");
+            const heading = detail ? `${pieceLabel} (${detail})` : pieceLabel;
+            throw new BadRequestException(`Piece ${heading}: the entered dimensions are not allowed. Please review the measurements.`);
+          }
+          throw error;
+        }
       }
 
       const estimateTotals = this.pieceCalculator.calculateEstimateTotals(

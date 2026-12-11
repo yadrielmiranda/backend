@@ -1,7 +1,8 @@
 import Decimal from 'decimal.js';
 import { PaymentType } from '@prisma/client';
 import { EstimatesService } from './estimates.service';
-import { EstimatePieceCalculatorService } from './calculation/estimate-piece-calculator.service';
+import { BadRequestException } from '@nestjs/common';
+import { EstimatePieceCalculatorService, EstimatePieceDimensionsNotAllowedException } from './calculation/estimate-piece-calculator.service';
 import { PaymentsService } from '@/payments/payments.service';
 import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
 import {
@@ -166,6 +167,33 @@ function fixture() {
     eligible,
   };
 }
+
+describe('Recalculation dimension errors', () => {
+  it.each([[' W-03 ', 'W-03'], ['   ', 'ID #3']])('identifies the failing piece using mark %p', async (mark, label) => {
+    const f = fixture();
+    f.estimate().pieces.push({
+      id: 3, qty: 1, mark, dealerMarkup: '.2', width: '60.125', height: '80',
+      prod: { name: 'Sliding Glass Door' }, syst: { name: 'Serie 700' }, conf: { conf: 'OX' },
+    });
+    // The first piece passes; only the second fails.
+    f.calculate.mockResolvedValueOnce({} as any)
+      .mockRejectedValueOnce(new EstimatePieceDimensionsNotAllowedException());
+    await expect(f.service.recalculateEstimate(1, dealer)).rejects.toMatchObject({
+      status: 400,
+      message: `Piece ${label} (Sliding Glass Door · Serie 700 · OX · 60.125″ × 80″): the entered dimensions are not allowed. Please review the measurements.`,
+    });
+    expect(f.calculate).toHaveBeenCalledTimes(2);
+    expect(f.tx.piece.update).not.toHaveBeenCalled();
+    expect(f.tx.estimate.update).not.toHaveBeenCalled();
+  });
+
+  it('preserves other errors', async () => {
+    const f = fixture();
+    const error = new BadRequestException('Unrelated error');
+    f.calculate.mockRejectedValueOnce(error);
+    await expect(f.service.recalculateEstimate(1, dealer)).rejects.toBe(error);
+  });
+});
 
 describe('Estimate cancellation and reactivation', () => {
   it.each(

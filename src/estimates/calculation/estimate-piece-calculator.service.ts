@@ -143,6 +143,12 @@ const MIN_TRANSOM_HEIGHT_IN = new Decimal(10);
 const MIN_WINDOW_HEIGHT_IN = new Decimal(24.125);
 const MIN_FIX_HEIGHT_IN = new Decimal(12);
 
+export class EstimatePieceDimensionsNotAllowedException extends BadRequestException {
+  constructor() {
+    super("The entered dimensions are not allowed for this piece. Please review and adjust the measurements.");
+  }
+}
+
 @Injectable()
 export class EstimatePieceCalculatorService {
   constructor(
@@ -1509,9 +1515,7 @@ export class EstimatePieceCalculatorService {
       }
 
       if (dpCheck.reason === "OVERSIZE") {
-        throw new BadRequestException(
-          "The entered dimensions are not allowed for this piece. Please review and adjust the measurements.",
-        );
+        throw new EstimatePieceDimensionsNotAllowedException();
       }
     }
 
