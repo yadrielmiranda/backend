@@ -1,7 +1,6 @@
 import { Type } from 'class-transformer';
 import {
   IsNumber,
-  IsInt,
   IsOptional,
   IsString,
   ValidateNested,
@@ -26,9 +25,6 @@ export class RuleRowDto {
 
   @IsNumber()
   dpNegPsf: number;
-
-  @IsInt()
-  screws: number;
 
   @IsOptional()
   @IsString()

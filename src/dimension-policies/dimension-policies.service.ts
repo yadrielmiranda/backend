@@ -361,7 +361,6 @@ export class DimensionPoliciesService {
         heightIn: Number(r.heightIn),
         dpPosPsf: Number(r.dpPosPsf),
         dpNegPsf: Number(r.dpNegPsf),
-        screws: r.screws ?? undefined,
         note: r.note ?? undefined,
       })),
     };
@@ -613,7 +612,6 @@ export class DimensionPoliciesService {
           heightIn: r.heightIn,
           dpPosPsf: r.dpPosPsf,
           dpNegPsf: r.dpNegPsf,
-          screws: r.screws,
           note: r.note ?? null,
         })),
       }),
@@ -732,9 +730,6 @@ export class DimensionPoliciesService {
       if (!isFinite(r.dpPosPsf) || !isFinite(r.dpNegPsf)) {
         throw new BadRequestException(`Row ${i}: invalid psf values`);
       }
-      if (!Number.isInteger(r.screws) || r.screws < 0) {
-        throw new BadRequestException(`Row ${i}: invalid screws`);
-      }
     });
 
     // 2) Evitar duplicados por ruleType + W + H dentro del mismo CSV
@@ -828,7 +823,6 @@ export class DimensionPoliciesService {
       ok: true,
       dpPos: Number(rule.dpPosPsf),
       dpNeg: Number(rule.dpNegPsf),
-      screws: Number(rule.screws),
       usedRange: {
         w: [Number(rule.widthIn), Number(rule.widthIn)],
         h: [Number(rule.heightIn), Number(rule.heightIn)],

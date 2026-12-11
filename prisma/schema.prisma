@@ -3066,8 +3066,6 @@ model DimensionRule {
   dpPosPsf Decimal @db.Decimal(10, 2)
   dpNegPsf Decimal @db.Decimal(10, 2)
 
-  screws Int
-
   note      String?  @db.VarChar(255)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

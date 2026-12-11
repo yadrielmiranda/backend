@@ -92,7 +92,7 @@ async function seedFixture(db) {
     await db.sysConf.create({ data: { idSystem, idConfig, dimensionMode: 'ECO_WINDOWS_DOOR',
       requiresWidth: true, requiresHeight: true, requiresDoorWidth: mixed } });
     await db.pricingRule.create({ data: { idBrand, idProduct, idSystem, idConfig, idCrystal: crystal.id, costoA: 0, costoB: 0, costoC: 100 } });
-    const dimensions = [1, 120].flatMap(widthIn => [1, 120].map(heightIn => ({ widthIn, heightIn, dpPosPsf: 70, dpNegPsf: -70, screws: 8 })));
+    const dimensions = [1, 120].flatMap(widthIn => [1, 120].map(heightIn => ({ widthIn, heightIn, dpPosPsf: 70, dpNegPsf: -70 })));
     const ruleTypes = mixed ? ['DOOR', 'SIDELITE'] : [conf === 'O' ? 'SIDELITE' : 'DOOR'];
     const rules = ruleTypes.flatMap(ruleType => dimensions.map(rule => ({ ...rule, ruleType })));
     await db.dimensionPolicy.create({ data: { idSystem, idConfig, idCrystal: crystal.id, rules: { create: rules } } });
