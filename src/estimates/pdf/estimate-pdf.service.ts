@@ -164,6 +164,7 @@ export class EstimatePdfService {
       }
 
       const reportUrl = new URL(`/estimates/${estimate.id}`, frontendUrl);
+      reportUrl.searchParams.set('view', 'details');
       reportUrl.searchParams.set('pdfDiagramCapture', '1');
       await page.setExtraHTTPHeaders({ 'Accept-Language': params.locale });
 

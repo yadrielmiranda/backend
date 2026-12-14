@@ -8,7 +8,8 @@ require('ts-node').register({ transpileOnly: true });
 require('tsconfig-paths/register');
 const { EstimatePdfService } = require('../src/estimates/pdf/estimate-pdf.service');
 
-const reportUrl = 'https://pdf-fixture.invalid/estimates/9?pdfDiagramCapture=1';
+const fixtureOrigin = 'https://pdf-fixture.invalid';
+const estimatePath = '/estimates/9';
 const diagramHtml = `<!doctype html><html><body style="margin:0;background:white">
   <style>
     section { margin:32px; padding:8px; width:240px; height:200px; background:#f1f5f9; }
@@ -41,7 +42,7 @@ after(async () => { await browser?.close(); });
 async function capture({ overlay, status = 200 } = {}) {
   const service = new EstimatePdfService();
   // Avoid configuration files, real authentication, databases and HTTP services.
-  service.resolveFrontendUrl = () => new URL(reportUrl);
+  service.resolveFrontendUrl = () => new URL(fixtureOrigin);
   service.logger.warn = () => {};
   const requests = [];
   let cookies;
@@ -52,7 +53,8 @@ async function capture({ overlay, status = 200 } = {}) {
         await page.setRequestInterception(true);
         page.on('request', (request) => {
           requests.push(request.url());
-          if (request.url() === reportUrl) {
+          const url = new URL(request.url());
+          if (url.origin === fixtureOrigin && url.pathname === estimatePath) {
             void request.respond({
               status,
               contentType: 'text/html',
@@ -86,8 +88,13 @@ async function capture({ overlay, status = 200 } = {}) {
     },
     estimate: { id: 9, pieces: [{ id: 77 }, { id: 78 }, { id: 79 }] },
     cookieHeader: 'session=synthetic-test-session',
+    locale: 'en',
   });
-  assert.deepEqual(requests, [reportUrl], 'Only the intercepted fixture URL may be requested');
+  assert.equal(requests.length, 1, 'Only the intercepted estimate page may be requested');
+  const url = new URL(requests[0]);
+  assert.equal(url.origin + url.pathname, fixtureOrigin + estimatePath);
+  assert.equal(url.searchParams.get('view'), 'details', 'Pending order review requires explicit View Details');
+  assert.equal(url.searchParams.get('pdfDiagramCapture'), '1');
   return { result, cookies };
 }
 
