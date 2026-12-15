@@ -97,6 +97,12 @@ const numberValue = (value: unknown) => {
   return Number.isFinite(parsed) ? parsed : 0;
 };
 
+const formatSavedPieceAmount = (value: unknown) => {
+  if (value == null || String(value).trim() === '') return '&mdash;';
+  const amount = Number(value);
+  return Number.isFinite(amount) ? formatMoney(amount) : '&mdash;';
+};
+
 const roundMoney = (value: number) =>
   Math.round((value + Number.EPSILON) * 100) / 100;
 
@@ -542,6 +548,12 @@ export class EstimatePdfHtmlBuilder {
       ? materialPricingColumns(estimate, {
           id: viewerId, role: { name: adminParticipantReport ? 'admin' : 'dealer' }, parentDealerId: viewerParentDealerId,
         }) : undefined;
+    // Match View Details: saved downstream prices are visible only when the
+    // dealer's existing material pricing projection includes the customer.
+    const showDealerCustomerPricing = view === 'dealer_internal' && ownerIsDealer && (
+      viewerRole === 'admin' || viewerRole === 'operator' ||
+      (privateDealerReport && (!network || pricingColumns?.some(column => column.level === 'CUSTOMER') === true))
+    );
     const dealerNetworkReport = privateDealerReport && Boolean(network);
     const viewerInSnapshot = network?.nodes.some(node => node.id === viewerId);
     // An assisting dealer added after the sale has no purchase price in its saved chain.
@@ -773,9 +785,24 @@ export class EstimatePdfHtmlBuilder {
                     : '—'}</div>
                 </div>`
               : '';
+            const multipleUnits = numberValue(piece.qty) > 1;
+            const dealerCustomerPricing = showDealerCustomerPricing ? `
+                <div class="price-block">
+                  <div class="price-label">${t('Dealer unit cost')}</div>
+                  <div class="price-value">${promotionPrice(unitPrice, originalUnitPrice)}</div>
+                </div>
+                ${markupHtml}
+                ${multipleUnits ? `<div class="price-block">
+                  <div class="price-label">${t('Customer unit price')}</div>
+                  <div class="price-value">${formatSavedPieceAmount(piece.customerPrice)}</div>
+                </div>` : ''}
+                <div class="price-block subtotal-block price-success customer-price-highlight">
+                  <div class="price-label">${t('Customer subtotal')}</div>
+                  <div class="price-value price-strong">${formatSavedPieceAmount(piece.customerSubtotal)}</div>
+                </div>` : '';
             const pricing = projectTotalOnly
               ? ''
-              : `
+              : dealerCustomerPricing || `
                 <div class="price-block">
                   <div class="price-label">${t('Unit Price')}</div>
                   <div class="price-value">${promotionPrice(unitPrice, originalUnitPrice)}</div>
@@ -795,7 +822,7 @@ export class EstimatePdfHtmlBuilder {
                   <div class="piece-summary">${escapeHtml(details.summaryLine)}</div>
                   ${detailLines}
                 </div>
-                <div class="piece-pricing">
+                <div class="piece-pricing${showDealerCustomerPricing ? ' dealer-customer-pricing' : ''}">
                   <div class="price-block">
                     <div class="price-label">${t('Qty')}</div>
                     <div class="price-value">${escapeHtml(piece.qty)}</div>
@@ -1289,6 +1316,10 @@ export class EstimatePdfHtmlBuilder {
     .price-strong { font-size: 13px; font-weight: 700; }
     .price-success .price-label, .price-success .price-value { color: #07883f; }
     .price-success .price-strong { font-size: 17px; font-weight: 800; }
+    .dealer-customer-pricing { gap: 7px; }
+    .dealer-customer-pricing .price-label { flex: 0 1 auto; min-width: 0; }
+    .dealer-customer-pricing .customer-price-highlight { padding: 5px 6px; border-radius: 5px; background: #ecfdf5; }
+    .dealer-customer-pricing .customer-price-highlight .price-strong { font-size: 14px; }
     .price-original { color: #dc2626; font-weight: 400; text-decoration: line-through; text-decoration-color: #dc2626; white-space: nowrap; }
     .promotion-price { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 2px; vertical-align: middle; }
     .promotion-price .price-original { font-size: 10px; line-height: 1.3; }

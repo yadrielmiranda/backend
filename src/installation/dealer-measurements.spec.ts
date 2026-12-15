@@ -275,6 +275,7 @@ function fixture() {
     prisma,
     recalculate,
     revision,
+    notifications,
   };
 }
 
@@ -520,14 +521,23 @@ describe('Accepting dealer measurements without deposit or site visit', () => {
     expect(f.measurements.every((m) => m.status === 'PENDING')).toBe(true);
   });
 
-  it('does not repeat the authorization or replace its timestamp', async () => {
+  it('notifies the external estimate owner once without repeating the authorization', async () => {
     const f = fixture();
+    f.estimate.dealerModeSnapshot = 'EXTERNAL';
     await f.workflow.acceptDealerMeasurements(f.job.id, admin);
     const acceptedAt = f.job.dealerMeasurementsAcceptedAt;
     await f.workflow.acceptDealerMeasurements(f.job.id, { ...admin, id: 12 });
     expect(f.job.dealerMeasurementsAcceptedAt).toBe(acceptedAt);
     expect(f.job.dealerMeasurementsAcceptedById).toBe(admin.id);
     expect(f.tx.eventLog.create).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      recipientId: f.estimate.idUser,
+      actorId: admin.id,
+      dedupeKey: 'installation:' + f.job.id + ':dealer-measurements-accepted',
+      actionUrl: '/estimates/' + f.estimate.id + '/edit',
+    }));
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
   });
 
   it('cancels an unpaid deposit record without creating a payment credit', async () => {

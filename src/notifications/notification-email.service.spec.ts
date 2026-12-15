@@ -155,6 +155,45 @@ describe('NotificationEmailService', () => {
     });
   });
 
+  describe('accepted dealer measurements email', () => {
+    function acceptedMeasurements() {
+      const f = fixture();
+      f.user.role.name = 'dealer';
+      f.user.dealerMode = 'EXTERNAL';
+      f.user.registrationConsent = null;
+      Object.assign(f.notification, {
+        recipientId: 12,
+        dedupeKey: 'installation:5:dealer-measurements-accepted',
+        message: 'Installation for Estimate #190931 is ready. No installation deposit or remeasurement is required.',
+        actionUrl: '/estimates/22/edit',
+        actionLabel: 'Open estimate',
+      });
+      return f;
+    }
+
+    it('emails the addressed external dealer only once, with the estimate link', async () => {
+      const f = acceptedMeasurements();
+      await f.service.enqueue(f.notification, f.db as never);
+      expect(f.db.user.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 12 } }));
+      expect(f.db.notificationEmail.create).toHaveBeenCalledTimes(1);
+      await f.service.processPending();
+      await f.service.processPending();
+      expect(sendMail).toHaveBeenCalledTimes(1);
+      expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({
+        to: email, text: expect.stringContaining('https://portal.example.test/estimates/22/edit'),
+      }));
+      expect(sendMail.mock.calls[0][0].text).toContain(f.notification.message);
+    });
+
+    it('does not bypass the valid-email check', async () => {
+      const f = acceptedMeasurements();
+      f.user.email = 'not-an-address';
+      await f.service.enqueue(f.notification, f.db as never);
+      expect(f.db.notificationEmail.create).not.toHaveBeenCalled();
+    });
+
+  });
+
   describe('pending order payments', () => {
     it.each([
       ['INTERNAL', 'Share the payment link with your customer.', 'Open order'],

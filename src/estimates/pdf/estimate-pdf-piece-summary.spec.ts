@@ -124,7 +124,6 @@ describe('PDF piece quantities and markup visibility', () => {
   it.each([
     ['admin', 'admin'],
     ['admin', 'operator'],
-    ['dealer_internal', 'dealer'],
   ] as const)('shows each stored markup in the %s view for %s', (view, role) => {
     const cards = productCards(build(estimateFixture(), view, role));
     expect(cards[0]).toContain('>Markup<');
@@ -136,6 +135,37 @@ describe('PDF piece quantities and markup visibility', () => {
     expect(cards[1]).toContain('$400.00');
   });
 
+  it.each(['dealer', 'admin', 'operator'])('shows saved customer prices for quantity 1 and 2 in the private %s report', role => {
+    const estimate = estimateFixture();
+    estimate.pieces = [
+      { ...pieceFixture(1, 1, '0.57'), customerPrice: '124.99' },
+      { ...pieceFixture(2, 2, '-0.125'), customerPrice: '111.12', customerSubtotal: '222.25' },
+    ];
+    const before = JSON.stringify(estimate);
+    const [single, multi] = productCards(build(estimate, 'dealer_internal', role));
+    expect(plainText(single)).toMatch(/Qty 1 Dealer unit cost \$100\.00 Markup 57\.00% Customer subtotal \$125\.00$/);
+    expect(single).not.toContain('Customer unit price');
+    expect(single).not.toContain('$124.99');
+    expect(single).toMatch(/customer-price-highlight">\s*<div class="price-label">Customer subtotal/);
+    expect(plainText(multi)).toMatch(/Qty 2 Dealer unit cost \$100\.00 Markup -12\.50% Customer unit price \$111\.12 Customer subtotal \$222\.25$/);
+    expect(multi).toMatch(/customer-price-highlight">\s*<div class="price-label">Customer subtotal/);
+    expect(plainText(multi)).not.toContain('$222.24');
+    expect(JSON.stringify(estimate)).toBe(before);
+  });
+
+  it('localizes the labels and does not invent missing prices', () => {
+    const estimate = estimateFixture();
+    Object.assign(estimate.pieces[0], { customerPrice: '', customerSubtotal: null });
+    const html = EstimatePdfHtmlBuilder.build(estimate as unknown as EstimateWithRelations, 'dealer_internal', {}, 7, 'dealer', false, 'es');
+    expect(plainText(productCards(html)[0])).toContain('Costo unitario del dealer $100.00 Recargo 25.00% Precio unitario al cliente &mdash; Subtotal al cliente &mdash;');
+  });
+
+  it('keeps the Admin Report product prices and labels unchanged', () => {
+    const cards = productCards(build(estimateFixture(), 'admin')).join('');
+    expect(cards).toContain('>Unit Price<');
+    expect(cards).not.toMatch(/Dealer unit cost|Customer unit price|Customer subtotal/);
+  });
+
   it.each<PdfView>(['dealer_public', 'dealer_public_total', 'client'])(
     'never shows markup in the %s customer view, even when an admin generates it',
     view => {
@@ -145,6 +175,7 @@ describe('PDF piece quantities and markup visibility', () => {
         estimate.user.dealerMode = mode;
         const html = build(estimate, view, 'admin');
         expect(html).not.toContain('>Markup<');
+        expect(productCards(html).join('')).not.toMatch(/Dealer unit cost|Customer unit price|Customer subtotal/);
         expect(productCards(html).join('')).not.toMatch(/25\.00%|12\.34%|dealerMarkup/i);
         if (view === 'dealer_public_total') {
           expect(productCards(html).join('')).not.toMatch(/Unit Price|Subtotal|\$125\.00/);

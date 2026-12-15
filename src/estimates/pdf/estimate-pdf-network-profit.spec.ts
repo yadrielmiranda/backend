@@ -325,6 +325,27 @@ describe('Administrative PDF participant profit breakdown', () => {
     expect(standalone).not.toContain('company-material-row');
   });
 
+  it.each([
+    [1, null, true],
+    [2, 1, true],
+    [3, 2, true],
+    [3, 88, false],
+    [3, undefined, false],
+    [88, null, false],
+  ] as const)('respects the saved dealer chain for customer line pricing: viewer %s, parent %s', (id, parent, allowed) => {
+    const estimate = materialEstimate();
+    Object.assign(estimate, { pieces: [{
+      id: 1, qty: 2, price: '100.00', subtotal: '200.00',
+      customerPrice: '987.65', customerSubtotal: '1975.30', dealerMarkup: '0.15',
+    }] });
+    const html = EstimatePdfHtmlBuilder.build(estimate, 'dealer_internal', {}, id, 'dealer', false, 'en', parent);
+    const card = html.match(/<article class="product-card">[\s\S]*?<\/article>/)?.[0] ?? '';
+    expect(card).toContain('$100.00');
+    expect(card.includes('>Customer unit price<')).toBe(allowed);
+    expect(card.includes('$987.65')).toBe(allowed);
+    expect(card.includes('$1,975.30')).toBe(allowed);
+  });
+
   it.each([null, 51])('uses the authenticated dealer parent in the private PDF service (%s)', async parentDealerId => {
     const page = { setContent: jest.fn(), emulateMediaType: jest.fn(), evaluate: jest.fn(), pdf: jest.fn().mockResolvedValue(Buffer.from('pdf')) };
     const browser = { newPage: jest.fn().mockResolvedValue(page), close: jest.fn() };

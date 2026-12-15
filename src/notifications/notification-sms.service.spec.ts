@@ -252,6 +252,43 @@ describe('NotificationSmsService', () => {
     });
   });
 
+  describe('accepted dealer measurements SMS', () => {
+    function acceptedMeasurements() {
+      const f = fixture();
+      f.user.role.name = 'dealer';
+      f.user.dealerMode = 'EXTERNAL';
+      Object.assign(f.notification, {
+        recipientId: 12,
+        dedupeKey: 'installation:5:dealer-measurements-accepted',
+        message: 'Installation for Estimate #190931 is ready. No installation deposit or remeasurement is required.',
+        actionUrl: '/estimates/22/edit',
+      });
+      return f;
+    }
+
+    it('texts only the addressed external dealer who has service consent, once', async () => {
+      const f = acceptedMeasurements();
+      await f.service.enqueue(f.notification as never, f.db as never);
+      expect(f.db.user.findUnique).toHaveBeenCalledWith(expect.objectContaining({ where: { id: 12 } }));
+      expect(f.db.notificationSms.create).toHaveBeenCalledTimes(1);
+      await f.service.processPending();
+      await f.service.processPending();
+      expect(post).toHaveBeenCalledTimes(1);
+      const fields = new URLSearchParams(post.mock.calls[0][1] as string);
+      expect(fields.get('To')).toBe(phone);
+      expect(fields.get('Body')).toContain(f.notification.message);
+    });
+
+    it.each(['revoked', 'STOP'] as const)('does not queue an SMS when %s', async reason => {
+      const f = acceptedMeasurements();
+      if (reason === 'revoked') f.user.smsConsent.revokedAt = new Date();
+      if (reason === 'STOP') f.db.smsPhoneBlock.findUnique.mockResolvedValue({ phone });
+      await f.service.enqueue(f.notification as never, f.db as never);
+      expect(f.db.notificationSms.create).not.toHaveBeenCalled();
+      expect(post).not.toHaveBeenCalled();
+    });
+  });
+
   describe('dealer application reviewers', () => {
     function reviewerFixture(audience: string) {
       const f = fixture();
