@@ -1,7 +1,7 @@
 import { OrdersService } from './orders.service';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
 
-function fixture() {
+function fixture(estimateFulfillment?: any) {
   const estimate = {
     id: 9, idUser: 7, dealerModeSnapshot: 'INTERNAL', status: { name: 'Ordered' },
     user: { dealerMode: 'INTERNAL', role: { name: 'dealer' } },
@@ -21,7 +21,7 @@ function fixture() {
         lines: [{ serviceId: 1, origin: 'USER_SELECTED', serviceNameSnapshot: 'Concrete cutting', adjustedAmount: '125' }] }],
     },
   };
-  const order = { id: 1, idEst: 9, userId: 7, status: { name: 'Pending' }, estimate, deliveries: [], extraCharges: [] };
+  const order = { id: 1, idEst: 9, userId: 7, status: { name: 'Pending' }, estimate, estimateFulfillment, deliveries: [], extraCharges: [] };
   const selectedOrder = (query: any) => {
     const selection = query.include.estimate.include.installationJob.include.quotes;
     let quotes = [...estimate.installationJob.quotes].sort((left, right) => right.version - left.version);
@@ -33,12 +33,42 @@ function fixture() {
     order: { findUnique: jest.fn(async (query: any) => selectedOrder(query)),
       findMany: jest.fn(async (query: any) => [selectedOrder(query)]) },
     estimate: { findUnique: jest.fn().mockResolvedValue(estimate) },
-    user: { findMany: jest.fn().mockResolvedValue([]) },
+    user: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn() },
   };
   return { db, estimate, service: new OrdersService(db as any, {} as any, {} as any, {} as any) };
 }
 
 describe('Order customer installation prices', () => {
+  it('keeps the saved destination private from an external ancestor without billing rights', async () => {
+    const { service, db } = fixture({ choice: 'DELIVERY', quote: { destination: { street: 'Private' } } });
+    const ancestor = { id: 8, role: { name: 'dealer' } } as const;
+    db.user.findUnique.mockResolvedValue({ parentDealerId: ancestor.id });
+    db.user.findMany.mockResolvedValueOnce([{ id: 7 }]);
+    const [listed] = await service.findAllForUser(ancestor);
+    const detail = await service.findOneForUser(1, ancestor);
+    expect(listed.estimateFulfillment).toBeNull();
+    expect(detail.estimateFulfillment).toBeNull();
+  });
+
+  it('projects the accepted delivery safely in all detail and list reads', async () => {
+    const acceptedAt = new Date('2026-12-01T00:00:00Z');
+    const destination = { street: '100 Delivery Road', addressLine2: null, city: 'Miami', state: 'FL', postalCode: '33101' };
+    const selection = { choice: 'DELIVERY', revision: 'ce614ced-70ad-46eb-9f9f-cd82700a3410', acceptedAt,
+      acceptedById: 77, quote: { origin: { street: 'Private warehouse' }, destination: { ...destination, placeId: 'private-place' },
+        routeProvider: 'GOOGLE_ROUTES', pricing: { total: '600.00', roadMiles: '45.00', basePrice: '600.00', additionalMilePrice: '5' } } };
+    const { service } = fixture(selection);
+    const dealer = { id: 7, role: { name: 'dealer' } } as const;
+    const responses = [await service.findOne(1), await service.findOneForUser(1, dealer),
+      await service.findOneForUser(1, { id: 1, role: { name: 'admin' } }),
+      ...(await service.findAll()), ...(await service.findAllForUser(dealer))];
+    for (const order of responses) {
+      expect(order.estimateFulfillment).toEqual({ choice: 'DELIVERY', revision: selection.revision, acceptedAt,
+        deliveryQuote: { destination, roadMiles: '45.00', total: '600.00' } });
+      expect(order.estimateFulfillment).not.toHaveProperty('quote');
+      expect(order.estimateFulfillment).not.toHaveProperty('acceptedById');
+    }
+  });
+
   it('returns the same internal customer markup and custom charges in detail and list responses', async () => {
     const { service, db } = fixture();
     const detail = await service.findOne(1);

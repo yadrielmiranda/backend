@@ -20,6 +20,10 @@ export class PublicPaymentItemDto {
 
 export class CreatePublicCheckoutSessionDto {
   @IsOptional()
+  @IsUUID()
+  fulfillmentRevision?: string;
+
+  @IsOptional()
   @IsArray()
   @ArrayNotEmpty()
   @ArrayMaxSize(50)

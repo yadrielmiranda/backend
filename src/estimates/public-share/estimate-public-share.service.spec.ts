@@ -598,6 +598,14 @@ describe.each(['detailed', 'total'] as const)('Estimate sharing permissions (%s)
     return { ...built, estimate };
   }
 
+  it('marks only newly issued internal payment links for the first-payment choice', async () => {
+    const { service, prisma, estimate } = sharingService();
+    Object.assign(estimate, { dealerModeSnapshot: 'INTERNAL', publicToken: null, publicTotalToken: null });
+    prisma.estimate.update.mockImplementation(async ({ data }) => ({ ...estimate, ...data }));
+    const link = await service.getOrCreatePublicLinkToken(9, actor(44), pricingMode);
+    expect(link.token).toMatch(pricingMode === 'total' ? /^total_v2_[a-f0-9-]{36}$/ : /^v2_[a-f0-9-]{36}$/);
+  });
+
   it.each([
     ['owner', actor(44)], ['parent', actor(22)],
     ['grandparent', actor(11)], ['admin', actor(99, 'admin')],

@@ -73,6 +73,7 @@ function fixture(role: 'dealer' | 'client' = 'dealer') {
     revisions: [],
   };
   const tx: any = {
+    estimateFulfillment: { upsert: jest.fn() },
     $queryRaw: jest.fn(),
     estimate: { findUnique: jest.fn().mockResolvedValue(estimate) },
     estimateAgreement: { findMany: jest.fn().mockResolvedValue([]) },
@@ -163,6 +164,18 @@ function fixture(role: 'dealer' | 'client' = 'dealer') {
 }
 
 describe('Customer details at installation commitment', () => {
+  it.each(['DELIVERY', 'PICKUP'])('does not overwrite %s selected while the installation request was open', async choice => {
+    const f = fixture();
+    f.tx.$queryRaw.mockImplementationOnce(() => {
+      f.estimate.fulfillment = { choice };
+      return [{ id: 1 }];
+    });
+    await expect(f.workflow.requestInstallation(1, { ...confirmedAddress, permitRequested: false }, f.actor))
+      .rejects.toMatchObject({ response: expect.objectContaining({ code: 'FULFILLMENT_CHANGED' }) });
+    expect(f.tx.estimateFulfillment.upsert).not.toHaveBeenCalled();
+    expect(f.tx.installationJob.create).not.toHaveBeenCalled();
+  });
+
   it.each(['INTERNAL', 'EXTERNAL'])(
     'lets an %s dealer request installation pricing without customer details',
     async (mode) => {
@@ -174,6 +187,11 @@ describe('Customer details at installation commitment', () => {
         f.actor,
       );
       expect(result.id).toBe(3);
+      expect(f.tx.estimateFulfillment.upsert).toHaveBeenCalledWith({
+        where: { estimateId: 1 },
+        create: expect.objectContaining({ estimateId: 1, choice: 'INSTALLATION', acceptedById: f.actor.id }),
+        update: expect.objectContaining({ choice: 'INSTALLATION', quote: Prisma.DbNull }),
+      });
       expect(f.tx.installationJob.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({ status: 'DEPOSIT_PAYMENT_PENDING' }),

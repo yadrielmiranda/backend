@@ -56,6 +56,7 @@ export class PaymentsController {
   ) {
     return this.payments.createCheckoutSessionForPublicToken({
       token,
+      fulfillmentRevision: dto.fulfillmentRevision,
       type: dto.type,
       sequence: dto.sequence,
       items: dto.items,
@@ -105,6 +106,7 @@ export class PaymentsController {
 
     return this.payments.createCheckoutSessionForEstimate({
       estimateId: dto.estimateId,
+      fulfillmentRevision: dto.fulfillmentRevision,
       type: dto.type,
       sequence: dto.sequence,
       installationDepositTermsAccepted: dto.installationDepositTermsAccepted,

@@ -33,6 +33,7 @@ const plan: PlanDefinition = {
   ],
 };
 const decimal = (v: number) => new Prisma.Decimal(v);
+const pickupRevision = 'faf00cb2-ff42-4f6b-af7e-4d50526dd7f2';
 
 // Servicios reales, Stripe y persistencia simulados; nunca realiza cobros externos.
 function fixture({
@@ -50,6 +51,7 @@ function fixture({
     units: 2,
     status: { name: 'Active' },
     order: null,
+    fulfillment: installation || deposit ? null : { choice: 'PICKUP', revision: pickupRevision },
     payments: [],
     priceT: decimal(material),
     rateT: decimal(5000),
@@ -253,6 +255,7 @@ function fixture({
   const manual = (sequence: number, admin = true, cityFeeAccepted = false) =>
     service.recordManualPayment({
       estimateId: 1,
+      fulfillmentRevision: estimate.fulfillment?.revision,
       type: PaymentType.INSTALLMENT,
       sequence,
       method: PaymentMethod.CASH,
@@ -264,14 +267,175 @@ function fixture({
   return { ledger, refunds, intent, stripe, estimate, tx, service, workflow, notifications, actor, manual, approve, createSession };
 }
 
+describe('First payment fulfillment through the payment controller', () => {
+  const destination = { street: '201 Test Road', city: 'Miami', state: 'FL', postalCode: '33101' };
+  const delivery = { choice: 'DELIVERY', revision: '14e9d154-6db2-45dc-b7d9-40a48736b26a',
+    quote: { revision: 2, routeProvider: 'SYNTHETIC', distanceMeters: 16093, maxDeliveryMiles: '50',
+      origin: { ...destination, street: '100 Warehouse Street' }, destination,
+      pricing: { roadMiles: '10.00', basePrice: '120.00', includedMiles: '5', additionalMiles: '5.00',
+        additionalMilePrice: '2.00', additionalMileageCharge: '10.00', total: '130.00' } } };
+  const first = { estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1 };
+  const admin = { user: { id: 1, role: { name: 'admin' } } } as any;
+  const manual = { ...first, reference: 'FIRST-1', method: PaymentMethod.CASH, fundsVerified: true as const };
+
+  it.each([false, true])('keeps the same principal and fees, resumes and processes a single order (public=%s)', async internal => {
+    const f = fixture({ deposit: 0, installation: 0, mode: internal ? 'INTERNAL' : 'EXTERNAL' });
+    Object.assign(f.estimate, { fulfillment: delivery, publicToken: 'v2_customer-link' });
+    const controller = new PaymentsController(f.service);
+    const checkout = (fulfillmentRevision?: string) => internal
+      ? controller.createPublicCheckoutSession(f.estimate.publicToken, { type: first.type, sequence: 1, fulfillmentRevision })
+      : controller.createCheckoutSession({ ...first, fulfillmentRevision }, { user: f.actor } as any);
+    if (internal) {
+      const context = await controller.getPublicPaymentContext(f.estimate.publicToken);
+      expect(context).toMatchObject({ fulfillmentRequired: false, fulfillment: {
+        choice: 'DELIVERY', deliveryTotal: '130.00', revision: delivery.revision },
+        payment: { baseAmount: '4000.00', totalAmount: '4120.00' } });
+      expect(JSON.stringify(context)).not.toContain(destination.street);
+      expect(JSON.stringify(context)).not.toContain('100 Warehouse Street');
+    }
+    await expect(checkout()).rejects.toMatchObject({ response: { code: 'FULFILLMENT_CHANGED' } });
+    await expect(checkout(pickupRevision)).rejects.toMatchObject({ response: { code: 'FULFILLMENT_CHANGED' } });
+    expect(f.createSession).not.toHaveBeenCalled();
+    await checkout(delivery.revision);
+    const payment = f.estimate.payments[0];
+    expect(payment.baseAmount.toFixed(2)).toBe('4000.00');
+    expect(payment.amount.toFixed(2)).toBe('4120.00');
+    expect(payment.processingCostSnapshot.components.material).toBe('4120.00');
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe('8000.00');
+    jest.spyOn(f.stripe.checkout.sessions, 'retrieve').mockResolvedValue({
+      id: 'cs_simulated', status: 'open', payment_status: 'unpaid', url: 'https://checkout.stripe.com/simulated',
+    } as any);
+    await expect(checkout(pickupRevision)).rejects.toMatchObject({ response: { code: 'FULFILLMENT_CHANGED' } });
+    await checkout(delivery.revision);
+    expect(f.createSession).toHaveBeenCalledTimes(1);
+    const paid = { id: 'cs_simulated', payment_status: 'paid', payment_intent: 'pi_cs_simulated',
+      amount_total: 412000, currency: 'usd' };
+    await (f.service as any).processPaidCheckoutSession(f.tx, paid);
+    await (f.service as any).processPaidCheckoutSession(f.tx, paid);
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(f.tx.order.create.mock.calls[0][0].data.estimateFulfillment).toEqual({
+      connect: { estimateId: 1, revision: delivery.revision, AND: [{ orderId: null }] } });
+    expect(f.tx.order.create.mock.calls[0][0].data).not.toHaveProperty('fulfillmentMethod');
+    expect(f.estimate.payments.map(p => p.type)).toEqual(['INSTALLMENT']);
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe('4000.00');
+  });
+
+  it.each([
+    ['private', false], ['private', true], ['public', false], ['public', true], ['manual', true],
+  ] as const)('keeps a completed delivery payment when closing checkout via %s (paid during expiration=%s)', async (entry, race) => {
+    const f = fixture({ deposit: 0, installation: 0, mode: entry === 'public' ? 'INTERNAL' : 'EXTERNAL' });
+    f.estimate.fulfillment = structuredClone(delivery);
+    await f.manual(1);
+    const order = f.estimate.order;
+    const charge = { id: 71, orderId: order.id, sequence: 1, type: 'STANDARD', status: 'PAYMENT_DUE', total: decimal(130) };
+    Object.assign(order, { status: { name: 'Ready to pick up' }, estimate: { installationJob: null },
+      fulfillmentMethod: 'COMPANY_DELIVERY', estimateFulfillment: f.estimate.fulfillment, deliveries: [charge], extraCharges: [] });
+    f.tx.orderDelivery = {
+      findFirst: jest.fn(async () => charge), findUnique: jest.fn(async () => charge),
+      update: jest.fn(async ({ data }) => Object.assign(charge, data)), updateMany: jest.fn(),
+    };
+    const controller = new PaymentsController(f.service);
+    const request = { user: f.actor } as any;
+    const dto = { estimateId: 1, type: PaymentType.DELIVERY, sequence: charge.sequence };
+    const balance = buildPaymentSchedule(f.estimate)?.balance;
+    if (entry === 'public') await controller.createPublicCheckoutSession('customer-link', { type: dto.type, sequence: dto.sequence });
+    else await controller.createCheckoutSession(dto, request);
+    const payment = f.estimate.payments.find(p => p.type === dto.type);
+    expect(payment.baseAmount.toFixed(2)).toBe('130.00');
+    const paid = { id: payment.stripeSessionId, payment_status: 'paid', status: 'complete',
+      payment_intent: 'pi_cs_simulated', amount_total: Math.round(Number(payment.amount) * 100), currency: 'usd' };
+    const read = jest.spyOn(f.stripe.checkout.sessions, 'retrieve').mockResolvedValue(paid as any);
+    if (race) read.mockResolvedValueOnce({ ...paid, payment_status: 'unpaid', status: 'open' } as any);
+    const expire = jest.spyOn(f.stripe.checkout.sessions, 'expire').mockRejectedValue(new Error('Already completed'));
+    const refund = jest.spyOn(f.stripe.refunds, 'create').mockRejectedValue(new Error('No automatic refunds'));
+    if (entry === 'manual') {
+      await expect(controller.recordManualPayment({ ...manual, ...dto }, admin)).rejects.toThrow('already confirmed this charge as paid');
+    } else if (entry === 'public') {
+      await expect(controller.cancelPublicCheckoutSession('customer-link', { type: dto.type, sequence: dto.sequence }))
+        .resolves.toEqual({ status: 'paid' });
+    } else {
+      await expect(controller.cancelCheckoutSession(dto, request)).resolves.toEqual({ status: 'paid', orderId: order.id });
+    }
+    expect(expire).toHaveBeenCalledTimes(race ? 1 : 0);
+    expect(read).toHaveBeenCalledTimes(race ? 2 : 1);
+    expect(payment.status).toBe('PAID');
+    expect(charge.status).toBe('READY_TO_SCHEDULE');
+    const deliveries = new DeliveriesService(f.tx, {} as never, {} as never, f.notifications as never, {} as never, {} as never);
+    await expect(deliveries.selectPickup(order.id, f.actor)).rejects.toThrow('paid delivery cannot be changed');
+    expect(f.tx.orderDelivery.updateMany).not.toHaveBeenCalled();
+    expect(order.estimateFulfillment).toEqual(delivery);
+    expect(order.fulfillmentMethod).toBe('COMPANY_DELIVERY');
+    expect(f.ledger.receipts.filter(row => row.paymentId === payment.id)).toEqual([
+      expect.objectContaining({ stripeSessionId: paid.id, stripePaymentIntentId: paid.payment_intent }),
+    ]);
+    expect(f.createSession).toHaveBeenCalledTimes(1);
+    expect(refund).not.toHaveBeenCalled();
+    expect(f.ledger.refunds).toHaveLength(0);
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe(balance);
+  });
+
+  it.each(['customer-link', 'customer-total-link', 'v2_new', 'total_v2_new'])('preserves existing links and gates new ones (%s)', async token => {
+    const f = fixture({ mode: 'INTERNAL', deposit: 0, installation: 0 });
+    f.estimate.fulfillment = null;
+    f.estimate[token.includes('total') ? 'publicTotalToken' : 'publicToken'] = token;
+    const controller = new PaymentsController(f.service);
+    const required = token.includes('v2_');
+    await expect(controller.getPublicPaymentContext(token)).resolves.toMatchObject({
+      fulfillmentRequired: required, fulfillment: null,
+    });
+    const start = controller.createPublicCheckoutSession(token, { type: first.type, sequence: 1 });
+    if (required) {
+      await expect(start).rejects.toMatchObject({ response: { code: 'FULFILLMENT_REQUIRED' } });
+      expect(f.createSession).not.toHaveBeenCalled();
+    } else {
+      await expect(start).resolves.toHaveProperty('url');
+      expect(f.createSession).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('requires a current selection for manual payment and honors a receipt-only history', async () => {
+    const f = fixture({ deposit: 0, installation: 0 });
+    const controller = new PaymentsController(f.service);
+    f.estimate.fulfillment = null;
+    await expect(controller.recordManualPayment(manual, admin)).rejects.toMatchObject({ response: { code: 'FULFILLMENT_REQUIRED' } });
+    f.estimate.fulfillment = delivery;
+    await expect(controller.recordManualPayment({ ...manual, fulfillmentRevision: pickupRevision }, admin))
+      .rejects.toMatchObject({ response: { code: 'FULFILLMENT_CHANGED' } });
+    expect(f.tx.payment.upsert).not.toHaveBeenCalled();
+    await controller.recordManualPayment({ ...manual, fulfillmentRevision: delivery.revision }, admin);
+    expect(f.estimate.payments[0].amount.toFixed(2)).toBe('4000.00');
+    expect(f.tx.order.create.mock.calls[0][0].data.estimateFulfillment.connect.revision).toBe(delivery.revision);
+    const historical = fixture({ deposit: 0, installation: 0 });
+    historical.estimate.fulfillment = null;
+    historical.estimate.payments.push({ type: 'PERMIT', status: 'CANCELED', receipts: [{ id: 8 }] });
+    await new PaymentsController(historical.service).recordManualPayment(manual, admin);
+    expect(historical.tx.order.create.mock.calls[0][0].data).not.toHaveProperty('estimateFulfillment');
+  });
+
+  it('retains the original unpaid installation request and still requires administrative approval', async () => {
+    const f = fixture({ deposit: 0 });
+    const requestedAt = new Date('2025-12-01T00:00:00Z');
+    Object.assign(f.estimate.installationJob, { requestedById: 7, requestedAt });
+    f.tx.estimateFulfillment = { create: jest.fn(({ data }) => f.estimate.fulfillment = data) };
+    await f.manual(1);
+    expect(f.estimate.fulfillment).toMatchObject({ choice: 'INSTALLATION', acceptedById: 7, acceptedAt: requestedAt });
+    expect(f.estimate.order).toBeNull();
+    expect(f.estimate.status.name).toBe('Pending order review');
+    await f.approve();
+    await f.approve();
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(f.tx.order.create.mock.calls[0][0].data.estimateFulfillment.connect.revision).toBe(f.estimate.fulfillment.revision);
+  });
+});
+
 describe('Material-only threshold through payment collection', () => {
   it.each([false, true])('collects the full initial installment with an arbitrary threshold (public=%s)', async internal => {
     const f = fixture({ material: 240, installation: 0, deposit: 0, threshold: 275.50, mode: internal ? 'INTERNAL' : 'EXTERNAL' });
     if (internal) await f.service.createCheckoutSessionForPublicToken({
-      token: 'customer-link', type: PaymentType.INSTALLMENT, sequence: 1,
+      token: 'customer-link', type: PaymentType.INSTALLMENT, sequence: 1, fulfillmentRevision: pickupRevision,
     });
     else await f.service.createCheckoutSessionForEstimate({
-      estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1, user: f.actor,
+      estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1, user: f.actor, fulfillmentRevision: pickupRevision,
     });
     const payment = f.estimate.payments.find(p => p.type === 'INSTALLMENT');
     expect(payment.baseAmount.toFixed(2)).toBe('240.00');
@@ -290,6 +454,7 @@ describe('Material-only threshold through payment collection', () => {
     const f = fixture({ material: 240, installation: 0, deposit: 0, threshold: 275.50 });
     const pay = (customAmount: number, expectedBalance: number) => f.service.recordManualPayment({
       estimateId: 1, type: PaymentType.INSTALLMENT, reference: 'upfront-partial',
+      fulfillmentRevision: pickupRevision,
       customAmount, expectedBalance, method: PaymentMethod.CASH,
       fundsVerified: true, actor: { id: 1, role: { name: 'admin' } },
     });
@@ -493,6 +658,7 @@ describe('Installment payment workflow', () => {
       type: PaymentType.INSTALLMENT,
       user: f.actor,
       materialAccepted: true,
+      fulfillmentRevision: pickupRevision,
     });
     expect(f.estimate.payments[0].materialAcceptedAt).toBeInstanceOf(Date);
     expect(f.estimate.payments[0].materialAcceptanceText).toContain(
@@ -1468,6 +1634,7 @@ describe('Selectable due installments', () => {
 describe('Early full balance and operational milestones', () => {
   const fullManual = (f: ReturnType<typeof fixture>, expectedBalance: number) => f.service.recordManualPayment({
     estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true, expectedBalance,
+    fulfillmentRevision: f.estimate.fulfillment?.revision,
     method: PaymentMethod.CHECK, fundsVerified: true, reference: 'FULL-42', actor: { id: 1, role: { name: 'admin' } },
   });
 
@@ -1475,7 +1642,7 @@ describe('Early full balance and operational milestones', () => {
     const f = fixture({ deposit: 0, installation: 0 });
     await f.service.createCheckoutSessionForEstimate({
       estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true,
-      expectedBalance: 8000, user: f.actor,
+      expectedBalance: 8000, user: f.actor, fulfillmentRevision: pickupRevision,
     });
     expect(f.estimate.order).toBeNull();
     expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
@@ -1632,7 +1799,7 @@ describe('Refund review and payment recovery', () => {
   const admin: any = { id: 1, role: { name: 'admin' } };
   async function captured() {
     const f = fixture({ deposit: 0, installation: 0, role: 'client', mode: '' });
-    await f.service.createCheckoutSessionForEstimate({ estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1, materialAccepted: true, user: f.actor });
+    await f.service.createCheckoutSessionForEstimate({ estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1, materialAccepted: true, user: f.actor, fulfillmentRevision: pickupRevision });
     const session: any = { id: 'cs_simulated', payment_intent: 'pi_cs_simulated', payment_status: 'paid', amount_total: 412000, currency: 'usd' };
     await (f.service as any).processPaidCheckoutSession(f.tx, session);
     const charge = (await f.stripe.paymentIntents.retrieve('pi_cs_simulated') as any).latest_charge;
@@ -1778,7 +1945,7 @@ describe('Refund review and payment recovery', () => {
 
   it('keeps an asynchronous bank payment pending until confirmed and records Bank (Link)', async () => {
     const f = fixture({ deposit: 0, installation: 0, role: 'client', mode: '' });
-    await f.service.createCheckoutSessionForEstimate({ estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1, materialAccepted: true, user: f.actor });
+    await f.service.createCheckoutSessionForEstimate({ estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1, materialAccepted: true, user: f.actor, fulfillmentRevision: pickupRevision });
     const session: any = { id: 'cs_simulated', payment_intent: 'pi_cs_simulated', status: 'complete', payment_status: 'unpaid', amount_total: 412000, currency: 'usd' };
     const events = jest.spyOn(f.stripe.webhooks, 'constructEvent').mockReturnValue({ type: 'checkout.session.completed', data: { object: session } } as any);
     await f.service.handleStripeWebhook(Buffer.from('simulated'), 'signed-test');
@@ -1801,7 +1968,7 @@ describe('Refund review and payment recovery', () => {
 
   it('marks a failed bank checkout as failed without crediting funds or creating an order', async () => {
     const f = fixture({ deposit: 0, installation: 0 });
-    await f.service.createCheckoutSessionForEstimate({ estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1, user: f.actor });
+    await f.service.createCheckoutSessionForEstimate({ estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1, user: f.actor, fulfillmentRevision: pickupRevision });
     const session: any = { id: 'cs_simulated', payment_status: 'unpaid', status: 'complete' };
     jest.spyOn(f.stripe.checkout.sessions, 'retrieve').mockResolvedValue(session);
     jest.spyOn(f.stripe.webhooks, 'constructEvent').mockReturnValue({ type: 'checkout.session.async_payment_failed', data: { object: session } } as any);
@@ -1816,6 +1983,7 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
   const admin: any = { id: 1, role: { name: 'admin' } };
   const manualCustom = (f: ReturnType<typeof fixture>, customAmount: number, expectedBalance: number, cityFeeAccepted = false) =>
     f.service.recordManualPayment({ estimateId: 1, type: PaymentType.INSTALLMENT, customAmount, expectedBalance,
+      fulfillmentRevision: f.estimate.fulfillment?.revision,
       method: PaymentMethod.CHECK, fundsVerified: true, reference: `custom-${customAmount}`, cityFeeAccepted, actor: admin });
 
   it.each([CreateCheckoutSessionDto, CreatePublicCheckoutSessionDto, RecordManualPaymentDto])
@@ -1841,8 +2009,8 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
       sessions.get(id).status = 'expired'; return sessions.get(id);
     });
     const checkout = (customAmount: number, expectedBalance: number) => internal
-      ? f.service.createCheckoutSessionForPublicToken({ token: 'customer-link', customAmount, expectedBalance })
-      : f.service.createCheckoutSessionForEstimate({ estimateId: 1, customAmount, expectedBalance, user: f.actor });
+      ? f.service.createCheckoutSessionForPublicToken({ token: 'customer-link', customAmount, expectedBalance, fulfillmentRevision: pickupRevision })
+      : f.service.createCheckoutSessionForEstimate({ estimateId: 1, customAmount, expectedBalance, user: f.actor, fulfillmentRevision: pickupRevision });
     const confirm = async (id: string) => {
       const session = sessions.get(id); session.status = 'complete'; session.payment_status = 'paid';
       await (f.service as any).processPaidCheckoutSession(f.tx, session);
@@ -1855,6 +2023,7 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     f.estimate.user.dealerMode = 'INTERNAL';
     const pay = (customAmount: number, expectedBalance: number) => f.service.recordManualPayment({
       estimateId: 1, type: PaymentType.INSTALLMENT, customAmount, expectedBalance,
+      fulfillmentRevision: pickupRevision,
       method: PaymentMethod.CHECK, fundsVerified: true, reference: 'SAME-REFERENCE',
       paidAt: '2026-08-06T12:00:00Z', actor: admin,
     });

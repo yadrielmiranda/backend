@@ -6,6 +6,8 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  IsUUID,
+  Matches,
   MaxLength,
   ValidateIf,
   ValidateNested,
@@ -18,6 +20,15 @@ const trimmed = ({ value }: { value: unknown }) =>
   value == null ? value : String(value).trim();
 
 export class CreateDeliveryDto {
+  @IsOptional()
+  @IsUUID()
+  acceptedFulfillmentRevision?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^[a-f0-9]{64}$/)
+  confirmedQuoteKey?: string;
+
   @IsOptional()
   @IsEnum(DeliveryType)
   type?: DeliveryType;

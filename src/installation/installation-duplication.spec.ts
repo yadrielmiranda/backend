@@ -49,6 +49,7 @@ function fixture() {
   let job: any, quote: any;
   const lines: any[] = [];
   const tx: any = {
+    estimateFulfillment: { upsert: jest.fn() },
     estimate: { findUnique: jest.fn(async () => estimate) },
     globalParameter: { findUnique: jest.fn(async ({ where }) => ({ value: decimal(where.key === 'INSTALLATION_DEPOSIT' ? 100 : 250) })) },
     installationJob: { create: jest.fn(async ({ data }) => {

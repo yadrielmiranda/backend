@@ -1,4 +1,5 @@
 import { billingAccountId, billingEstimate } from '@/dealer-network/dealer-network';
+import { fulfillmentInclude } from '@/deliveries/estimate-fulfillment-policy';
 import { assertNetworkEstimateCanProceed } from '@/dealer-network/network-access';
 import { assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
 import { assertEstimateNotCanceled } from '@/estimates/estimate-lifecycle-policy';
@@ -17,7 +18,7 @@ import { calculateInstallationBalance, hasStartedInstallationPayment } from './i
 
 export const checkoutEstimateInclude = {
   customerCharges: true,
-  payments: true,
+  ...fulfillmentInclude,
   user: {
     select: {
       dealerMode: true,

@@ -47,6 +47,7 @@ describe('PaymentsService reconciliation', () => {
     const acceptanceText =
       'I have reviewed and accept the products, dimensions, configurations and prices in this estimate.';
     const client = { id: 7, role: { name: 'client' } } as const;
+    const fulfillmentRevision = '98ea8e6c-b630-477a-9880-4f18ffb8d81d';
 
     function checkoutHarness(options: {
       role?: string;
@@ -55,12 +56,17 @@ describe('PaymentsService reconciliation', () => {
       selfRegistered?: boolean;
       confirmedPickup?: boolean;
       savedAddress?: boolean;
+      installation?: boolean;
     } = {}) {
       const estimate = materialPayment().estimate;
       const address = { street: '100 Main St', addressLine2: null, city: 'Miami', state: 'FL', postalCode: '33101' };
       const context = {
         estimate: {
           ...estimate,
+          payments: options.existing ? [options.existing] : [],
+          fulfillment: options.installation || (options.selfRegistered && !options.confirmedPickup)
+            ? null : { choice: 'PICKUP', revision: fulfillmentRevision },
+          installationJob: options.installation ? { status: 'DEPOSIT_PAYMENT_PENDING' } : null,
           dealerModeSnapshot: options.internal ? DealerMode.INTERNAL : null,
           user: { ...estimate.user, role: { name: options.role ?? 'client' } },
         },
@@ -122,30 +128,39 @@ describe('PaymentsService reconciliation', () => {
       expect(retrieveSession).not.toHaveBeenCalled();
     });
 
-    it.each([PaymentType.MATERIAL, PaymentType.INSTALLMENT])('requires an address or confirmation of pickup before a public client can start %s checkout', async type => {
+    it.each([PaymentType.MATERIAL, PaymentType.INSTALLMENT])('requires fulfillment before a client can start %s checkout', async type => {
       const { service, tx, createSession } = checkoutHarness({ selfRegistered: true });
       await expect(service.createCheckoutSessionForEstimate({
         estimateId: 9, user: client, type, materialAccepted: true,
-      })).rejects.toMatchObject({ response: { code: 'CLIENT_DELIVERY_DECISION_REQUIRED' } });
+      })).rejects.toMatchObject({ response: { code: 'FULFILLMENT_REQUIRED' } });
       expect(tx.payment.upsert).not.toHaveBeenCalled();
       expect(createSession).not.toHaveBeenCalled();
     });
 
-    it('allows clients with a saved address to open checkout without a coverage check or a fulfillment decision', async () => {
+    it('does not treat a saved profile address as acceptance of delivery', async () => {
       const { service, createSession, tx } = checkoutHarness({ selfRegistered: true, savedAddress: true });
       await expect(service.createCheckoutSessionForEstimate({
         estimateId: 9, user: client, materialAccepted: true,
-      })).resolves.toMatchObject({ url: 'https://checkout.stripe.com/new' });
-      expect(createSession).toHaveBeenCalledTimes(1);
+      })).rejects.toMatchObject({ response: { code: 'FULFILLMENT_REQUIRED' } });
+      expect(createSession).not.toHaveBeenCalled();
       expect(tx.warehouseDeliverySettings.findUnique).not.toHaveBeenCalled();
     });
 
     it('allows a client to pay after confirming Miami pickup without providing a delivery address', async () => {
       const { service, createSession } = checkoutHarness({ selfRegistered: true, confirmedPickup: true });
       await expect(service.createCheckoutSessionForEstimate({
-        estimateId: 9, user: client, materialAccepted: true,
+        estimateId: 9, user: client, materialAccepted: true, fulfillmentRevision,
       })).resolves.toMatchObject({ url: 'https://checkout.stripe.com/new' });
       expect(createSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('resumes a legacy checkout with its original address review and no new fulfillment requirement', async () => {
+      const { service, createSession } = checkoutHarness({
+        selfRegistered: true, savedAddress: true, existing: { id: 41, status: PaymentStatus.PENDING, stripeSessionId: 'cs_open' },
+      });
+      await expect(service.createCheckoutSessionForEstimate({ estimateId: 9, user: client, materialAccepted: true }))
+        .resolves.toMatchObject({ url: 'https://checkout.stripe.com/open' });
+      expect(createSession).not.toHaveBeenCalled();
     });
 
     it('rechecks a pending Stripe session but reconciles money collected before delivery was reviewed', async () => {
@@ -157,6 +172,7 @@ describe('PaymentsService reconciliation', () => {
         response: { code: 'CLIENT_DELIVERY_DECISION_REQUIRED' },
       });
       expect(tx.payment.update).not.toHaveBeenCalled();
+      expect(tx.payment.upsert).not.toHaveBeenCalled();
       retrieveSession.mockResolvedValueOnce({
         id: 'cs_open', status: 'complete', payment_status: 'paid', amount_total: 33078,
       } as Stripe.Response<Stripe.Checkout.Session>);
@@ -170,7 +186,7 @@ describe('PaymentsService reconciliation', () => {
       const { service, tx } = checkoutHarness();
       const startedAt = Date.now();
       await service.createCheckoutSessionForEstimate({
-        estimateId: 9, user: client, materialAccepted: true,
+        estimateId: 9, user: client, materialAccepted: true, fulfillmentRevision,
       });
       const { create } = tx.payment.upsert.mock.calls[0][0];
       expect(create).toMatchObject({
@@ -190,7 +206,7 @@ describe('PaymentsService reconciliation', () => {
         materialAcceptedAt: new Date('2026-09-13T18:00:00Z'),
       } });
       const result = await service.createCheckoutSessionForEstimate({
-        estimateId: 9, user: client, materialAccepted: true,
+        estimateId: 9, user: client, materialAccepted: true, fulfillmentRevision,
       });
       expect(result.url).toBe('https://checkout.stripe.com/open');
       expect(tx.payment.update).not.toHaveBeenCalled();
@@ -204,7 +220,7 @@ describe('PaymentsService reconciliation', () => {
         materialAcceptanceText: null, materialAcceptedAt: null,
       } });
       await service.createCheckoutSessionForEstimate({
-        estimateId: 9, user: client, materialAccepted: true,
+        estimateId: 9, user: client, materialAccepted: true, fulfillmentRevision,
       });
       expect(tx.payment.update).toHaveBeenCalledWith({
         where: { id: 41 },
@@ -232,7 +248,7 @@ describe('PaymentsService reconciliation', () => {
         materialAcceptanceText: acceptanceText, materialAcceptedAt: previousDate,
       } });
       await service.createCheckoutSessionForEstimate({
-        estimateId: 9, user: client, materialAccepted: true,
+        estimateId: 9, user: client, materialAccepted: true, fulfillmentRevision,
       });
       const { update } = tx.payment.upsert.mock.calls[0][0];
       expect(update.materialAcceptanceText).toBe(acceptanceText);
@@ -244,6 +260,7 @@ describe('PaymentsService reconciliation', () => {
       const { service, tx } = checkoutHarness({ role: 'dealer', internal });
       await service.createCheckoutSessionForEstimate({
         estimateId: 9, user: { id: 7, role: { name: 'dealer' } },
+        fulfillmentRevision,
         ...(internal ? { publicToken: 'customer-link' } : {}),
       });
       const { create, update } = tx.payment.upsert.mock.calls[0][0];
@@ -259,7 +276,7 @@ describe('PaymentsService reconciliation', () => {
     });
 
     it('keeps the deposit acceptance separate', async () => {
-      const { service, tx, workflow } = checkoutHarness();
+      const { service, tx, workflow } = checkoutHarness({ installation: true });
       await service.createCheckoutSessionForEstimate({
         estimateId: 9, user: client, type: PaymentType.INSTALLATION_DEPOSIT,
         installationDepositTermsAccepted: true,
@@ -271,7 +288,7 @@ describe('PaymentsService reconciliation', () => {
     });
 
     it('freezes installation principal from the remaining basis after reserving another open checkout', async () => {
-      const { service, tx, workflow } = checkoutHarness({ role: 'dealer', existing: { id: 41, status: PaymentStatus.CANCELED } });
+      const { service, tx, workflow } = checkoutHarness({ role: 'dealer', installation: true, existing: { id: 41, status: PaymentStatus.CANCELED } });
       const previousContext = await workflow.getPaymentContext();
       const share = buildInstallationProcessingShare({ quote: { id: 17, version: 1, total: '0.03', providerCostSnapshot: { schema: 1, total: '0.01' } } });
       const components = withInstallationProcessingShare(singleProcessingComponent('installation', '0.01'), share);
@@ -950,6 +967,8 @@ describe('PaymentsService reconciliation', () => {
   it.each(['admin', 'dealer'] as const)('lets %s record a verified internal-customer check without requiring a contract signature', async role => {
     const internalEstimate = {
       ...materialPayment().estimate,
+      payments: [],
+      fulfillment: { choice: 'PICKUP', revision: '595ad546-28a6-4c99-8d26-fce7cfb28ea3' },
       user: { ...materialPayment().estimate.user, dealerMode: DealerMode.INTERNAL },
       priceT: new Prisma.Decimal(1200),
       customerPriceT: new Prisma.Decimal(1380),
@@ -1037,6 +1056,7 @@ describe('PaymentsService reconciliation', () => {
 
     await service.recordManualPayment({
       estimateId: internalEstimate.id,
+      fulfillmentRevision: internalEstimate.fulfillment.revision,
       type: PaymentType.MATERIAL,
       method: PaymentMethod.CHECK,
       fundsVerified: true,

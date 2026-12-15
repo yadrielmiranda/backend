@@ -2,6 +2,10 @@ import Decimal from 'decimal.js';
 
 export const METERS_PER_MILE = new Decimal('1609.344');
 
+export function deliveryRoadMiles(distanceMeters: number) {
+  return new Decimal(distanceMeters).div(METERS_PER_MILE).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+}
+
 export function isWithinDeliveryCoverage(
   distanceMeters: number,
   maxDeliveryMiles: Decimal.Value,
@@ -44,9 +48,7 @@ export function calculateDeliveryPricing(input: DeliveryPricingInput) {
     throw new Error('Tax rate must be a decimal fraction between 0 and 1.');
   }
 
-  const roadMiles = new Decimal(input.distanceMeters)
-    .div(METERS_PER_MILE)
-    .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  const roadMiles = deliveryRoadMiles(input.distanceMeters);
   const additionalMiles = Decimal.max(
     0,
     roadMiles.minus(includedMiles),

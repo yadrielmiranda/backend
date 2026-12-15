@@ -7,6 +7,8 @@ import { resolveNewPlan, getPaymentSchedule } from '@/payment-plans/payment-sche
 import { PaymentsService } from '@/payments/payments.service';
 import { CANCELED_ESTIMATE, assertEstimateLifecycleAccess, assertEstimateNotCanceled, assertNoEstimatePaymentHistory, hasEstimatePaymentHistory } from './estimate-lifecycle-policy';
 import { canDeleteEstimateInstallation } from './estimate-deletion-policy';
+import { fulfillmentState } from '@/deliveries/estimate-fulfillment-policy';
+import { isUUID } from 'class-validator';
 import { type DealerEarningsSummary, validateSavedEarningsPlan } from '@/common/dealer-earnings';
 import type { NetworkProfitBreakdown } from '@/common/network-profit-breakdown';
 import { buildDetailProfitReport } from '@/common/material-profit-presentation';
@@ -1043,7 +1045,9 @@ export class EstimatesService {
   }
 
   // --- estimates (Get List) ---
-  async estimates(params: { where?: Prisma.EstimateWhereInput }) {
+  async estimates(params: { where?: Prisma.EstimateWhereInput; paymentLinkViewer?: AuthUser }) {
+    const paymentLinkViewer = params.paymentLinkViewer?.role?.name === 'dealer'
+      ? params.paymentLinkViewer : undefined;
     const estimates = await this.prisma.estimate.findMany({
       where: params.where,
       include: {
@@ -1056,22 +1060,50 @@ export class EstimatesService {
         status: true,
         order: { include: referralReportOrderInclude },
         ...referralReportMaterialRelations,
-        payments: true,
+        payments: paymentLinkViewer ? { include: { _count: { select: { receipts: true } } } } : true,
+        ...(paymentLinkViewer ? { fulfillment: { select: { choice: true, revision: true, quote: true } } } : {}),
         installationJob: { select: estimateInstallationLifecycleSelect },
       },
       orderBy: { date: 'desc' },
     });
 
-    return estimates.map((estimate) => ({
-      ...estimate,
-      ...buildMaterialEarningsReportForRead(estimate),
-      dealerNetwork: networkPresentation(estimate),
-      manualDiscountSummary: calculateEstimateDiscount(estimate),
-      installationSummary: buildEstimateInstallationSummary(estimate.installationJob),
-      installationJob: estimate.installationJob
-        ? { id: estimate.installationJob.id, status: estimate.installationJob.status,
-            canDeleteWithEstimate: canDeleteEstimateInstallation(estimate, estimate.installationJob) } : null,
-    }));
+    return estimates.map((estimate) => {
+      // These relations only inform the list action. Never publish quote/address or receipt data.
+      const { fulfillment: _fulfillment, ...result } = estimate;
+      const listPayments: Array<(typeof estimate.payments)[number] & { _count?: { receipts: number } }> = estimate.payments;
+      const payments = paymentLinkViewer
+        ? listPayments.map(({ _count, ...payment }) => payment) : estimate.payments;
+      let paymentLinkReadiness: { paymentLinkFulfillmentReady?: boolean } = {};
+      if (paymentLinkViewer?.id === estimate.idUser && estimate.dealerModeSnapshot === DealerMode.INTERNAL &&
+          estimate.status?.name === 'Active' && !estimate.order) {
+        let ready = false;
+        try {
+          // A receipt is payment history even when the payment was reopened or fully refunded.
+          ready = listPayments.some(payment => (payment._count?.receipts ?? 0) > 0);
+          if (!ready) {
+            const state = fulfillmentState(estimate);
+            ready = !state.eligible || (state.locked && !state.choice) ||
+              (state.choice === 'INSTALLATION' && Object.values(InstallationJobStatus).includes(estimate.installationJob?.status)) ||
+              ((state.choice === 'PICKUP' || state.choice === 'DELIVERY') && isUUID(state.revision ?? ''));
+          }
+        } catch {
+          // An incomplete saved choice must not fail the whole list or enable the action.
+        }
+        paymentLinkReadiness = { paymentLinkFulfillmentReady: ready };
+      }
+      return {
+        ...result,
+        payments,
+        ...paymentLinkReadiness,
+        ...buildMaterialEarningsReportForRead(estimate),
+        dealerNetwork: networkPresentation(estimate),
+        manualDiscountSummary: calculateEstimateDiscount(estimate),
+        installationSummary: buildEstimateInstallationSummary(estimate.installationJob),
+        installationJob: estimate.installationJob
+          ? { id: estimate.installationJob.id, status: estimate.installationJob.status,
+              canDeleteWithEstimate: canDeleteEstimateInstallation(estimate, estimate.installationJob) } : null,
+      };
+    });
   }
 
   async findAllForUser(user: AuthUser) {
@@ -1081,6 +1113,7 @@ export class EstimatesService {
 
     return this.estimates({
       where: { idUser: { in: await descendantIds(this.prisma, user) } },
+      paymentLinkViewer: user,
     });
   }
 

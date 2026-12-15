@@ -12,16 +12,19 @@ import { DeliveryCoverageService } from './delivery-coverage.service';
 import { AddressConfirmationsController } from './address-confirmations.controller';
 import { ClientDeliveryController } from './client-delivery.controller';
 import { ClientDeliveryService } from './client-delivery.service';
+import { EstimateFulfillmentController } from './estimate-fulfillment.controller';
+import { EstimateFulfillmentService } from './estimate-fulfillment.service';
 
 @Module({
   imports: [HttpModule, PrismaModule, NotificationsModule, LogsModule, WarehouseDeliveryModule],
-  controllers: [DeliveriesController, AddressConfirmationsController, ClientDeliveryController],
+  controllers: [DeliveriesController, AddressConfirmationsController, ClientDeliveryController, EstimateFulfillmentController],
   providers: [
     DeliveriesService,
     GoogleRoutesService,
     GoogleAddressValidationService,
     DeliveryCoverageService,
     ClientDeliveryService,
+    EstimateFulfillmentService,
   ],
   exports: [DeliveriesService, DeliveryCoverageService],
 })

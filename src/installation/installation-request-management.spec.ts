@@ -43,6 +43,7 @@ function fixture() {
     $queryRaw: jest.fn().mockResolvedValue([{ id: estimate.id }]),
     user: { findUnique: jest.fn().mockResolvedValue(null) },
     estimate: { findUnique: jest.fn(async () => estimate) },
+    estimateFulfillment: { delete: jest.fn() },
     estimateAgreement: { findMany: jest.fn().mockResolvedValue([]) },
     installationJob: {
       findUnique: jest.fn(async () => job),
@@ -87,6 +88,7 @@ describe('Preliminary installation request management', () => {
   it.each([['non-owner admin', admin], ['estimate owner', owner]] as const)(
     'allows the %s to edit with the saved owner profile and remove before payment', async (_, actor) => {
       const f = fixture();
+      f.estimate.fulfillment = { choice: 'INSTALLATION', orderId: null };
       await f.workflow.updateInstallationRequest(f.job.id, request, actor);
 
       expect(f.quote.lines[0].baseAmount.toFixed(2)).toBe('200.00');
@@ -102,6 +104,7 @@ describe('Preliminary installation request management', () => {
 
       await expect(f.workflow.cancelInstallation(f.job.id, {}, actor)).resolves.toBeNull();
       expect(f.tx.installationJob.delete).toHaveBeenCalledWith({ where: { id: f.job.id } });
+      expect(f.tx.estimateFulfillment.delete).toHaveBeenCalledWith({ where: { estimateId: f.estimate.id } });
       expect(f.logs.log).toHaveBeenCalledWith(expect.objectContaining({ action: 'DELETE', userId: actor.id }));
       expect(f.notifications.createAndSend).not.toHaveBeenCalled();
       expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();

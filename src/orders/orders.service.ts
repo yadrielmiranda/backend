@@ -46,9 +46,13 @@ import { buildEstimateCustomerChargeSummary } from '@/estimates/estimate-custome
 import { orderStatusChangedMessage, orderStatusNotification } from './order-status-notification';
 import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
 import { sendNewInstallmentNotices } from '@/payments/installment-notices';
+import type { StandardDeliveryQuote } from '@/deliveries/standard-delivery-quote';
+import { canViewEstimateFulfillment } from '@/deliveries/estimate-fulfillment-policy';
+import { isConfirmedAddressLocation } from '@/common/address-location';
 
 const orderDetailsInclude = {
   ...referralReportOrderInclude,
+  estimateFulfillment: true,
   estimate: { include: { ...referralReportMaterialRelations, user: { select: { dealerMode: true, role: { select: { name: true } } } }, customerCharges: true, status: true, payments: true, installationJob: { include: { quotes: { where: { status: { not: 'REJECTED' as const } }, orderBy: { version: 'desc' as const }, take: 1, include: { lines: true } }, permit: true } } } },
   user: { include: { role: true } },
   payment: true,
@@ -64,6 +68,20 @@ const orderDetailsInclude = {
     include: { payment: true },
   },
 } satisfies Prisma.OrderInclude;
+
+export function orderFulfillmentPresentation(fulfillment: { choice: string; revision: string; acceptedAt: Date; quote: unknown } | null | undefined) {
+  if (!fulfillment) return null;
+  const quote = fulfillment.choice === 'DELIVERY' ? fulfillment.quote as StandardDeliveryQuote | null : null;
+  const destination = quote?.destination;
+  const deliveryQuote = destination && quote?.pricing && ['street', 'city', 'state', 'postalCode'].every(key => typeof destination[key] === 'string') &&
+    typeof quote.pricing.total === 'string' && typeof quote.pricing.roadMiles === 'string'
+    ? { destination: { street: destination.street, addressLine2: destination.addressLine2 ?? null, city: destination.city,
+        state: destination.state, postalCode: destination.postalCode,
+        ...(isConfirmedAddressLocation(destination.confirmedLocation) ? { confirmedLocation: {
+          lat: destination.confirmedLocation.lat, lng: destination.confirmedLocation.lng,
+        } } : {}) }, roadMiles: quote.pricing.roadMiles, total: quote.pricing.total } : null;
+  return { choice: fulfillment.choice, revision: fulfillment.revision, acceptedAt: fulfillment.acceptedAt, deliveryQuote };
+}
 
 const orderListInclude = {
   ...orderDetailsInclude,
@@ -103,7 +121,7 @@ function withOrderEstimateSummary(estimate: Prisma.OrderGetPayload<{ include: ty
   };
 }
 
-async function withOrderListSummary(db: Prisma.TransactionClient, order: Prisma.OrderGetPayload<{ include: typeof orderListInclude }>) {
+async function withOrderListSummary(db: Prisma.TransactionClient, order: Prisma.OrderGetPayload<{ include: typeof orderListInclude }>, viewer?: AuthUser) {
   const job = order.estimate.installationJob;
   const reportQuote = job?.quotes.find(quote => quote.status !== 'REJECTED');
   const installationSummary = buildEstimateInstallationSummary(job
@@ -141,6 +159,8 @@ async function withOrderListSummary(db: Prisma.TransactionClient, order: Prisma.
   const earningsReport = buildMaterialEarningsReportForRead(estimate, order);
   return {
     ...order,
+    estimateFulfillment: !viewer || canViewEstimateFulfillment(order.estimate, viewer)
+      ? orderFulfillmentPresentation(order.estimateFulfillment) : null,
     ...earningsReport,
     networkProfitBreakdown: earningsReport.earningsReview ? null : buildNetworkProfitBreakdown(order.estimate, order),
     paymentAnchor,
@@ -181,7 +201,7 @@ export class OrdersService {
     });
 
     if (!order) throw new NotFoundException(`Order with ID #${id} not found.`);
-    return { ...order, ...await buildDetailProfitReport(this.prisma, { ...order.estimate, order }), paymentSchedule: await getPaymentSchedule(this.prisma, order.idEst), estimate: withOrderEstimateSummary(order.estimate) };
+    return { ...order, estimateFulfillment: orderFulfillmentPresentation(order.estimateFulfillment), ...await buildDetailProfitReport(this.prisma, { ...order.estimate, order }), paymentSchedule: await getPaymentSchedule(this.prisma, order.idEst), estimate: withOrderEstimateSummary(order.estimate) };
   }
 
   async findAllStatuses(): Promise<OrderStatus[]> {
@@ -746,7 +766,7 @@ export class OrdersService {
       orderBy: { date: 'desc' },
     });
     return Promise.all(orders.map(async (order) => ({
-      ...await withOrderListSummary(this.prisma, order),
+      ...await withOrderListSummary(this.prisma, order, user),
       deliveries: order.deliveries.map((delivery) => ({
         ...delivery,
         internalReason: null,
@@ -767,7 +787,7 @@ export class OrdersService {
     const paymentSchedule = await getPaymentSchedule(this.prisma, order.idEst);
     const estimate = withOrderEstimateSummary(order.estimate);
     const earnings = await buildDetailProfitReport(this.prisma, { ...order.estimate, order });
-    if (roleName === 'admin' || roleName === 'operator') return { ...order, ...earnings, estimate, paymentSchedule };
+    if (roleName === 'admin' || roleName === 'operator') return { ...order, estimateFulfillment: orderFulfillmentPresentation(order.estimateFulfillment), ...earnings, estimate, paymentSchedule };
 
     if (!await canAccessOwner(this.prisma, order.userId, user)) {
       throw new NotFoundException(`Order with ID #${id} not found.`);
@@ -775,6 +795,8 @@ export class OrdersService {
 
     return {
       ...order,
+      estimateFulfillment: canViewEstimateFulfillment(order.estimate, user)
+        ? orderFulfillmentPresentation(order.estimateFulfillment) : null,
       ...earnings,
       estimate,
       paymentSchedule,

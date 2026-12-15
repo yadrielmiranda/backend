@@ -6,6 +6,7 @@ import { ArrayMaxSize, ArrayNotEmpty, ArrayUnique, IsArray,
   IsInt,
   IsOptional,
   IsString,
+  IsUUID,
   MaxLength,
   Min,
 } from 'class-validator';
@@ -13,6 +14,10 @@ import { Transform, Type } from 'class-transformer';
 import { PaymentMethod, PaymentType } from '@prisma/client';
 
 export class RecordManualPaymentDto {
+  @IsOptional()
+  @IsUUID()
+  fulfillmentRevision?: string;
+
   @IsInt()
   @Min(1)
   @Type(() => Number)

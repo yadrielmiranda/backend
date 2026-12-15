@@ -3,6 +3,10 @@ import { ArrayMaxSize, ArrayNotEmpty, ArrayUnique, IsArray, IsUUID, IsBoolean, I
 import { PaymentType } from '@prisma/client';
 
 export class CreateCheckoutSessionDto {
+  @IsOptional()
+  @IsUUID()
+  fulfillmentRevision?: string;
+
   @IsInt()
   @Min(1)
   estimateId: number;

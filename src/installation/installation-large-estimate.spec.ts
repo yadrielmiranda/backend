@@ -79,6 +79,7 @@ function fixture() {
     for (const row of rows) lines.push({ ...row, id: nextLine++, service: services.find(service => service.id === row.serviceId) });
   };
   const tx: any = {
+    estimateFulfillment: { upsert: jest.fn() },
     estimate: { findUnique: jest.fn(async () => estimate) },
     globalParameter: { findUnique: jest.fn(async () => ({ value: dec(100) })) },
     installationJob: { create: jest.fn(async ({ data }) => {

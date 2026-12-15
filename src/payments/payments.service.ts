@@ -56,6 +56,7 @@ import {
 } from '@/orders/order-material-financials';
 import { NotificationsService } from '@/notifications/notifications.service';
 import { assertClientDeliveryDecision } from '@/deliveries/client-delivery-decision';
+import { assertCheckoutFulfillment, fulfillmentInclude, fulfillmentState, publicFulfillment } from '@/deliveries/estimate-fulfillment-policy';
 import { snapshotReferralReward } from '@/referrals/referral-terms';
 import { MaterialsSalesService } from '@/materials/materials-sales.service';
 import { orderStatusChangedMessage, orderStatusNotification } from '@/orders/order-status-notification';
@@ -80,17 +81,12 @@ type PaymentSelection = { type: PaymentType; sequence: number };
 type SelectedPaymentContext = Awaited<ReturnType<InstallationWorkflowService['getPaymentContext']>> & { installmentBalance?: Decimal };
 const paymentSelectionKey = (item: { type: PaymentType; sequence?: number }) => `${item.type}:${item.sequence}`;
 
+const paymentEstimateInclude = {
+  order: true, status: true, installationJob: true, user: { include: { role: true } },
+  fulfillment: { select: { revision: true, choice: true } },
+} satisfies Prisma.EstimateInclude;
 type PaymentWithEstimate = Prisma.PaymentGetPayload<{
-  include: {
-    estimate: {
-      include: {
-        order: true;
-        installationJob: true;
-        status: true;
-        user: { include: { role: true } };
-      };
-    };
-  };
+  include: { estimate: { include: typeof paymentEstimateInclude } };
 }>;
 
 @Injectable()
@@ -248,6 +244,9 @@ export class PaymentsService {
     // Reserva un número único dentro de la misma transacción que crea la orden.
     const sequence = await tx.orderSequence.create({ data: {} });
 
+    const selection = estimate.fulfillment?.choice === 'INSTALLATION' &&
+      (!estimate.installationJob || estimate.installationJob.status === InstallationJobStatus.CANCELED)
+      ? null : estimate.fulfillment;
     const order = await tx.order.create({
       data: {
         number: `ORD-${1000 + sequence.id}`,
@@ -269,6 +268,10 @@ export class PaymentsService {
         statusId: pendingStatus.id,
         userId: estimate.idUser,
         paymentId: payment.id,
+        ...(selection ? {
+          // orderId is unique. Prisma only accepts the null guard as a non-unique filter.
+          estimateFulfillment: { connect: { estimateId: estimate.id, revision: selection.revision, AND: [{ orderId: null }] } },
+        } : {}),
       },
       include: { status: true },
     });
@@ -334,7 +337,7 @@ export class PaymentsService {
         (schedule ? p.type === PaymentType.INSTALLMENT && p.sequence === schedule.initialSequence : p.type === PaymentType.MATERIAL));
       if (!firstPayment) throw new ConflictException('The first order payment must be confirmed before approval.');
       const payment = await tx.payment.findUniqueOrThrow({ where: { id: firstPayment.id }, include: {
-        estimate: { include: { order: true, status: true, installationJob: true, user: { include: { role: true } } } },
+        estimate: { include: paymentEstimateInclude },
       } });
       const before = await readInstallmentNoticeEligibility(tx, estimateId, [], { includePreOrder: true });
       await this.ensureOrderForInitialPayment(tx, payment, actor);
@@ -508,7 +511,7 @@ export class PaymentsService {
     let change: AutomaticOrderStatusChange | undefined;
     for (const id of paymentIds) {
       const confirmed = await tx.payment.findUniqueOrThrow({ where: { id }, include: {
-        estimate: { include: { order: true, installationJob: true, status: true, user: { include: { role: true } } } },
+        estimate: { include: paymentEstimateInclude },
       } });
       const effect = await this.ensurePaidPaymentEffects(tx, confirmed);
       if (typeof effect === 'object') change = effect;
@@ -655,7 +658,7 @@ export class PaymentsService {
     const payments = await tx.payment.findMany({
       where: { stripeSessionId: session.id },
       include: {
-        estimate: { include: { order: true, installationJob: true, status: true, user: { include: { role: true } } } },
+        estimate: { include: paymentEstimateInclude },
       },
       orderBy: { id: 'asc' },
     });
@@ -666,7 +669,7 @@ export class PaymentsService {
       const receipts = await tx.paymentReceipt.findMany({
         where: { stripeSessionId: session.id }, orderBy: { id: 'asc' },
         include: { payment: { include: {
-          estimate: { include: { order: true, installationJob: true, status: true, user: { include: { role: true } } } },
+          estimate: { include: paymentEstimateInclude },
         } } },
       });
       if (!receipts.length && !payments.length) return false;
@@ -684,7 +687,7 @@ export class PaymentsService {
       await this.applyStripeRefunds(tx, charge);
       for (const receipt of receipts) {
         const current = await tx.payment.findUniqueOrThrow({ where: { id: receipt.paymentId }, include: {
-          estimate: { include: { order: true, installationJob: true, status: true, user: { include: { role: true } } } },
+          estimate: { include: paymentEstimateInclude },
         } });
         if (current.stripeSessionId === session.id && current.status === PaymentStatus.PAID)
           await this.repairPaidPaymentEffects(tx, current);
@@ -826,14 +829,7 @@ export class PaymentsService {
           const payment = await tx.payment.findUnique({
             where: { id: candidate.id },
             include: {
-              estimate: {
-                include: {
-                  order: true,
-                  installationJob: true,
-                  status: true,
-                  user: { include: { role: true } },
-                },
-              },
+              estimate: { include: paymentEstimateInclude },
             },
           });
           if (!payment || !paymentIsCovered(payment)) return false;
@@ -1052,7 +1048,7 @@ export class PaymentsService {
           },
         },
         installationJob: { select: { id: true, status: true } },
-        payments: true,
+        ...fulfillmentInclude,
         materialRevisions: { where: { activeSlot: 1 }, select: { id: true }, take: 1 },
       },
     });
@@ -1179,6 +1175,7 @@ export class PaymentsService {
         status: payment ? payment.advanceOnly ? 'available' as const : 'due' as const
           : estimate.payments.some(p => p.refundReviewPending) ? 'review' as const : 'complete' as const,
         agreement, schedule, ...options, checkouts,
+        ...publicFulfillment(estimate, token),
         installmentCheckouts: checkouts.filter(c => c.items.every(p => p.type === PaymentType.INSTALLMENT))
           .map(({ items, ...rest }) => ({ ...rest, sequences: items.map(p => p.sequence) })),
         promotionExpiresAt: estimate.promotionExpiresAt, expiresAt: estimate.expiresAt, promotionLockedAt: estimate.promotionLockedAt,
@@ -1189,6 +1186,7 @@ export class PaymentsService {
 
   async createCheckoutSessionForPublicToken(params: {
     token: string;
+    fulfillmentRevision?: string;
     type?: PaymentType;
     sequence?: number;
     items?: PaymentSelection[];
@@ -1240,6 +1238,7 @@ export class PaymentsService {
       cityFeeAccepted: params.cityFeeAccepted,
       user: { id: owner.idUser, role: { name: 'dealer' } },
       publicToken: params.token,
+      fulfillmentRevision: params.fulfillmentRevision,
       publicAgreementId: params.agreementId,
     });
   }
@@ -1362,11 +1361,25 @@ export class PaymentsService {
     return contexts;
   }
 
+  private async requireDeliveryReviewBeforeCheckout(
+    tx: Prisma.TransactionClient, contexts: SelectedPaymentContext[],
+    request: { publicToken?: string; fulfillmentRevision?: string }, resuming = false,
+  ) {
+    const { estimate, job } = contexts[0];
+    assertCheckoutFulfillment(estimate, request, resuming);
+    // Preserve the original address/pickup check for pre-existing client checkouts and payment history.
+    if (!estimate.fulfillment && !job && !estimate.order && estimate.user.role.name === 'client' &&
+      contexts.some(item => item.type === PaymentType.MATERIAL || item.type === PaymentType.INSTALLMENT)) {
+      await assertClientDeliveryDecision(estimate.id, tx);
+    }
+  }
+
   private async resumeOrCloseSelectedCheckouts(
     tx: Prisma.TransactionClient,
     existing: Array<{ stripeSessionId: string | null; status: PaymentStatus } | null>,
     contexts: Awaited<ReturnType<PaymentsService['selectedPaymentContexts']>>,
     refreshUrl: string,
+    request: { publicToken?: string; fulfillmentRevision?: string },
   ): Promise<{ url: string } | null> {
     const sessions = [...new Set(existing.filter(p => p && ![PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(p.status as any))
       .map(p => p?.stripeSessionId).filter((id): id is string => Boolean(id)))];
@@ -1385,16 +1398,17 @@ export class PaymentsService {
         return { url: refreshUrl };
       }
       if (session.status === 'complete') throw new ConflictException('Checkout completed, but payment confirmation is pending.');
-      if (session.status === 'open') await this.requireDeliveryReviewBeforeCheckout(tx, contexts);
       const group = await tx.payment.findMany({ where: { stripeSessionId: sessionId } });
       const matchesSelection = group.length === contexts.length && group.every(p =>
         p.idEst === contexts[0].estimate.id && p.status === PaymentStatus.PENDING &&
         contexts.some(c => c.type === p.type && c.paymentSequence === p.sequence && c.baseAmount.eq(p.baseAmount.toString())));
       if (session.status === 'open' && matchesSelection) {
+        await this.requireDeliveryReviewBeforeCheckout(tx, contexts, request, true);
         if (!session.url) throw new BadRequestException('Stripe session has no checkout URL.');
         return { url: session.url };
       }
       if (session.status === 'open') {
+        await this.requireDeliveryReviewBeforeCheckout(tx, contexts, request);
         try {
           await this.stripe.checkout.sessions.expire(sessionId);
         } catch (error) {
@@ -1413,16 +1427,20 @@ export class PaymentsService {
     return null;
   }
 
-  private async requireDeliveryReviewBeforeCheckout(tx: Prisma.TransactionClient, contexts: SelectedPaymentContext[]) {
-    const context = contexts[0];
-    if (context.estimate.user.role.name === 'client' && !context.job && !context.estimate.order &&
-      contexts.some(item => item.type === PaymentType.MATERIAL || item.type === PaymentType.INSTALLMENT)) {
-      await assertClientDeliveryDecision(context.estimate.id, tx);
-    }
+  // An unpaid installation request may predate fulfillment choices. Keep its
+  // original requester and date, only when collecting its first payment.
+  private async retainInstallationChoice(tx: Prisma.TransactionClient, context: SelectedPaymentContext) {
+    const { estimate, job } = context;
+    if (!job?.requestedById || estimate.fulfillment || !fulfillmentState(estimate).eligible) return;
+    await tx.estimateFulfillment.create({ data: {
+      estimateId: estimate.id, choice: 'INSTALLATION', revision: randomUUID(),
+      acceptedAt: job.requestedAt, acceptedById: job.requestedById,
+    } });
   }
 
   async createCheckoutSessionForEstimate(params: {
     estimateId: number;
+    fulfillmentRevision?: string;
     type?: PaymentType;
     sequence?: number;
     sequences?: number[];
@@ -1525,7 +1543,7 @@ export class PaymentsService {
             ? `${frontendUrl}/public/estimates/${encodeURIComponent(params.publicToken)}/agreements/${encodeURIComponent(params.publicAgreementId)}`
             : `${frontendUrl}/public/payments/${encodeURIComponent(params.publicToken)}`
           : context.estimate.order ? `${frontendUrl}/orders/${context.estimate.order.id}` : `${frontendUrl}/estimates/${params.estimateId}/edit#estimate-payment`;
-        const resumed = await this.resumeOrCloseSelectedCheckouts(tx, existingPayments, contexts, refreshUrl);
+        const resumed = await this.resumeOrCloseSelectedCheckouts(tx, existingPayments, contexts, refreshUrl, params);
         if (resumed) return resumed;
       }
       const existingPayment = type === PaymentType.INSTALLMENT || params.publicToken ? null : existingPayments[0];
@@ -1555,7 +1573,7 @@ export class PaymentsService {
                 'Stripe session has no checkout URL.',
               );
             }
-            await this.requireDeliveryReviewBeforeCheckout(tx, contexts);
+            await this.requireDeliveryReviewBeforeCheckout(tx, contexts, params, true);
             // Conserva la fecha original al reanudar la misma sesión aceptada.
             if (
               requiresMaterialAcceptance &&
@@ -1587,7 +1605,8 @@ export class PaymentsService {
         throw new ConflictException(`${type} payment is already paid.`);
       }
 
-      await this.requireDeliveryReviewBeforeCheckout(tx, contexts);
+      await this.requireDeliveryReviewBeforeCheckout(tx, contexts, params);
+      await this.retainInstallationChoice(tx, context);
       if (contexts.some(selected => selected.processingComponents?.installationShare?.basis)) {
         const receipts = await tx.paymentReceipt.findMany({
           where: { payment: { idEst: params.estimateId } }, orderBy: { id: 'asc' },
@@ -1970,6 +1989,7 @@ export class PaymentsService {
 
   async recordManualPayment(params: {
     estimateId: number;
+    fulfillmentRevision?: string;
     type: PaymentType;
     sequence?: number;
     sequences?: number[];
@@ -2041,6 +2061,7 @@ export class PaymentsService {
     } satisfies AuthUser;
 
     const previews = await this.prisma.$transaction(tx => this.selectedPaymentContexts(tx, params, ownerUser, true));
+    assertCheckoutFulfillment(previews[0].estimate, params);
     if (previews.some(c => c.requiresCityFeeAcceptance) && params.cityFeeAccepted !== true) {
       throw new BadRequestException('Confirm customer acceptance of the City Fee adjustment.');
     }
@@ -2063,6 +2084,8 @@ export class PaymentsService {
 
     return this.prisma.$transaction(async tx => {
       const contexts = await this.selectedPaymentContexts(tx, params, ownerUser);
+      assertCheckoutFulfillment(contexts[0].estimate, params);
+      await this.retainInstallationChoice(tx, contexts[0]);
       const priorPayments = new Map<number, Awaited<ReturnType<typeof tx.payment.findUnique>>>();
       // Verifica todo antes de escribir: ningún concepto puede quedar registrado parcialmente.
       for (const context of contexts) {

@@ -606,6 +606,27 @@ enum ClientDeliveryChoice {
   DELIVERY
 }
 
+enum FulfillmentChoice {
+  PICKUP
+  DELIVERY
+  INSTALLATION
+}
+
+// A prepayment selection, never an operational delivery or payment obligation.
+model EstimateFulfillment {
+  estimateId   Int               @id
+  estimate     Estimate          @relation(fields: [estimateId], references: [id], onDelete: Cascade)
+  orderId      Int?              @unique
+  order        Order?            @relation(fields: [orderId], references: [id], onDelete: Restrict)
+  choice       FulfillmentChoice
+  quote        Json?
+  revision     String            @db.Char(36)
+  acceptedAt   DateTime          @default(now())
+  acceptedById Int
+
+  @@map("estimate_fulfillments")
+}
+
 // Acknowledges the prepayment information; actual fulfillment is selected on the ready order.
 model EstimateDeliveryAcknowledgement {
   estimateId      Int                  @id
@@ -1841,6 +1862,7 @@ model Estimate {
   pieces            Piece[]
   order             Order?
   deliveryAcknowledgement EstimateDeliveryAcknowledgement?
+  fulfillment       EstimateFulfillment?
   payments          Payment[]
   processingCosts   StripeProcessingCost[]
   companyProfitOrder CompanyProfitOrder?
@@ -2781,6 +2803,7 @@ model Order {
   updateStatus DateTime @default(now())
 
   fulfillmentMethod     OrderFulfillmentMethod @default(UNDECIDED)
+  estimateFulfillment   EstimateFulfillment?
   fulfillmentSelectedAt DateTime?
   pickupCompletedAt     DateTime?
 

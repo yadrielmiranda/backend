@@ -31,8 +31,8 @@ export class EstimatePublicShareService {
     private readonly customerChargesService: EstimateCustomerChargesService,
   ) {}
 
-  private createPublicToken(pricingMode: CustomerReportPricingMode) {
-    return pricingMode === 'total' ? `total_${randomUUID()}` : randomUUID();
+  private createPublicToken(pricingMode: CustomerReportPricingMode, requireFulfillment: boolean) {
+    return `${pricingMode === 'total' ? 'total_' : ''}${requireFulfillment ? 'v2_' : ''}${randomUUID()}`;
   }
 
   private async resolveBrandingForDealerEstimate(dealerId: number) {
@@ -114,12 +114,12 @@ export class EstimatePublicShareService {
       data:
         pricingMode === 'total'
           ? {
-              publicTotalToken: this.createPublicToken('total'),
+              publicTotalToken: this.createPublicToken('total', estimate.dealerModeSnapshot === 'INTERNAL'),
               publicTokenEnabled: true,
               publicTokenCreatedAt: new Date(),
             }
           : {
-              publicToken: this.createPublicToken('detailed'),
+              publicToken: this.createPublicToken('detailed', estimate.dealerModeSnapshot === 'INTERNAL'),
               publicTokenEnabled: true,
               publicTokenCreatedAt: new Date(),
             },

@@ -6,8 +6,9 @@ import { pieceFrameColorName } from '@/pieces/piece-frame-color';
 import { doorDesignContent, readDoorDesignSnapshot, type DoorDesignSnapshot } from '@/door-designs/piece-door-design';
 import { networkSnapshot, networkPieceTotals, billingAccountId, canAccessOwner, descendantIds } from '@/dealer-network/dealer-network';
 import { assertNetworkEstimateCanProceed } from '@/dealer-network/network-access';
+import { fulfillmentChanged } from '@/deliveries/estimate-fulfillment-policy';
 import { assertNoOpenMaterialCheckout, assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
-import { CANCELED_ESTIMATE, assertEstimateNotCanceled } from '@/estimates/estimate-lifecycle-policy';
+import { CANCELED_ESTIMATE, assertEstimateNotCanceled, hasEstimatePaymentHistory } from '@/estimates/estimate-lifecycle-policy';
 import { randomUUID } from 'crypto';
 import { PromotionsService } from '@/promotions/promotions.service';
 import { installationAddress } from './installation-address';
@@ -1960,7 +1961,8 @@ export class InstallationWorkflowService {
       include: {
         status: true,
         order: true,
-        payments: true,
+        payments: { include: { receipts: { select: { id: true }, take: 1 } } },
+        fulfillment: { select: { choice: true } },
         installationJob: true,
         user: { include: { role: true } },
         pieces: {
@@ -1988,6 +1990,11 @@ export class InstallationWorkflowService {
       throw new BadRequestException(
         'Installation can only be requested for an active unpaid estimate.',
       );
+    }
+    // A draft opened before another session confirmed pickup or delivery cannot replace it.
+    if (!hasEstimatePaymentHistory(estimate.payments) &&
+        (estimate.fulfillment?.choice === 'DELIVERY' || estimate.fulfillment?.choice === 'PICKUP')) {
+      throw fulfillmentChanged();
     }
     if (
       estimate.payments.some(
@@ -2088,6 +2095,13 @@ export class InstallationWorkflowService {
       },
       include: { quotes: true, measurements: true },
     });
+
+    if (!hasEstimatePaymentHistory(estimate.payments)) {
+      const selection = { choice: 'INSTALLATION' as const, quote: Prisma.DbNull,
+        revision: randomUUID(), acceptedAt: new Date(), acceptedById: user.id };
+      await tx.estimateFulfillment.upsert({ where: { estimateId },
+        create: { estimateId, ...selection }, update: selection });
+    }
 
     const quote = job.quotes[0];
     await this.rebuildAutomaticLines(job.id, quote.id, tx);
@@ -2636,10 +2650,13 @@ export class InstallationWorkflowService {
         }
         const estimate = await tx.estimate.findUnique({
           where: { id: job.estimateId },
-          select: { manualDiscount: true },
+          select: { manualDiscount: true, fulfillment: { select: { choice: true, orderId: true } } },
         });
         const discount = estimateDiscountConfig(estimate?.manualDiscount);
         await tx.installationJob.delete({ where: { id: jobId } });
+        if (estimate?.fulfillment?.choice === 'INSTALLATION' && !estimate.fulfillment.orderId) {
+          await tx.estimateFulfillment.delete({ where: { estimateId: job.estimateId } });
+        }
         if (discount && !discount.lockedAt && (discount.scope === 'INSTALLATION' ||
             (discount.scope === 'MULTIPLE' && discount.installation))) {
           await tx.estimate.update({

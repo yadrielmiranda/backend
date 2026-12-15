@@ -38,12 +38,15 @@ import {
 import { GoogleAddressValidationService } from './google-address-validation.service';
 import { CreateDeliveryDto, ScheduleDeliveryDto } from './dto/delivery.dto';
 import { deliveryToPickupBlockReason } from './delivery-selection-policy';
+import { createHash, randomUUID } from 'node:crypto';
+import { acceptedStandardQuote, deliveryAddressIdentity, type StandardDeliveryQuote } from './standard-delivery-quote';
 
 const deliveryInclude = {
   payment: true,
 } satisfies Prisma.OrderDeliveryInclude;
 
 const orderForDeliveryInclude = {
+  estimateFulfillment: true,
   status: true,
   user: { include: { role: true } },
   estimate: {
@@ -104,6 +107,12 @@ const deliveryLabel = (type: DeliveryType) => {
   if (type === DeliveryType.REDELIVERY) return 'Redelivery';
   return 'Delivery';
 };
+
+function publicDeliveryDestination(address: DeliveryRouteAddress): DeliveryRouteAddress {
+  return { street: address.street, addressLine2: address.addressLine2 ?? null,
+    city: address.city, state: address.state, postalCode: address.postalCode,
+    ...(address.confirmedLocation ? { confirmedLocation: { lat: address.confirmedLocation.lat, lng: address.confirmedLocation.lng } } : {}) };
+}
 
 @Injectable()
 export class DeliveriesService {
@@ -236,6 +245,7 @@ export class DeliveriesService {
   ) {
     const order = await this.getOrder(orderId, actor);
     const role = getRoleName(actor);
+    const originalFulfillmentRevision = order.estimateFulfillment?.revision ?? null;
     if (
       !['Preparing for pickup', 'Ready to pick up'].includes(order.status.name)
     ) {
@@ -299,6 +309,18 @@ export class DeliveriesService {
     const selectedAt = new Date();
     const result = await this.prisma.$transaction(
       async (tx) => {
+        if (order.estimateFulfillment) {
+          // The same estimate lock is used by delivery creation and payment checkout.
+          await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${order.idEst} FOR UPDATE`;
+          const currentOrder = await tx.order.findUnique({ where: { id: orderId }, include: orderForDeliveryInclude });
+          const currentActive = currentOrder?.deliveries.filter(item => activeDelivery(item.status)) ?? [];
+          if (!currentOrder || !['Preparing for pickup', 'Ready to pick up'].includes(currentOrder.status.name) ||
+            hasActiveInstallation(currentOrder) || currentOrder.fulfillmentMethod !== order.fulfillmentMethod ||
+            currentOrder.estimateFulfillment?.revision !== originalFulfillmentRevision ||
+            currentActive.length !== activeDeliveries.length || currentActive.some(item => item.id !== delivery?.id)) {
+            throw new ConflictException('The order delivery selection changed. Refresh the order and review pickup again.');
+          }
+        }
         if (method === OrderFulfillmentMethod.FACTORY_PICKUP)
           await assertDirectFactoryPickup(tx, order.id, order.idEst);
         let canceledDelivery = null;
@@ -323,6 +345,12 @@ export class DeliveriesService {
             throw new BadRequestException(
               'Delivery changed while pickup was being selected. Refresh the order and try again.',
             );
+          }
+          if (order.estimateFulfillment && currentDelivery.payment && paidPrincipal(currentDelivery.payment).gt(0)) {
+            throw new BadRequestException('A paid delivery cannot be changed to pickup automatically. Contact an administrator about a refund or adjustment.');
+          }
+          if (order.estimateFulfillment && currentDelivery.scheduledFor) {
+            throw new BadRequestException('Only a delivery awaiting payment can be replaced by pickup.');
           }
 
           const canceled = await tx.orderDelivery.updateMany({
@@ -355,6 +383,11 @@ export class DeliveriesService {
           },
           include: { status: true },
         });
+        if (order.estimateFulfillment) {
+          await tx.estimateFulfillment.update({ where: { estimateId: order.idEst }, data: {
+            choice: 'PICKUP', quote: Prisma.DbNull, revision: randomUUID(), acceptedAt: selectedAt, acceptedById: actor.id,
+          } });
+        }
         return { order: updatedOrder, canceledDelivery };
       },
       {
@@ -546,68 +579,123 @@ export class DeliveriesService {
       );
     }
 
-    const requestedDestination = this.resolveDestination(order, dto);
-    const [settings, taxParameter] = await Promise.all([
-      this.warehouse.find(),
-      this.prisma.globalParameter.findUnique({ where: { key: GlobalParameterKey.SALES_TAX } }),
-    ]);
-    const { configuration, pricing: rates } = settings;
-    if (!configuration) {
-      throw new BadRequestException(
-        isStaff(role)
-          ? 'Configure Warehouse & Delivery before calculating delivery.'
-          : 'Delivery is currently unavailable. Please contact us for assistance.',
-      );
+    const taxable = role === 'admin' && dto.taxable === true;
+    const fulfillment = type === DeliveryType.STANDARD ? order.estimateFulfillment : null;
+    const originalRevision = order.estimateFulfillment?.revision ?? null;
+    const originalMethod = order.fulfillmentMethod;
+    const originalStatus = order.status.name;
+    const acceptedQuote = fulfillment?.choice === 'DELIVERY' ? acceptedStandardQuote(fulfillment.quote) : null;
+    if (dto.acceptedFulfillmentRevision &&
+      (!acceptedQuote || dto.acceptedFulfillmentRevision !== fulfillment?.revision)) {
+      throw new ConflictException('The accepted delivery selection changed. Refresh the order and review delivery again.');
     }
-    const origin: DeliveryRouteAddress = {
-      street: configuration.street,
-      addressLine2: configuration.addressLine2,
-      city: configuration.city,
-      state: configuration.state,
-      postalCode: configuration.postalCode,
-    };
-    const { basePrice, includedMiles, additionalMilePrice } = rates;
-    if (basePrice === null || includedMiles === null || additionalMilePrice === null) {
-      throw new BadRequestException(
-        isStaff(role)
-          ? 'Complete the pricing in Warehouse & Delivery before calculating delivery.'
-          : 'Delivery is currently unavailable. Please contact us for assistance.',
-      );
+    const suppliedAddress = [dto.street, dto.city, dto.state, dto.postalCode].some(value => value !== undefined);
+    // An accepted delivery belongs to its verified destination, even if the account address changes later.
+    const requestedDestination = acceptedQuote && !suppliedAddress
+      ? { ...publicDeliveryDestination(acceptedQuote.destination),
+          ...(dto.addressLine2 !== undefined ? { addressLine2: normalizeAddressLine2(dto.addressLine2) ?? null } : {}),
+          ...(dto.confirmedLocation !== undefined ? { confirmedLocation: dto.confirmedLocation } : {}) }
+      : this.resolveDestination(order, dto);
+    const reuseAccepted = Boolean(acceptedQuote && !taxable &&
+      JSON.stringify(deliveryAddressIdentity(requestedDestination)) === JSON.stringify(deliveryAddressIdentity(acceptedQuote.destination)));
+    if (dto.acceptedFulfillmentRevision && !reuseAccepted) {
+      throw new ConflictException('The request differs from the accepted delivery. Review and confirm a new delivery quote.');
+    }
+    if (reuseAccepted && dto.confirmedQuoteKey) {
+      throw new ConflictException('The accepted delivery selection changed. Refresh the order and review delivery again.');
     }
 
-    const taxable = role === 'admin' && dto.taxable === true;
-    const taxRate = taxable ? companySalesTaxRate(order.user, taxParameter?.value.toString() ?? 0).toString() : '0';
-    const destination =
-      await this.addressValidation.validateDeliveryAddress(
-        requestedDestination,
-        { suggestCorrections: true, allowLocationConfirmation: true },
-      );
-    const route = await this.routes.calculateDrivingRoute(origin, destination);
-    // El límite usa la distancia sin redondear; la tarifa mantiene el cálculo existente.
-    if (!isWithinDeliveryCoverage(route.distanceMeters, configuration.maxDeliveryMiles)) {
-      throw new BadRequestException('This address is outside our delivery coverage area.');
-    }
-    let pricing;
-    try {
-      pricing = calculateDeliveryPricing({
-        distanceMeters: route.distanceMeters,
-        basePrice: basePrice.toString(),
-        includedMiles: includedMiles.toString(),
-        additionalMilePrice: additionalMilePrice.toString(),
-        tollAmount: 0,
-        taxRate,
-      });
-    } catch (error) {
-      throw new BadRequestException(
-        error instanceof Error ? error.message : 'Invalid delivery pricing.',
-      );
+    let origin: DeliveryRouteAddress;
+    let destination: DeliveryRouteAddress;
+    let route: { distanceMeters: number; provider: string };
+    let configuration: { revision: number; maxDeliveryMiles: Decimal.Value };
+    let pricing: ReturnType<typeof calculateDeliveryPricing>;
+    let selectionQuote: StandardDeliveryQuote | null = null;
+    if (reuseAccepted) {
+      const quote = acceptedQuote!;
+      origin = publicDeliveryDestination(quote.origin);
+      destination = publicDeliveryDestination(quote.destination);
+      route = { distanceMeters: quote.distanceMeters, provider: quote.routeProvider };
+      configuration = { revision: quote.revision, maxDeliveryMiles: quote.maxDeliveryMiles };
+      // Preserve the accepted cents exactly; do not rebuild the total from rounded display components.
+      pricing = {
+        roadMiles: new Decimal(quote.pricing.roadMiles), basePrice: new Decimal(quote.pricing.basePrice),
+        includedMiles: new Decimal(quote.pricing.includedMiles), additionalMilePrice: new Decimal(quote.pricing.additionalMilePrice),
+        additionalMiles: new Decimal(quote.pricing.additionalMiles), tollAmount: new Decimal(0), taxRate: new Decimal(0),
+        subtotal: new Decimal(quote.pricing.total), taxAmount: new Decimal(0), total: new Decimal(quote.pricing.total),
+      };
+    } else {
+      const [settings, taxParameter] = await Promise.all([
+        this.warehouse.find(),
+        this.prisma.globalParameter.findUnique({ where: { key: GlobalParameterKey.SALES_TAX } }),
+      ]);
+      if (!settings.configuration) {
+        throw new BadRequestException(isStaff(role)
+          ? 'Configure Warehouse & Delivery before calculating delivery.'
+          : 'Delivery is currently unavailable. Please contact us for assistance.');
+      }
+      configuration = settings.configuration;
+      origin = { street: settings.configuration.street, addressLine2: settings.configuration.addressLine2,
+        city: settings.configuration.city, state: settings.configuration.state, postalCode: settings.configuration.postalCode };
+      const { basePrice, includedMiles, additionalMilePrice } = settings.pricing;
+      if (basePrice === null || includedMiles === null || additionalMilePrice === null) {
+        throw new BadRequestException(isStaff(role)
+          ? 'Complete the pricing in Warehouse & Delivery before calculating delivery.'
+          : 'Delivery is currently unavailable. Please contact us for assistance.');
+      }
+      const taxRate = taxable ? companySalesTaxRate(order.user, taxParameter?.value.toString() ?? 0).toString() : '0';
+      const verifiedDestination = await this.addressValidation.validateDeliveryAddress(requestedDestination,
+        { suggestCorrections: true, allowLocationConfirmation: true });
+      destination = verifiedDestination;
+      route = await this.routes.calculateDrivingRoute(origin, verifiedDestination);
+      if (!isWithinDeliveryCoverage(route.distanceMeters, configuration.maxDeliveryMiles)) {
+        throw new BadRequestException('This address is outside our delivery coverage area.');
+      }
+      try {
+        pricing = calculateDeliveryPricing({ distanceMeters: route.distanceMeters, basePrice: basePrice.toString(),
+          includedMiles: includedMiles.toString(), additionalMilePrice: additionalMilePrice.toString(), tollAmount: 0, taxRate });
+      } catch (error) {
+        throw new BadRequestException(error instanceof Error ? error.message : 'Invalid delivery pricing.');
+      }
+      if (fulfillment) {
+        const publicQuote = { destination: publicDeliveryDestination(destination), roadMiles: pricing.roadMiles.toFixed(2),
+          subtotal: pricing.subtotal.toFixed(2), taxAmount: pricing.taxAmount.toFixed(2), total: pricing.total.toFixed(2), taxable };
+        const confirmationKey = createHash('sha256').update(JSON.stringify({ orderId, actorId: actor.id,
+          fulfillmentRevision: originalRevision, type, warehouseRevision: configuration.revision,
+          requestedDestination: deliveryAddressIdentity(requestedDestination), origin: deliveryAddressIdentity(origin),
+          destination: deliveryAddressIdentity(destination), provider: route.provider,
+          distanceMeters: route.distanceMeters, pricing, taxable })).digest('hex');
+        if (dto.confirmedQuoteKey !== confirmationKey) {
+          throw new BadRequestException({ code: 'DELIVERY_QUOTE_CONFIRMATION_REQUIRED',
+            message: 'Review the delivery destination and updated price before confirming.', confirmationKey, quote: publicQuote });
+        }
+        // Tax overrides belong to the resulting OrderDelivery, not the standard tax-free estimate quote.
+        if (!taxable) selectionQuote = { revision: configuration.revision, origin, destination: publicDeliveryDestination(destination),
+          routeProvider: route.provider, distanceMeters: route.distanceMeters, maxDeliveryMiles: String(configuration.maxDeliveryMiles),
+          pricing: { roadMiles: pricing.roadMiles.toFixed(2), basePrice: pricing.basePrice.toFixed(2),
+            includedMiles: pricing.includedMiles.toString(), additionalMilePrice: pricing.additionalMilePrice.toString(),
+            additionalMiles: pricing.additionalMiles.toFixed(2),
+            additionalMileageCharge: pricing.subtotal.minus(pricing.basePrice.toDecimalPlaces(2)).toFixed(2), total: pricing.total.toFixed(2) } };
+      }
     }
 
     const delivery = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${order.idEst} FOR UPDATE`;
-      const currentSettings = await tx.warehouseDeliverySettings.findUnique({ where: { id: 1 } });
-      if (currentSettings?.revision !== configuration.revision) {
-        throw new ConflictException('Delivery settings changed. Please calculate delivery again.');
+      if (fulfillment) {
+        const currentOrder = await tx.order.findUnique({ where: { id: orderId }, include: orderForDeliveryInclude });
+        if (!currentOrder || currentOrder.status.name !== originalStatus || currentOrder.fulfillmentMethod !== originalMethod ||
+          hasActiveInstallation(currentOrder) !== installationActive || currentOrder.estimateFulfillment?.revision !== originalRevision) {
+          throw new ConflictException('The order delivery selection changed. Refresh the order and review delivery again.');
+        }
+        if (currentOrder.deliveries.some(item => item.type !== DeliveryType.REDELIVERY && activeDelivery(item.status))) {
+          throw new BadRequestException('An active pickup/delivery choice already exists for this order.');
+        }
+      }
+      if (!reuseAccepted) {
+        const currentSettings = await tx.warehouseDeliverySettings.findUnique({ where: { id: 1 } });
+        if (currentSettings?.revision !== configuration.revision) {
+          throw new ConflictException('Delivery settings changed. Please calculate delivery again.');
+        }
       }
       const before = await readInstallmentNoticeEligibility(tx, order.idEst);
       const latest = await tx.orderDelivery.findFirst({
@@ -641,7 +729,7 @@ export class DeliveriesService {
           } : {}),
           distanceMeters: route.distanceMeters,
           roadMiles: new Prisma.Decimal(pricing.roadMiles.toFixed(2)),
-          maxDistanceMilesSnapshot: configuration.maxDeliveryMiles,
+          maxDistanceMilesSnapshot: new Prisma.Decimal(String(configuration.maxDeliveryMiles)),
           basePriceSnapshot: new Prisma.Decimal(pricing.basePrice.toFixed(2)),
           includedMilesSnapshot: new Prisma.Decimal(
             pricing.includedMiles.toFixed(2),
@@ -676,6 +764,12 @@ export class DeliveriesService {
             pickupCompletedAt: null,
           },
         });
+      }
+      if (fulfillment && !reuseAccepted) {
+        await tx.estimateFulfillment.update({ where: { estimateId: order.idEst }, data: {
+          choice: 'DELIVERY', quote: selectionQuote ? selectionQuote as unknown as Prisma.InputJsonValue : Prisma.DbNull,
+          revision: randomUUID(), acceptedAt: new Date(), acceptedById: actor.id,
+        } });
       }
       const after = await readInstallmentNoticeEligibility(tx, order.idEst);
       await sendNewInstallmentNotices(tx, this.notifications, before, after);

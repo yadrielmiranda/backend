@@ -211,7 +211,7 @@ export async function readInstallmentNoticeEligibility(
           if (!contractAllowsPayment) continue;
         }
       }
-      if (!job && !order && estimate.user.role.name === 'client' && (type === 'MATERIAL' || type === 'INSTALLMENT')) {
+      if (!job && !order && !estimate.fulfillment && estimate.user.role.name === 'client' && (type === 'MATERIAL' || type === 'INSTALLMENT')) {
         await assertClientDeliveryDecision(estimateId, tx);
       }
       const preview = candidate.amount === undefined ? await getCheckoutPaymentContext(

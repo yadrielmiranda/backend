@@ -5,7 +5,8 @@ import {
   GoogleRoutesService,
   type DeliveryRouteAddress,
 } from './google-routes.service';
-import { estimateStandardDeliveryPrice, isWithinDeliveryCoverage } from './delivery-pricing';
+import { estimateStandardDeliveryPrice, isWithinDeliveryCoverage, deliveryRoadMiles } from './delivery-pricing';
+import type { StandardDeliveryQuote } from './standard-delivery-quote';
 
 @Injectable()
 export class DeliveryCoverageService {
@@ -21,7 +22,23 @@ export class DeliveryCoverageService {
   }
 
   async checkAddressWithRevision(destination: DeliveryRouteAddress) {
-    return this.calculateCoverage(destination, true);
+    const { revision, confirmedLocation, available, estimatedPrice } = await this.calculateCoverage(destination, true);
+    return { revision, confirmedLocation, available, estimatedPrice };
+  }
+
+  async quoteStandardDelivery(address: DeliveryRouteAddress): Promise<StandardDeliveryQuote> {
+    const { available, estimatedPrice, origin, validatedDestination, route, revision, maxDeliveryMiles } =
+      await this.calculateCoverage(address, true);
+    if (!available) throw new BadRequestException({
+      code: 'DELIVERY_OUTSIDE_COVERAGE', message: 'This address is outside our delivery coverage area.',
+    });
+    if (!estimatedPrice) throw new BadRequestException('Delivery pricing is currently unavailable.');
+    const { placeId, ...destination } = validatedDestination;
+    return {
+      revision, origin, destination, routeProvider: route.provider,
+      distanceMeters: route.distanceMeters, maxDeliveryMiles,
+      pricing: { ...estimatedPrice, roadMiles: deliveryRoadMiles(route.distanceMeters).toFixed(2) },
+    };
   }
 
   private async calculateCoverage(destination: DeliveryRouteAddress, allowReview: boolean) {
@@ -50,6 +67,7 @@ export class DeliveryCoverageService {
 
     const available = isWithinDeliveryCoverage(route.distanceMeters, configuration.maxDeliveryMiles);
     return {
+      origin, validatedDestination, route, maxDeliveryMiles: configuration.maxDeliveryMiles.toString(),
       revision: configuration.revision,
       confirmedLocation: validatedDestination.confirmedLocation,
       available,
