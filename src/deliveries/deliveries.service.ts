@@ -99,6 +99,12 @@ const hasActiveInstallation = (order: DeliveryOrder) =>
 const activeDelivery = (status: DeliveryStatus) =>
   status !== DeliveryStatus.CANCELED;
 
+const hasActivePrimaryDelivery = (order: DeliveryOrder) =>
+  order.deliveries.some(item => item.type !== DeliveryType.REDELIVERY && activeDelivery(item.status));
+
+const selectionChanged = (action: 'delivery' | 'pickup') =>
+  new ConflictException(`The order delivery selection changed. Refresh the order and review ${action} again.`);
+
 const deliveryLabel = (type: DeliveryType) => {
   if (type === DeliveryType.INSTALLATION_OVERRIDE) {
     return 'Delivery with installation';
@@ -135,6 +141,25 @@ export class DeliveriesService {
       throw new NotFoundException(`Order with ID #${orderId} not found.`);
     }
     return order;
+  }
+
+  private async lockFulfillmentSelection(
+    tx: Prisma.TransactionClient,
+    order: DeliveryOrder,
+    action: 'delivery' | 'pickup',
+  ) {
+    // Match checkout and completePickup. Read the current choice only after both locks.
+    await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${order.idEst} FOR UPDATE`;
+    await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${order.id} FOR UPDATE`;
+    const current = await tx.order.findUnique({ where: { id: order.id }, include: orderForDeliveryInclude });
+    if (!current || current.idEst !== order.idEst || current.userId !== order.userId ||
+      current.status.name !== order.status.name || current.fulfillmentMethod !== order.fulfillmentMethod ||
+      current.fulfillmentSelectedAt?.getTime() !== order.fulfillmentSelectedAt?.getTime() ||
+      hasActiveInstallation(current) !== hasActiveInstallation(order) ||
+      current.estimateFulfillment?.revision !== order.estimateFulfillment?.revision) {
+      throw selectionChanged(action);
+    }
+    return current;
   }
 
   private resolveDestination(
@@ -245,7 +270,6 @@ export class DeliveriesService {
   ) {
     const order = await this.getOrder(orderId, actor);
     const role = getRoleName(actor);
-    const originalFulfillmentRevision = order.estimateFulfillment?.revision ?? null;
     if (
       !['Preparing for pickup', 'Ready to pick up'].includes(order.status.name)
     ) {
@@ -309,31 +333,15 @@ export class DeliveriesService {
     const selectedAt = new Date();
     const result = await this.prisma.$transaction(
       async (tx) => {
-        if (order.estimateFulfillment) {
-          // The same estimate lock is used by delivery creation and payment checkout.
-          await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${order.idEst} FOR UPDATE`;
-          const currentOrder = await tx.order.findUnique({ where: { id: orderId }, include: orderForDeliveryInclude });
-          const currentActive = currentOrder?.deliveries.filter(item => activeDelivery(item.status)) ?? [];
-          if (!currentOrder || !['Preparing for pickup', 'Ready to pick up'].includes(currentOrder.status.name) ||
-            hasActiveInstallation(currentOrder) || currentOrder.fulfillmentMethod !== order.fulfillmentMethod ||
-            currentOrder.estimateFulfillment?.revision !== originalFulfillmentRevision ||
-            currentActive.length !== activeDeliveries.length || currentActive.some(item => item.id !== delivery?.id)) {
-            throw new ConflictException('The order delivery selection changed. Refresh the order and review pickup again.');
-          }
-        }
+        const currentOrder = await this.lockFulfillmentSelection(tx, order, 'pickup');
+        const currentActive = currentOrder.deliveries.filter(item => activeDelivery(item.status));
+        if (currentActive.length !== activeDeliveries.length || currentActive[0]?.id !== delivery?.id)
+          throw selectionChanged('pickup');
         if (method === OrderFulfillmentMethod.FACTORY_PICKUP)
           await assertDirectFactoryPickup(tx, order.id, order.idEst);
         let canceledDelivery = null;
-        if (delivery) {
-          const currentDelivery = await tx.orderDelivery.findUnique({
-            where: { id: delivery.id },
-            include: deliveryInclude,
-          });
-          if (!currentDelivery) {
-            throw new BadRequestException(
-              'Delivery no longer exists. Refresh the order and try again.',
-            );
-          }
+        const currentDelivery = currentActive[0];
+        if (currentDelivery) {
           const currentBlockReason =
             deliveryToPickupBlockReason(currentDelivery);
           if (currentBlockReason === 'ACTIVE_CHECKOUT') {
@@ -355,7 +363,7 @@ export class DeliveriesService {
 
           const canceled = await tx.orderDelivery.updateMany({
             where: {
-              id: delivery.id,
+              id: currentDelivery.id,
               status: DeliveryStatus.PAYMENT_DUE,
             },
             data: {
@@ -369,7 +377,7 @@ export class DeliveriesService {
             );
           }
           canceledDelivery = await tx.orderDelivery.findUnique({
-            where: { id: delivery.id },
+            where: { id: currentDelivery.id },
             include: deliveryInclude,
           });
         }
@@ -566,14 +574,7 @@ export class DeliveriesService {
       );
     }
 
-    if (
-      type !== DeliveryType.REDELIVERY &&
-      order.deliveries.some(
-        (delivery) =>
-          delivery.type !== DeliveryType.REDELIVERY &&
-          activeDelivery(delivery.status),
-      )
-    ) {
+    if (type !== DeliveryType.REDELIVERY && hasActivePrimaryDelivery(order)) {
       throw new BadRequestException(
         'An active pickup/delivery choice already exists for this order.',
       );
@@ -582,8 +583,6 @@ export class DeliveriesService {
     const taxable = role === 'admin' && dto.taxable === true;
     const fulfillment = type === DeliveryType.STANDARD ? order.estimateFulfillment : null;
     const originalRevision = order.estimateFulfillment?.revision ?? null;
-    const originalMethod = order.fulfillmentMethod;
-    const originalStatus = order.status.name;
     const acceptedQuote = fulfillment?.choice === 'DELIVERY' ? acceptedStandardQuote(fulfillment.quote) : null;
     if (dto.acceptedFulfillmentRevision &&
       (!acceptedQuote || dto.acceptedFulfillmentRevision !== fulfillment?.revision)) {
@@ -680,17 +679,11 @@ export class DeliveriesService {
     }
 
     const delivery = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${order.idEst} FOR UPDATE`;
-      if (fulfillment) {
-        const currentOrder = await tx.order.findUnique({ where: { id: orderId }, include: orderForDeliveryInclude });
-        if (!currentOrder || currentOrder.status.name !== originalStatus || currentOrder.fulfillmentMethod !== originalMethod ||
-          hasActiveInstallation(currentOrder) !== installationActive || currentOrder.estimateFulfillment?.revision !== originalRevision) {
-          throw new ConflictException('The order delivery selection changed. Refresh the order and review delivery again.');
-        }
-        if (currentOrder.deliveries.some(item => item.type !== DeliveryType.REDELIVERY && activeDelivery(item.status))) {
-          throw new BadRequestException('An active pickup/delivery choice already exists for this order.');
-        }
-      }
+      const currentOrder = await this.lockFulfillmentSelection(tx, order, 'delivery');
+      // A delivery may have been created and canceled while the route was calculated.
+      if (type !== DeliveryType.REDELIVERY &&
+        (hasActivePrimaryDelivery(currentOrder) || currentOrder.deliveries.length !== order.deliveries.length))
+        throw selectionChanged('delivery');
       if (!reuseAccepted) {
         const currentSettings = await tx.warehouseDeliverySettings.findUnique({ where: { id: 1 } });
         if (currentSettings?.revision !== configuration.revision) {

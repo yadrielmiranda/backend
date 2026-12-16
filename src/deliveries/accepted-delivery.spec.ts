@@ -43,6 +43,7 @@ function fixture(modern = true) {
       acceptedAt: new Date('2026-12-01T00:00:00Z'), acceptedById: 2, quote: structuredClone(acceptedQuote) } : null,
   };
   const readOrder = () => ({ ...order, status: { ...order.status },
+    estimate: structuredClone(order.estimate),
     deliveries: order.deliveries.map(delivery => ({ ...delivery, payment: delivery.payment ? { ...delivery.payment } : null })),
     estimateFulfillment: order.estimateFulfillment ? { ...order.estimateFulfillment } : null });
   const db: any = {
@@ -78,7 +79,7 @@ function fixture(modern = true) {
   const notifications = { createAndSend: jest.fn(), createAndSendToRoles: jest.fn() };
   const service = new DeliveriesService(db, routes as any, validation as any, notifications as any,
     { log: jest.fn() } as any, warehouse as any);
-  return { service, db, order, routes, validation, warehouse, configuration, pricing,
+  return { service, db, order, routes, validation, warehouse, configuration, pricing, notifications,
     race: (run: () => void) => { beforeTransaction = run; } };
 }
 
@@ -111,7 +112,7 @@ describe('Accepted estimate delivery after order conversion', () => {
     expect(f.db.warehouseDeliverySettings.findUnique).not.toHaveBeenCalled();
     expect(f.db.estimateFulfillment.update).not.toHaveBeenCalled();
     expect(f.order.fulfillmentMethod).toBe('COMPANY_DELIVERY');
-    expect(f.db.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(f.db.$queryRaw).toHaveBeenCalledTimes(2);
   });
 
   it('supports the explicit accepted selection and rejects stale or altered requests', async () => {
@@ -211,11 +212,13 @@ describe('Accepted estimate delivery after order conversion', () => {
   it('rejects a concurrent active delivery and a duplicate accepted request', async () => {
     const concurrent = fixture();
     concurrent.race(() => concurrent.order.deliveries.push({ id: 8, type: 'STANDARD', status: 'PAYMENT_DUE' }));
-    await expect(concurrent.service.createDelivery(40, {}, admin)).rejects.toThrow('An active pickup/delivery choice already exists');
+    await expect(concurrent.service.createDelivery(40, {}, admin)).rejects.toBeInstanceOf(ConflictException);
     expect(concurrent.db.orderDelivery.create).not.toHaveBeenCalled();
     const f = fixture();
     await f.service.createDelivery(40, {}, admin);
-    await expect(f.service.createDelivery(40, {}, admin)).rejects.toThrow('An active pickup/delivery choice already exists');
+    await expect(f.service.createDelivery(40, {}, admin)).rejects.toMatchObject({
+      status: 400, message: 'An active pickup/delivery choice already exists for this order.',
+    });
     expect(f.db.orderDelivery.create).toHaveBeenCalledTimes(1);
   });
 
@@ -271,8 +274,106 @@ describe('Accepted estimate delivery after order conversion', () => {
     await f.service.selectPickup(40, admin);
     expect(delivery.status).toBe('CANCELED');
     expect(f.db.estimateFulfillment.update).not.toHaveBeenCalled();
-    expect(f.db.order.findUnique).toHaveBeenCalledTimes(2);
-    expect(f.db.$queryRaw).toHaveBeenCalledTimes(1);
+    expect(f.db.order.findUnique).toHaveBeenCalledTimes(4);
+    const locks = f.db.$queryRaw.mock.calls.map(([sql]) => sql.join('?'));
+    const pair = [expect.stringMatching(/Estimate .*FOR UPDATE/), expect.stringMatching(/Order.*FOR UPDATE/)];
+    expect(locks).toEqual([...pair, ...pair]);
+  });
+});
+
+describe('Concurrent fulfillment choices', () => {
+  // Both requests read the original order. The second transaction waits for the first commit.
+  async function overlap(db: any, first: () => Promise<unknown>, second: () => Promise<unknown>) {
+    let queued: Promise<unknown>;
+    db.$transaction.mockImplementationOnce(run => {
+      queued = second();
+      return run(db);
+    }).mockImplementationOnce(async run => {
+      await committed;
+      return run(db);
+    });
+    const committed = first();
+    await committed;
+    return queued;
+  }
+
+  it.each([
+    [false, 'STANDARD', 'STANDARD'],
+    [true, 'STANDARD', 'STANDARD'],
+    [true, 'INSTALLATION_OVERRIDE', 'INSTALLATION_OVERRIDE'],
+    [true, 'PRE_DELIVERY', 'PRE_DELIVERY'],
+    [true, 'INSTALLATION_OVERRIDE', 'PRE_DELIVERY'],
+    [true, 'PRE_DELIVERY', 'INSTALLATION_OVERRIDE'],
+  ] as const)('creates only one charge (selection: %s, %s then %s)', async (modern, first, second) => {
+    const f = fixture(modern);
+    if (first !== 'STANDARD') {
+      f.order.estimate.installationJob = { status: 'SCHEDULED' };
+      f.order.estimateFulfillment.choice = 'INSTALLATION';
+      f.order.estimateFulfillment.quote = null;
+      f.order.fulfillmentMethod = 'INSTALLATION_DELIVERY';
+    }
+    const create = (type: CreateDeliveryDto['type']) => type === 'STANDARD'
+      ? f.service.createDelivery(40, {}, customer)
+      : f.service.createDelivery(40, { type, internalReason: 'Requested by customer' }, admin);
+    const stale = overlap(f.db, () => create(first), () => create(second));
+    await expect(stale).rejects.toBeInstanceOf(ConflictException);
+    expect(f.order.deliveries).toMatchObject([{ type: first, sequence: 1, status: 'PAYMENT_DUE', payment: null }]);
+    expect(f.db.order.update).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(first === 'STANDARD' ? 1 : 0);
+  });
+
+  it.each([true, false])('keeps only the first legacy selection (pickup first: %s)', async pickupFirst => {
+    const f = fixture(false);
+    const pickup = () => f.service.selectPickup(40, customer);
+    const delivery = () => f.service.createDelivery(40, {}, customer);
+    await expect(overlap(f.db, pickupFirst ? pickup : delivery, pickupFirst ? delivery : pickup))
+      .rejects.toBeInstanceOf(ConflictException);
+    expect(f.order.fulfillmentMethod).toBe(pickupFirst ? 'CUSTOMER_PICKUP' : 'COMPANY_DELIVERY');
+    expect(f.order.deliveries).toHaveLength(pickupFirst ? 0 : 1);
+    expect(f.db.order.update).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows a new standard charge after cancellation without reusing the prior sequence', async () => {
+    const f = fixture(false);
+    await f.service.createDelivery(40, {}, customer);
+    await f.service.selectPickup(40, customer);
+    await f.service.createDelivery(40, {}, customer);
+    expect(f.order.deliveries).toMatchObject([{ sequence: 1, status: 'CANCELED' }, { sequence: 2, status: 'PAYMENT_DUE' }]);
+  });
+
+  it('does not charge a legacy order picked up during route calculation', async () => {
+    const f = fixture(false);
+    f.order.fulfillmentMethod = 'CUSTOMER_PICKUP';
+    f.race(() => { f.order.status.name = 'Picked up'; });
+    await expect(f.service.createDelivery(40, {}, customer)).rejects.toBeInstanceOf(ConflictException);
+    expect(f.db.orderDelivery.create).not.toHaveBeenCalled();
+  });
+
+  it('discards a quote if a delivery was created and canceled during calculation, even in the same millisecond', async () => {
+    const f = fixture(false);
+    await f.service.selectPickup(40, customer);
+    const selectedAt = f.order.fulfillmentSelectedAt;
+    f.routes.calculateDrivingRoute.mockImplementationOnce(async () => {
+      await f.service.createDelivery(40, {}, customer);
+      await f.service.selectPickup(40, customer);
+      f.order.fulfillmentSelectedAt = selectedAt;
+      return { distanceMeters: 160934, provider: 'GOOGLE_ROUTES' };
+    });
+    await expect(f.service.createDelivery(40, {}, customer)).rejects.toBeInstanceOf(ConflictException);
+    expect(f.order.fulfillmentMethod).toBe('CUSTOMER_PICKUP');
+    expect(f.order.deliveries).toMatchObject([{ sequence: 1, status: 'CANCELED' }]);
+  });
+
+  it('keeps separate admin redelivery charges available after delivery', async () => {
+    const f = fixture(false);
+    f.order.status.name = 'Delivered';
+    f.order.fulfillmentMethod = 'COMPANY_DELIVERY';
+    f.order.deliveries.push({ id: 8, sequence: 1, type: 'STANDARD', status: 'COMPLETED' });
+    const repeat = () => f.service.createDelivery(40, { type: 'REDELIVERY', internalReason: 'Additional trip' }, admin);
+    await overlap(f.db, repeat, repeat);
+    expect(f.order.deliveries).toMatchObject([
+      { sequence: 1, status: 'COMPLETED' }, { sequence: 2, type: 'REDELIVERY' }, { sequence: 3, type: 'REDELIVERY' },
+    ]);
   });
 });
 
