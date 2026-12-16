@@ -4,7 +4,7 @@ import { readDoorDesignSnapshot } from '@/door-designs/piece-door-design';
 import { publicDoorDesignContent } from '@/door-designs/door-design-presentation';
 import { networkSnapshot, canAccessOwner, billingEstimate } from '@/dealer-network/dealer-network';
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { Prisma, type MaterialRevision } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import Decimal from 'decimal.js';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -27,9 +27,9 @@ import { calculateMaterialFinancials } from '@/orders/order-material-financials'
 import type { CreatePieceDto } from '@/pieces/dto/create-piece.dto';
 import { paymentReceiptCount } from '../estimate-lifecycle-policy';
 import { assertBeforeFactory, assertNoOpenMaterialCheckout, isBeforeFactory, materialRevisionPaymentBlock, ownerCanAddBeforeRemeasurement, requiresMaterialRevision, MATERIAL_REVISION_EDITABLE_MESSAGE } from './material-revision-policy';
-import { materialRevisionBaseHash, preserveAgreedPiecePrices, projectMaterialRevision, revisionCustomer, revisionCustomerData, revisionCustomerFields, revisionJson, revisionProjectSummary,
+import { materialRevisionBaseHash, materialRevisionReviewToken, preserveAgreedPiecePrices, projectMaterialRevision, revisionCustomer, revisionCustomerData, revisionCustomerFields, revisionJson, revisionProjectSummary,
   type MaterialRevisionCustomer, type MaterialRevisionItemSnapshot, type MaterialRevisionProposal } from './material-revision-snapshot';
-import { BeginMaterialRevisionDto, MaterialRevisionCustomerDto, MaterialRevisionDecisionDto, MaterialRevisionPieceDto } from './material-revision.dto';
+import { BeginMaterialRevisionDto, MaterialRevisionCustomerDto, MaterialRevisionDecisionDto, MaterialRevisionPieceDto, SubmitMaterialRevisionDto } from './material-revision.dto';
 
 const include = {
   ...agreementEstimateInclude,
@@ -110,6 +110,22 @@ export class MaterialRevisionsService {
     return `${new Date(revision.updatedAt).toISOString()}:${JSON.stringify(revision.items)}:${JSON.stringify(revision.proposal ?? null)}`;
   }
 
+  private async hasSignedAgreement(db: Prisma.TransactionClient, estimateId: number) {
+    const signed = await db.estimateAgreement.findFirst({ where: { estimateId, signedAt: { not: null } }, select: { id: true } });
+    return Boolean(signed);
+  }
+
+  private async assertReviewed(db: Prisma.TransactionClient, revision: MaterialRevision, actor: AuthUser, reviewToken?: string) {
+    // El contrato original puede haberse firmado con el borrador ya abierto.
+    const requiresSignature = await this.hasSignedAgreement(db, revision.estimateId);
+    if (!reviewToken || reviewToken !== materialRevisionReviewToken({ ...revision, requiresSignature }, actor.id))
+      throw new ConflictException({
+        code: 'MATERIAL_REVISION_CHANGED',
+        message: 'The material revision has changed. Review the updated details and total before confirming.',
+      });
+    return requiresSignature;
+  }
+
   private async findRevision(db: Prisma.TransactionClient, estimateId: number, revisionId: number) {
     const revision = await db.materialRevision.findFirst({ where: { id: revisionId, estimateId } });
     if (!revision) throw new NotFoundException('Material revision not found.');
@@ -146,13 +162,15 @@ export class MaterialRevisionsService {
     const network = networkSnapshot(estimate);
     const canSeeBilling = !network || isPrivileged(actor) || network.billingAccountId === actor.id || network.nodes.some(node => node.id === actor.id && node.mode === 'INTERNAL');
     const dealerPricing = estimate.user.role.name === 'dealer';
+    const canEdit = revision.status === 'DRAFT' && this.editorAllowed(estimate, revision, actor);
+    const canApprove = revision.status === 'PENDING_APPROVAL' && estimate.idUser === actor.id;
     return {
       id: revision.id, version: revision.version, status: revision.status, reason: revision.reason,
       createdAt: revision.createdAt, submittedAt: revision.submittedAt, approvedAt: revision.approvedAt,
       appliedAt: revision.appliedAt, closedAt: revision.closedAt,
       requiresSignature: revision.requiresSignature,
-      canEdit: revision.status === 'DRAFT' && this.editorAllowed(estimate, revision, actor),
-      canApprove: revision.status === 'PENDING_APPROVAL' && estimate.idUser === actor.id,
+      canEdit, canApprove,
+      reviewToken: revision.activeSlot === 1 && (canEdit || canApprove) ? materialRevisionReviewToken(revision, actor.id) : undefined,
       canCancel: revision.activeSlot === 1 && (isPrivileged(actor) || estimate.idUser === actor.id),
       original: summaryFields(revision.originalSummary, dealerPricing, canSeeBilling),
       revised: summaryFields(revision.revisedSummary, dealerPricing, canSeeBilling),
@@ -215,7 +233,9 @@ export class MaterialRevisionsService {
           ...(estimate.user.role.name !== 'dealer' ? { dealerMarkup: 0 } : {}),
         },
       })),
-      current: active ? this.present(estimate, active, actor) : null,
+      current: active ? this.present(estimate, {
+        ...active, requiresSignature: await this.hasSignedAgreement(this.prisma, estimateId),
+      }, actor) : null,
       history: revisions.filter(revision => revision.activeSlot !== 1).map(revision => this.present(estimate, revision, actor)),
     };
   }
@@ -234,11 +254,11 @@ export class MaterialRevisionsService {
       if (!requiresMaterialRevision(estimate))
         throw new ConflictException(MATERIAL_REVISION_EDITABLE_MESSAGE);
       const last = await db.materialRevision.findFirst({ where: { estimateId }, orderBy: { version: 'desc' }, select: { version: true } });
-      const signed = await db.estimateAgreement.findFirst({ where: { estimateId, signedAt: { not: null } }, select: { id: true } });
+      const requiresSignature = await this.hasSignedAgreement(db, estimateId);
       const revision = await db.materialRevision.create({ data: {
         estimateId, version: (last?.version ?? 0) + 1, activeSlot: 1, reason: dto.reason.trim(),
         baseHash: materialRevisionBaseHash(estimate), items: [], originalSummary: revisionJson(revisionProjectSummary(estimate)),
-        requiresSignature: Boolean(signed), createdById: actor.id,
+        requiresSignature, createdById: actor.id,
         factoryNotSentConfirmedAt: estimate.order ? new Date() : null,
       } });
       await this.audit(db, revision, actor.id, 'Draft created. Original specifications, payments and prices remain unchanged.');
@@ -593,19 +613,20 @@ export class MaterialRevisionsService {
     return this.savePreparedChange(estimateId, revisionId, actor, preview);
   }
 
-  async submit(estimateId: number, revisionId: number, accepted: boolean, actor: AuthUser) {
+  async submit(estimateId: number, revisionId: number, dto: SubmitMaterialRevisionDto, actor: AuthUser) {
     await this.transaction(estimateId, async db => {
       const estimate = await this.load(db, estimateId, actor);
       const revision = await this.findRevision(db, estimateId, revisionId);
       this.assertEditable(estimate, revision, actor);
+      const requiresSignature = await this.assertReviewed(db, revision, actor, dto.reviewToken);
       const proposal = revision.proposal as MaterialRevisionProposal | null;
       if (!proposal || (!(revision.items as any[]).length && !proposal.customer)) throw new BadRequestException('Add at least one change before submitting the revision.');
       if ((proposal.totals?.units ?? estimate.units) < 1) throw new BadRequestException('Keep at least one unit before submitting the revision.');
-      if (accepted !== true) throw new BadRequestException('Review and confirm the proposed changes and total.');
+      if (dto.accepted !== true) throw new BadRequestException('Review and confirm the proposed changes and total.');
       await db.materialRevision.update({ where: { id: revisionId }, data: { status: 'PENDING_APPROVAL', submittedAt: new Date() } });
       await this.audit(db, revision, actor.id, 'Submitted for owner approval.');
       if (estimate.idUser === actor.id) {
-        await this.approve(db, estimate, { ...revision, status: 'PENDING_APPROVAL' }, actor.id);
+        await this.approve(db, estimate, { ...revision, status: 'PENDING_APPROVAL' }, actor.id, requiresSignature);
       } else {
         await this.notifications.createAndSend({ recipientId: estimate.idUser, actorId: actor.id,
           message: `Material revision for Estimate #${estimate.number} is ready for your review.`,
@@ -616,16 +637,15 @@ export class MaterialRevisionsService {
     return this.get(estimateId, actor);
   }
 
-  private async approve(db: Prisma.TransactionClient, estimate: any, revision: any, actorId: number) {
+  private async approve(db: Prisma.TransactionClient, estimate: any, revision: any, actorId: number, requiresSignature: boolean) {
     this.assertCurrent(estimate, revision);
     if (revision.status !== 'PENDING_APPROVAL') throw new ConflictException('This revision is not awaiting approval.');
-    const signed = await db.estimateAgreement.findFirst({ where: { estimateId: estimate.id, signedAt: { not: null } }, select: { id: true } });
     const approved = await db.materialRevision.update({ where: { id: revision.id }, data: {
-      status: signed ? 'AWAITING_SIGNATURE' : 'PENDING_APPROVAL', requiresSignature: Boolean(signed),
+      status: requiresSignature ? 'AWAITING_SIGNATURE' : 'PENDING_APPROVAL', requiresSignature,
       approvedById: actorId, approvedAt: new Date(),
     } });
-    await this.audit(db, revision, actorId, `${acceptance}${signed ? ' Updated customer signature required before application.' : ''}`);
-    if (!signed) await this.apply(db, estimate, approved, actorId);
+    await this.audit(db, revision, actorId, `${acceptance}${requiresSignature ? ' Updated customer signature required before application.' : ''}`);
+    if (!requiresSignature) await this.apply(db, estimate, approved, actorId);
   }
 
   async decide(estimateId: number, revisionId: number, dto: MaterialRevisionDecisionDto, actor: AuthUser) {
@@ -636,7 +656,8 @@ export class MaterialRevisionsService {
       if (dto.decision === 'APPROVE') {
         if (estimate.idUser !== actor.id) throw new ForbiddenException('Only the estimate owner can approve the material revision.');
         if (dto.accepted !== true) throw new BadRequestException('Accept the revised specifications and total.');
-        await this.approve(db, estimate, revision, actor.id);
+        const requiresSignature = await this.assertReviewed(db, revision, actor, dto.reviewToken);
+        await this.approve(db, estimate, revision, actor.id, requiresSignature);
       } else {
         if (dto.decision === 'REJECT' && (estimate.idUser !== actor.id || revision.status !== 'PENDING_APPROVAL'))
           throw new ForbiddenException('Only the estimate owner can reject a revision awaiting approval.');

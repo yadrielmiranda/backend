@@ -299,12 +299,43 @@ describe('Material revision scope and approval', () => {
     assert.equal(f.e.pieces[0].qty, 1);
   });
   it('does not allow two simultaneous drafts', async () => { const f = serviceFixture(); await f.service.begin(35, { reason: 'Add' }, dealer); await assert.rejects(() => f.service.begin(35, { reason: 'Add again' }, dealer), /already has/); });
-  it('does not apply an accepted revision before the new customer signature', async () => { const f = serviceFixture(); f.setSigned(true); await f.service.begin(35, { reason: 'Add' }, dealer); Object.assign(f.rows[0], { status: 'PENDING_APPROVAL', proposal: {}, items: [{ key: 'test', action: 'ADD', originalPieceId: null, label: 'Window', input: { qty: 1 }, pricing: { price: '100', customerPrice: '125' }, changeDescription: [] }] }); let applied = false; (f.service as any).apply = async () => { applied = true; }; await f.service.decide(35, 1, { decision: 'APPROVE', accepted: true }, dealer); assert.equal(f.rows[0].status, 'AWAITING_SIGNATURE'); assert.equal(applied, false); });
-  it('applies owner acceptance without introducing a contract requirement when none was signed', async () => { const f = serviceFixture(); await f.service.begin(35, { reason: 'Add' }, dealer); Object.assign(f.rows[0], { status: 'PENDING_APPROVAL', proposal: {}, items: [{ key: 'test', action: 'ADD', originalPieceId: null, label: 'Window', input: { qty: 1 }, pricing: { price: '100', customerPrice: '125' }, changeDescription: [] }] }); let applied = false; (f.service as any).apply = async () => { applied = true; }; await f.service.decide(35, 1, { decision: 'APPROVE', accepted: true }, dealer); assert.equal(applied, true); });
+  it('keeps review tokens scoped to one active revision even if its replacement has the same content', async () => {
+    const f = serviceFixture();
+    const begin = () => f.service.begin(35, { reason: 'Add a window' }, dealer);
+    const previous = (await begin()).current!;
+    await f.service.decide(35, previous.id, { decision: 'CANCEL' }, dealer);
+    const { current, history } = await begin();
+    assert.notEqual(current!.id, previous.id);
+    assert.notEqual(current!.reviewToken, previous.reviewToken);
+    assert.equal(history[0].reviewToken, undefined);
+  });
+  it.each([false, true])('applies owner approval immediately only if no contract was signed (prior signature: %s)', async signed => {
+    const f = serviceFixture();
+    f.setSigned(signed);
+    await f.service.begin(35, { reason: 'Add' }, dealer);
+    Object.assign(f.rows[0], {
+      status: 'PENDING_APPROVAL', proposal: {},
+      items: [{ key: 'test', action: 'ADD', originalPieceId: null, label: 'Window', input: { qty: 1 },
+        pricing: { price: '100', customerPrice: '125' }, changeDescription: [] }],
+    });
+    let applied = false;
+    (f.service as any).apply = async () => { applied = true; };
+    const { reviewToken } = (await f.service.get(35, dealer)).current!;
+    await f.service.decide(35, 1, { decision: 'APPROVE', accepted: true, reviewToken }, dealer);
+    assert.equal(applied, !signed);
+    if (signed) assert.equal(f.rows[0].status, 'AWAITING_SIGNATURE');
+  });
   it('cannot replace owner approval with an administrator approval', async () => { const f = serviceFixture(); await f.service.begin(35, { reason: 'Add' }, admin); await assert.rejects(() => f.service.decide(35, 1, { decision: 'APPROVE', accepted: true }, admin), /Only the estimate owner/); });
   it('cancels a revision without altering original material or payments', async () => { const f = serviceFixture(); await f.service.begin(35, { reason: 'Add' }, dealer); const before = JSON.stringify(f.e); await f.service.decide(35, 1, { decision: 'CANCEL' }, dealer); assert.equal(f.rows[0].status, 'CANCELED'); assert.equal(f.rows[0].activeSlot, null); assert.equal(JSON.stringify(f.e), before); });
   it('does not allow applying a revision with a missing signature', async () => { const f = serviceFixture(); await f.service.begin(35, { reason: 'Add' }, dealer); Object.assign(f.rows[0], { status: 'AWAITING_SIGNATURE' }); await assert.rejects(() => f.service.applySignedRevision(f.db, 35, 1, 'missing'), /valid signature/); });
-  it('rejects stale project specifications before owner approval', async () => { const f = serviceFixture(); await f.service.begin(35, { reason: 'Add' }, dealer); f.rows[0].status = 'PENDING_APPROVAL'; f.e.pieces[0].idActiveOption = 2; await assert.rejects(() => f.service.decide(35, 1, { decision: 'APPROVE', accepted: true }, dealer), /project changed/); });
+  it('rejects stale project specifications before owner approval', async () => {
+    const f = serviceFixture();
+    await f.service.begin(35, { reason: 'Add' }, dealer);
+    f.rows[0].status = 'PENDING_APPROVAL';
+    const { reviewToken } = (await f.service.get(35, dealer)).current!;
+    f.e.pieces[0].idActiveOption = 2;
+    await assert.rejects(() => f.service.decide(35, 1, { decision: 'APPROVE', accepted: true, reviewToken }, dealer), /project changed/);
+  });
   it('always rolls back pricing simulations, including incidental writes', async () => { const f = serviceFixture(); let commits = 0; f.db.$transaction = async (work: any) => { const backup = structuredClone(f.e); try { const result = await work(f.db); commits++; return result; } catch (error) { for (const key of Object.keys(f.e)) delete f.e[key]; Object.assign(f.e, backup); throw error; } }; const before = JSON.stringify(f.e); const result = await (f.service as any).simulation(35, async () => { f.e.priceT = '99999'; f.e.pieces.push({ id: 2 }); return { total: '123.45' }; }); assert.deepEqual(result, { total: '123.45' }); assert.equal(commits, 0); assert.equal(JSON.stringify(f.e), before); });
   it('propagates real calculation errors instead of treating them as completed previews', async () => { const f = serviceFixture(); await assert.rejects(() => (f.service as any).simulation(35, async () => { throw new Error('Dimension not allowed'); }), /Dimension not allowed/); });
 });

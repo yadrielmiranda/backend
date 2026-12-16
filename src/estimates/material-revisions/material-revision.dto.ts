@@ -56,14 +56,19 @@ export class MaterialRevisionPieceDto {
   @IsDefined() @ValidateNested() @Type(() => CreatePieceDto)
   piece: CreatePieceDto;
 }
-export class MaterialRevisionDecisionDto {
+class MaterialReviewDto {
+  // El servicio devuelve un conflicto si falta al aceptar desde una pantalla anterior.
+  @IsOptional() @Matches(/^[a-f0-9]{64}$/)
+  reviewToken?: string;
+}
+export class MaterialRevisionDecisionDto extends MaterialReviewDto {
   @IsIn(['APPROVE', 'REJECT', 'CANCEL'])
   decision: 'APPROVE' | 'REJECT' | 'CANCEL';
 
-  @IsOptional() @IsBoolean()
+  @IsOptional() @Transform(({ obj }) => obj.accepted) @IsBoolean()
   accepted?: boolean;
 }
-export class SubmitMaterialRevisionDto {
-  @IsBoolean()
+export class SubmitMaterialRevisionDto extends MaterialReviewDto {
+  @Transform(({ obj }) => obj.accepted) @IsBoolean()
   accepted: boolean;
 }

@@ -1,4 +1,5 @@
 import { createHash } from 'crypto';
+import type { MaterialRevision } from '@prisma/client';
 import { pieceDesignContent } from '@/pieces/piece-design';
 import { doorDesignContent } from '@/door-designs/piece-door-design';
 import { BadRequestException } from '@nestjs/common';
@@ -53,6 +54,15 @@ function stable(value: any): string {
   if (value && typeof value === 'object') return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`;
   return JSON.stringify(value ?? null);
 }
+
+// La versión identifica la revisión, pero sus piezas y su propuesta pueden cambiar en el mismo borrador.
+export function materialRevisionReviewToken(revision: MaterialRevision, actorId: number): string {
+  const { estimateId, id, version, status, reason, baseHash, items, proposal, originalSummary, revisedSummary, requiresSignature } = revision;
+  return createHash('sha256').update(stable({
+    actorId, estimateId, id, version, status, reason, baseHash, items, proposal, originalSummary, revisedSummary, requiresSignature,
+  })).digest('hex');
+}
+
 // Los cobros y la bitácora no cambian la huella; sí los importes/especificaciones acordados.
 export function materialRevisionBaseHash(estimate: any): string {
   const pieces = (estimate.pieces ?? []).map((piece: any) => {

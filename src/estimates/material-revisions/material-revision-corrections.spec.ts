@@ -3,7 +3,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { Prisma } from '@prisma/client';
 import { MaterialRevisionsService } from './material-revisions.service';
-import { MaterialRevisionCustomerDto, RemoveMaterialRevisionPieceDto } from './material-revision.dto';
+import { MaterialRevisionCustomerDto, MaterialRevisionDecisionDto, RemoveMaterialRevisionPieceDto, SubmitMaterialRevisionDto } from './material-revision.dto';
 import { materialRevisionBaseHash, revisionCustomer, revisionJson } from './material-revision-snapshot';
 import { EstimatePieceCalculatorService } from '@/estimates/calculation/estimate-piece-calculator.service';
 import { refreshScheduledInstallation, synchronizeScheduleChanges } from '@/payment-plans/payment-schedule';
@@ -102,12 +102,119 @@ function fixture() {
   const notifications: any = { createAndSend: jest.fn(async () => null), createAndSendToRoles: jest.fn(async () => null) };
   const service = new MaterialRevisionsService(db, calculator, installation, {} as any, notifications);
   const begin = () => service.begin(35, { reason: 'Correct before approving the order', factoryNotSentConfirmed: true }, admin);
-  const approve = async () => { await service.submit(35, 1, true, admin); return service.decide(35, 1, { decision: 'APPROVE', accepted: true }, owner); };
-  return { service, db, estimate, rows, events, operations, calculator, installation, begin, approve,
+  const review = async (actor: AuthUser) => ({
+    accepted: true, reviewToken: (await service.get(35, actor)).current!.reviewToken,
+  });
+  const submit = async () => service.submit(35, 1, await review(admin), admin);
+  const approve = async () => {
+    await submit();
+    return service.decide(35, 1, { decision: 'APPROVE', ...(await review(owner)) }, owner);
+  };
+  return { service, db, estimate, rows, events, operations, calculator, installation, notifications, begin, review, submit, approve,
     setSigned: () => { signed = true; }, afterRollback: (fn: () => void) => { afterRollback = fn; } };
 }
 
 beforeEach(() => jest.clearAllMocks());
+
+describe('Material revision acceptance is bound to the reviewed proposal', () => {
+  const changed = { status: 409, response: { code: 'MATERIAL_REVISION_CHANGED' } };
+
+  it.each([false, true])('requires the owner to review changed quantities before submitting (prior signature: %s)', async signed => {
+    const f = fixture();
+    if (signed) f.setSigned();
+    f.estimate.status.name = 'Active';
+    f.estimate.installationJob = {
+      id: 40, status: 'MEASUREMENT_SCHEDULED', measurements: [], quotes: [{ status: 'DRAFT', total: '500', lines: [] }],
+    };
+    f.estimate.payments = [{ id: 3, installationJobId: 40, type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250.00' }];
+    const original = revisionJson(f.estimate);
+    await f.service.begin(35, { reason: 'Add a window before remeasurement' }, owner);
+    const changeQuantity = (id: number) => f.service.savePiece(35, 1, {
+      originalPieceId: id, piece: { ...original.pieces[id - 1], qty: 3 },
+    }, admin);
+    await changeQuantity(1);
+    const seen = (await f.service.get(35, owner)).current!;
+    expect(seen.reviewToken).toMatch(/^[a-f0-9]{64}$/);
+    expect(seen.revised).toMatchObject({ projectTotal: '1000.00' });
+    await changeQuantity(2);
+    const draft = revisionJson(f.rows[0]);
+    const eventCount = f.events.length;
+    await expect(f.service.submit(35, seen.id, { accepted: true, reviewToken: seen.reviewToken }, owner))
+      .rejects.toMatchObject(changed);
+    expect(revisionJson(f.rows[0])).toEqual(draft);
+    expect(revisionJson(f.estimate)).toEqual(original);
+    expect(f.events).toHaveLength(eventCount);
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+
+    const staffReview = await f.review(admin);
+    await expect(f.service.submit(35, seen.id, staffReview, owner)).rejects.toMatchObject(changed);
+    const latest = (await f.service.get(35, owner)).current!;
+    expect(latest).toMatchObject({ id: seen.id, version: seen.version, status: 'DRAFT', revised: { projectTotal: '1250.00' } });
+    expect(latest.reviewToken).not.toBe(seen.reviewToken);
+    await f.service.submit(35, latest.id, { accepted: true, reviewToken: latest.reviewToken }, owner);
+    expect(f.rows[0]).toMatchObject({ status: signed ? 'AWAITING_SIGNATURE' : 'APPLIED', approvedById: owner.id });
+    expect(f.estimate.units).toBe(signed ? original.units : 6);
+    expect(f.estimate.payments).toEqual(original.payments);
+  });
+
+  it('rejects stale staff submissions even when a customer correction leaves the price unchanged', async () => {
+    const f = fixture();
+    await f.begin();
+    await f.service.saveCustomer(35, 1, { firstName: 'Anna' }, admin);
+    const seen = (await f.service.get(35, admin)).current!;
+    const next = await f.service.saveCustomer(35, 1, { firstName: 'Anita' }, admin);
+    expect(next.current!.revised).toEqual(seen.revised);
+    await expect(f.service.submit(35, 1, { accepted: true }, admin)).rejects.toMatchObject(changed);
+    await expect(f.service.submit(35, 1, { accepted: true, reviewToken: seen.reviewToken }, admin))
+      .rejects.toMatchObject(changed);
+    expect(f.rows[0].status).toBe('DRAFT');
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+
+    await f.submit();
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    expect(f.rows[0].status).toBe('PENDING_APPROVAL');
+  });
+
+  it('accepts only the pending proposal reviewed by its owner and keeps staff edits locked', async () => {
+    const f = fixture();
+    await f.begin();
+    await f.service.saveCustomer(35, 1, { firstName: 'Anita' }, admin);
+    const draft = await f.review(admin);
+    expect((await f.service.get(35, owner)).current!.reviewToken).toBeUndefined();
+    await f.submit();
+    expect((await f.service.get(35, admin)).current!.reviewToken).toBeUndefined();
+    await expect(f.service.saveCustomer(35, 1, { firstName: 'Ana' }, admin)).rejects.toMatchObject({ status: 409 });
+    await expect(f.service.decide(35, 1, { decision: 'APPROVE', accepted: true }, owner))
+      .rejects.toMatchObject(changed);
+    await expect(f.service.decide(35, 1, { decision: 'APPROVE', ...draft }, owner)).rejects.toMatchObject(changed);
+    expect(f.rows[0].status).toBe('PENDING_APPROVAL');
+    expect(f.estimate.customerFirstName).toBe('Ana');
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+
+    const approval = { decision: 'APPROVE' as const, ...(await f.review(owner)) };
+    await expect(f.service.decide(35, 1, approval, admin)).rejects.toMatchObject({ status: 403 });
+    await f.service.decide(35, 1, approval, owner);
+    expect(f.estimate.customerFirstName).toBe('Anita');
+  });
+
+  it('refreshes the signature notice if the original agreement is signed before approval', async () => {
+    const f = fixture();
+    await f.begin();
+    await f.service.saveCustomer(35, 1, { firstName: 'Anita' }, admin);
+    await f.submit();
+    const seen = (await f.service.get(35, owner)).current!;
+    expect(seen.requiresSignature).toBe(false);
+    f.setSigned();
+    const approve = (reviewToken: string) => f.service.decide(35, 1, { decision: 'APPROVE', accepted: true, reviewToken }, owner);
+    await expect(approve(seen.reviewToken)).rejects.toMatchObject(changed);
+    expect(f.rows[0].status).toBe('PENDING_APPROVAL');
+    const latest = (await f.service.get(35, owner)).current!;
+    expect(latest.requiresSignature).toBe(true);
+    await approve(latest.reviewToken);
+    expect(f.rows[0].status).toBe('AWAITING_SIGNATURE');
+    expect(f.estimate.customerFirstName).toBe('Ana');
+  });
+});
 
 describe('Protected pre-order corrections use the existing revision', () => {
   it('applies an approved admin correction without reopening or losing the partially paid installment', async () => {
@@ -201,7 +308,7 @@ describe('Protected pre-order corrections use the existing revision', () => {
     const f = fixture(); await f.begin(); const before = revisionJson(f.estimate);
     await f.service.saveCustomer(35, 1, { firstName: 'Anna' }, admin);
     await f.service.removePiece(35, 1, 1, admin);
-    if (decision === 'REJECT') await f.service.submit(35, 1, true, admin);
+    if (decision === 'REJECT') await f.submit();
     await f.service.decide(35, 1, { decision }, owner);
     expect(revisionJson(f.estimate)).toEqual(before); expect(f.rows[0].activeSlot).toBeNull();
   });
@@ -211,13 +318,13 @@ describe('Protected pre-order corrections use the existing revision', () => {
     const result = await f.service.savePiece(35, 1, { originalPieceId: 1, piece: { ...f.estimate.pieces[0], qty: 1 } }, admin);
     await f.service.removeItem(35, 1, result.current!.items[0].key, admin);
     expect(f.rows[0].proposal.customer.firstName).toBe('Anna'); expect(f.rows[0].items).toEqual([]);
-    await f.service.submit(35, 1, true, admin); expect(f.rows[0].status).toBe('PENDING_APPROVAL');
+    await f.submit(); expect(f.rows[0].status).toBe('PENDING_APPROVAL');
   });
 
   it('permits an empty draft for replacement but blocks submission and application with zero units', async () => {
     const f = fixture(); await f.begin(); await f.service.removePiece(35, 1, 1, admin); await f.service.removePiece(35, 1, 2, admin);
     expect(f.rows[0].proposal.totals.units).toBe(0); expect(f.estimate.pieces).toHaveLength(2);
-    await expect(f.service.submit(35, 1, true, admin)).rejects.toThrow(/at least one unit/);
+    await expect(f.submit()).rejects.toThrow(/at least one unit/);
     f.rows[0].approvedAt = new Date();
     await expect((f.service as any).apply(f.db, f.estimate, f.rows[0], 7)).rejects.toThrow(/at least one unit/);
     expect(f.estimate.pieces).toHaveLength(2);
@@ -244,14 +351,26 @@ describe('Protected pre-order corrections use the existing revision', () => {
 
   it('clears a reverted customer proposal and does not submit a no-op', async () => {
     const f = fixture(); await f.begin(); await f.service.saveCustomer(35, 1, { firstName: 'Anna' }, admin);
+    const prior = await f.review(admin);
     await f.service.saveCustomer(35, 1, { firstName: 'Ana' }, admin);
     expect(f.rows[0].proposal.customer).toBeUndefined();
-    await expect(f.service.submit(35, 1, true, admin)).rejects.toThrow(/at least one change/);
+    await expect(f.service.submit(35, 1, prior, admin)).rejects.toMatchObject({ status: 409 });
+    await expect(f.submit()).rejects.toThrow(/at least one change/);
     expect(materialRevisionBaseHash(f.estimate)).toBe(f.rows[0].baseHash);
   });
 });
 
 describe('Correction DTO boundaries', () => {
+  it('keeps acceptance strictly boolean when implicit conversion is enabled', async () => {
+    const options = { enableImplicitConversion: true };
+    const payload = { accepted: 'false', reviewToken: 'a'.repeat(64) };
+    const submit = plainToInstance(SubmitMaterialRevisionDto, payload, options);
+    const approve = plainToInstance(MaterialRevisionDecisionDto, { decision: 'APPROVE', ...payload }, options);
+    for (const dto of [submit, approve]) {
+      expect((await validate(dto)).map(error => error.property)).toEqual(['accepted']);
+    }
+  });
+
   it('normalizes existing customer formats and permits clearing optional fields', async () => {
     const dto = plainToInstance(MaterialRevisionCustomerDto, { firstName: ' Ana ', email: 'ANA@EXAMPLE.TEST', state: 'fl', postalCode: '33145', addressLine2: '', phone: '(305) 555-0100' });
     expect(await validate(dto)).toEqual([]); expect(dto.firstName).toBe('Ana'); expect(dto.email).toBe('ana@example.test');

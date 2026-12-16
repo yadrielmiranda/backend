@@ -46,7 +46,7 @@ export class MaterialRevisionsController {
   @Post(':revisionId/submit')
   submit(@Param('estimateId', ParseIntPipe) id: number, @Param('revisionId', ParseIntPipe) revisionId: number,
     @Body() dto: SubmitMaterialRevisionDto, @Req() req: Request) {
-    return this.service.submit(id, revisionId, dto.accepted, req.user as AuthUser);
+    return this.service.submit(id, revisionId, dto, req.user as AuthUser);
   }
   @Post(':revisionId/decision')
   decide(@Param('estimateId', ParseIntPipe) id: number, @Param('revisionId', ParseIntPipe) revisionId: number,
