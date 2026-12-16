@@ -291,10 +291,15 @@ export function paymentsForSchedule(snapshot: PlanSnapshot, payments: SchedulePa
 // Los anticipos se aplican en orden. El recargo de tarjeta nunca cuenta como capital pagado.
 export function allocateSchedule(
   rows: ScheduleRow[],
-  payments: SchedulePayment[],
+  allPayments: SchedulePayment[],
   available: Milestone[],
   hasOrder: boolean,
 ) {
+  // Los pagos históricos vinculados ya llegan como cuotas. Delivery y extras
+  // mantienen sus propios saldos y reembolsos incluso en un pago combinado.
+  const payments = allPayments.filter(
+    p => p.type === 'INSTALLMENT' || p.type === 'INSTALLATION_DEPOSIT' || p.type === 'PERMIT',
+  );
   const paid = payments.filter((payment) => payment.status === 'PAID' || payment.netPaidBaseAmount != null);
   const deposit = paid
     .filter((p) => p.type === 'INSTALLATION_DEPOSIT')
@@ -378,7 +383,8 @@ export function allocateSchedule(
   return {
     rows: result,
     next,
-    refundReviewPending: payments.some(p => p.refundReviewPending),
+    // La revisión bloquea el pago completo aunque afecte a un cargo independiente.
+    refundReviewPending: allPayments.some(p => p.refundReviewPending),
     refunded: money(payments.reduce((sum, p) => sum.add(decimalAmount(p.refundedAmount)), new Decimal(0))),
     approvedRefundCredit: money(approvedCredits),
     total: money(total),

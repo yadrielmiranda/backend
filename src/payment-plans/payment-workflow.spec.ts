@@ -1272,6 +1272,34 @@ describe('Selectable due installments', () => {
       expect(f.ledger.refunds).toHaveLength(1);
     });
 
+    it('applies only the installment share of a reviewed mixed refund to the payment schedule', async () => {
+      const f = await mixedFixture();
+      await f.select([release, delivery, extra], 1129.02);
+      await f.confirm('cs_selection_1');
+      const charge = (await f.stripe.paymentIntents.retrieve('pi_cs_selection_1')).latest_charge as any;
+      // Refund half of each receipt ($477.01, $75, $12.50) and approve a $10 reduction on each.
+      const refund: any = { id: 're_mixed_credit', charge: charge.id, amount: 56451, currency: 'usd', status: 'succeeded', created: 1700000100 };
+      await reconcileChargeRefunds(f.tx, charge, [refund]);
+      await f.service.reviewRefund(1, refund.id, {
+        note: 'Reduce each charge by ten dollars',
+        allocations: f.ledger.allocations.map(a => ({ id: a.id, creditAmount: 10 })),
+      }, { id: 1, role: { name: 'admin' } });
+      await reconcileChargeRefunds(f.tx, charge, [refund]);
+
+      const context = await f.service.getPublicPaymentContext('customer-link');
+      expect(context.schedule).toMatchObject({
+        refunded: '477.01', approvedRefundCredit: '10.00', total: '2575.06', paid: '1669.54',
+        balance: '905.52', creditBalance: '0.00', fullBalance: { amount: '905.52' }, canRelease: false,
+      });
+      expect(context.payments).toEqual(expect.arrayContaining([
+        expect.objectContaining({ ...release, baseAmount: '467.01' }),
+        expect.objectContaining({ ...delivery, baseAmount: '65.00' }),
+        expect.objectContaining({ ...extra, baseAmount: '2.50' }),
+      ]));
+      // The public checkout also includes the other $50 delivery.
+      expect(context.fullBalance?.amount).toBe('1023.02');
+    });
+
     it('permits pickup after release payment while the independent City Fee remains pending', async () => {
       const f = await mixedFixture();
       await f.select([release], 954.02); await f.confirm('cs_selection_1');

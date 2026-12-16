@@ -616,6 +616,56 @@ describe('Refund balances and operational milestones', () => {
     e.installationJob.status = 'INSTALLATION_PAID';
     return e;
   }
+  it.each(['DELIVERY', 'EXTRA'])('keeps a refunded %s out of a fully paid material plan', type => {
+    const e = ready(defaultPlan);
+    e.installationJob = null;
+    e.totalPayable = '1000.00';
+    e.payments = [
+      paid('INSTALLMENT', '1000.00'),
+      { ...paid(type, '100.00'), status: 'REFUNDED', netPaidBaseAmount: '0.00',
+        refundedAmount: '103.00', refundCreditAmount: '100.00' },
+    ];
+    expect(buildPaymentSchedule(e)).toMatchObject({
+      total: '1000.00', paid: '1000.00', balance: '0.00', creditBalance: '0.00',
+      approvedRefundCredit: '0.00', refunded: '0.00', canRelease: true,
+    });
+  });
+
+  it('keeps the full-balance hold during a delivery review without changing installment balances', () => {
+    const e = ready();
+    e.payments = [
+      paid('INSTALLMENT', '5000.00'),
+      { ...paid('DELIVERY', '100.00'), netPaidBaseAmount: '60.00', refundedAmount: '40.00',
+        refundReviewPending: true, refundReviewBaseAmount: '40.00' },
+    ];
+    expect(buildPaymentSchedule(e)).toMatchObject({
+      refundReviewPending: true, fullBalance: null, refunded: '0.00', balance: '5000.00',
+      next: { sequence: 2, status: 'DUE', balance: '4000.00' },
+    });
+  });
+
+  it('counts refunds on deposits, permits and mapped legacy payments once, excluding separate charges', () => {
+    const e = ready(defaultPlan);
+    e.paymentPlanSnapshot.legacyPaymentCredits = [
+      { paymentId: 1, type: 'MATERIAL', sequence: 1 },
+      { paymentId: 2, type: 'INSTALLATION', sequence: 2 },
+    ];
+    const refunded = (type: string, id: number, amount: number) => ({
+      ...paid(type, String(amount)), id, netPaidBaseAmount: String(amount - 10),
+      refundedAmount: '10.30', refundCreditAmount: '10.00',
+    });
+    e.installationJob.permit = { permitFeeSnapshot: '100.00', cityFee: '0.00' };
+    e.payments = [
+      refunded('MATERIAL', 1, 7750), refunded('INSTALLATION', 2, 2000),
+      refunded('INSTALLATION_DEPOSIT', 3, 250), refunded('PERMIT', 4, 100),
+      refunded('EXTRA', 5, 50),
+    ];
+    expect(buildPaymentSchedule(e)).toMatchObject({
+      total: '10060.00', paid: '10060.00', balance: '0.00', creditBalance: '0.00',
+      approvedRefundCredit: '40.00', refunded: '41.20', canRelease: true, canInstall: true,
+    });
+  });
+
   it('holds only the refunded release payment while another due adjustment remains payable', () => {
     const e = ready();
     e.payments = [paid('INSTALLMENT', '5000', 1), { ...paid('INSTALLMENT', '4000', 2), netPaidBaseAmount: '3500', refundedAmount: '500', refundReviewPending: true, refundReviewBaseAmount: '500' }];
