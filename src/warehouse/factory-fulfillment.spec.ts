@@ -4,10 +4,17 @@ import { assertScheduleMilestone } from '../payment-plans/payment-schedule';
 import { warehouseFixture } from '../../test/warehouse-fixture';
 import { WarehouseService } from './warehouse.service';
 
-jest.mock('../payment-plans/payment-schedule', () => ({ assertScheduleMilestone: jest.fn() }));
+jest.mock('../payment-plans/payment-schedule', () => ({
+  ...jest.requireActual('../payment-plans/payment-schedule'),
+  assertScheduleMilestone: jest.fn(),
+}));
 const admin = { id: 1, role: { name: 'admin' as const } };
+const operator = { id: 2, role: { name: 'operator' as const } };
 const tech = { id: 3, role: { name: 'technician' as const } };
 const request = () => ({ requestKey: randomUUID() });
+const receipt = () => ({ ...request(), action: 'RECEIVE' as const, barcode: '1096240', storeId: 1 });
+const directPickupConflict = (operation: Promise<unknown>) =>
+  expect(operation).rejects.toMatchObject({ status: 409, message: expect.stringMatching(/direct factory pickup/i) });
 
 function fixture() {
   const f = warehouseFixture();
@@ -42,6 +49,66 @@ describe('Internal collection and direct customer factory pickup', () => {
     expect(f.order.status.name).toBe('Awaiting release');
     expect(assertScheduleMilestone).not.toHaveBeenCalled();
     expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+  });
+
+  it.each([admin, operator, tech])('blocks a direct receipt by $role.name before any warehouse movement', async actor => {
+    const f = fixture();
+    f.order.status.name = 'Preparing for pickup';
+    await f.deliveries.selectFactoryPickup(f.order.id, admin);
+    const before = structuredClone(f.stocks);
+    await directPickupConflict(actor.role.name === 'technician'
+      ? f.warehouse.technicianScan(receipt(), actor)
+      : f.warehouse.scan(receipt(), actor));
+    expect(f.stocks).toEqual(before);
+    expect(f.movements).toHaveLength(0);
+    expect(f.balances).toHaveLength(0);
+    expect(f.order.fulfillmentMethod).toBe('FACTORY_PICKUP');
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+  });
+
+  it('allows receipt after staff explicitly changes the ready order to customer pickup', async () => {
+    const f = fixture();
+    await f.deliveries.selectFactoryPickup(f.order.id, admin);
+    const dto = receipt();
+    await directPickupConflict(f.warehouse.scan(dto, operator));
+    await f.deliveries.selectPickup(f.order.id, operator);
+    await f.warehouse.scan(dto, operator);
+    expect(f.order).toMatchObject({ fulfillmentMethod: 'CUSTOMER_PICKUP', status: { name: 'Ready to pick up' } });
+    expect(f.movements.map(m => m.type)).toEqual(['RECEIVE']);
+    expect(f.stocks[3]).toMatchObject({ inTransit: 0, onHand: 1, released: 0 });
+  });
+
+  it('rolls back a mixed receipt when the second order has conflicting transit stock', async () => {
+    const f = fixture();
+    const secondOrder = { ...f.order, id: 2, idEst: 8, number: '1002', poNumber: '293600' };
+    f.orders.push(secondOrder);
+    f.pieces[3].idEst = secondOrder.idEst;
+    f.pieces[3].estim.order = secondOrder;
+    const lines = f.stocks.slice(2);
+    for (const stock of lines) await f.warehouse.scan({ ...request(), barcode: stock.lineNumber, action: 'COLLECT' }, admin);
+    const items = lines.map(s => ({ barcode: s.lineNumber, quantity: 1, version: s.version }));
+    // Simulate a pre-existing inconsistency that normal selection already prevents.
+    secondOrder.fulfillmentMethod = 'FACTORY_PICKUP';
+    const before = structuredClone(f.stocks);
+    await directPickupConflict(f.warehouse.receive({ ...request(), storeId: 1, items }, tech));
+    expect(f.stocks).toEqual(before);
+    expect(f.movements.map(m => m.type)).toEqual(['COLLECT', 'COLLECT']);
+    expect(f.balances).toHaveLength(0);
+  });
+
+  it('blocks ordinary release of old conflicting stock but preserves receipt replay and correction', async () => {
+    const f = fixture(), dto = receipt();
+    const received = await f.warehouse.technicianScan(dto, tech);
+    f.order.fulfillmentMethod = 'FACTORY_PICKUP';
+    await directPickupConflict(f.warehouse.scan({ ...dto, ...request(), action: 'RELEASE' }, operator));
+    await expect(f.warehouse.technicianScan(dto, tech)).resolves.toMatchObject({ replayed: true });
+    expect(f.movements.map(m => m.type)).toEqual(['RECEIVE']);
+    expect(f.stocks[3]).toMatchObject({ onHand: 1, released: 0 });
+    await f.warehouse.undo(received.movement.id, request(), admin);
+    await f.deliveries.completePickup(f.order.id, admin);
+    expect(f.order.status.name).toBe('Picked up');
+    expect(f.movements.filter(m => m.lineNumber === dto.barcode).map(m => m.type))
+      .toEqual(['RECEIVE', 'UNDO', 'FACTORY_RELEASE']);
   });
 
   it('records customer factory fulfillment without a fictitious store receipt and prevents recollection', async () => {

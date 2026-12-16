@@ -1,16 +1,30 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { type Order, Prisma } from '@prisma/client';
 import { createHash } from 'crypto';
 import { assertBalances } from './warehouse-parts';
 import { applyPartMovement, partTracking } from './warehouse-part-tracking';
 import { externalProductFamily } from './external-po/external-po-parser';
 
-// La recogida interna no corresponde a una entrega directa al cliente en fábrica.
-export function assertCompanyFactoryCollection(order: { fulfillmentMethod?: string }) {
-  if (order.fulfillmentMethod === 'FACTORY_PICKUP')
+const warehouseConflicts = {
+  RECEIVE: 'No parts were received. Change the fulfillment method on the order before receiving parts at the warehouse.',
+  COUNT_INCREASE: 'This count cannot add warehouse stock for this unit. Review the count or change the pickup method on the order.',
+  REOPEN: 'Change the pickup method on the order before reopening this pickup run.',
+  RELEASE: 'Review the pickup method before releasing parts from the warehouse.',
+};
+
+// External POs have no portal order. Direct customer pickup is recorded by recordDirectFactoryPickup.
+export function assertWarehouseFulfillment(
+  order: Pick<Order, 'fulfillmentMethod' | 'poNumber'> | null | undefined,
+  operation: 'COLLECT' | keyof typeof warehouseConflicts,
+  lineNumber?: string,
+) {
+  if (order?.fulfillmentMethod !== 'FACTORY_PICKUP') return;
+  if (operation === 'COLLECT')
     throw new BadRequestException(
       'This order is assigned to direct factory pickup. It cannot be collected for the warehouse.',
     );
+  const subject = lineNumber ? `Unit I${lineNumber}` : order.poNumber ? `PO ${order.poNumber}` : 'This order';
+  throw new ConflictException(`${subject} is assigned to direct factory pickup. ${warehouseConflicts[operation]}`);
 }
 
 export async function assertDirectFactoryPickup(

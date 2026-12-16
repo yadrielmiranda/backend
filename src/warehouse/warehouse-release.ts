@@ -8,6 +8,7 @@ import {
   paymentIsCovered,
 } from '@/payments/payment-accounting';
 import { discountedInstallationTotal } from '@/estimates/discounts/estimate-discount';
+import { assertWarehouseFulfillment } from './factory-fulfillment';
 import { installationDestination } from './warehouse-installation';
 
 // Una salida física conserva los requisitos comerciales de Pickup & Delivery.
@@ -66,6 +67,7 @@ export async function assertWarehouseRelease(
       'The order must be ready for its selected pickup, delivery or installation workflow before releasing parts.',
     );
   }
+  assertWarehouseFulfillment(order, 'RELEASE');
   if (order.fulfillmentMethod === 'UNDECIDED')
     throw new BadRequestException(
       'Choose Pickup or Delivery on the order before releasing parts.',

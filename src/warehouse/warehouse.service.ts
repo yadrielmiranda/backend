@@ -22,7 +22,7 @@ import { applyPartMovement, partTracking, resolvePartQuantities, reconcilePartCo
 import { externalProductFamily, isPanelLabelDescription } from './external-po/external-po-parser';
 import { assertWarehouseRelease } from './warehouse-release';
 import { customerDeliverySignature } from './customer-delivery-signature';
-import { assertCompanyFactoryCollection } from './factory-fulfillment';
+import { assertWarehouseFulfillment } from './factory-fulfillment';
 import { installationDestination, installationDestinationSelect } from './warehouse-installation';
 import {
   WarehouseScanDto,
@@ -372,6 +372,7 @@ function validDeliveryStore(value: unknown): value is number | null {
 // Simulate every source for one physical piece, so unclassified legacy balances
 // cannot be used twice or refined into too many panels/frames across locations.
 function validateDeliveryAllocations(stock: Stock, allocations: DeliveryRunAllocation[]) {
+  assertWarehouseFulfillment(stock.unit.piece?.estim.order, 'RELEASE', stock.lineNumber);
   const simulated = { ...stock, storeBalances: stock.storeBalances.map(balance => ({ ...balance })) };
   for (const line of allocations) {
     if (line.quantity > storeQuantity(simulated, line.storeId)) throw new BadRequestException('No more parts of this piece are available at the selected location.');
@@ -829,7 +830,7 @@ export class WarehouseService {
       throw new NotFoundException('PO not found. Check the factory PO number.');
     if (external)
       await tx.$queryRaw`SELECT id FROM factory_pos WHERE id = ${external.id} FOR UPDATE`;
-    if (order) assertCompanyFactoryCollection(order);
+    assertWarehouseFulfillment(order, 'COLLECT');
     const source = external ? {
       key: `external:${external.id}`, source: 'EXTERNAL' as const,
       orderId: null, externalPoId: external.id, orderNumber: '', poNumber: external.poNumber,
@@ -1294,7 +1295,7 @@ export class WarehouseService {
       const stock = await this.load(tx, reading);
       const order = stock.unit.piece?.estim.order;
       const source = pickupSource(stock);
-      if (order) assertCompanyFactoryCollection(order);
+      assertWarehouseFulfillment(order, 'COLLECT');
       const expected = parts(stock);
       if (!expected)
         throw new BadRequestException(
@@ -1457,6 +1458,7 @@ export class WarehouseService {
         throw new ConflictException(`PO ${other.externalPo?.poNumber ?? other.order?.poNumber} is already in active pickup #${other.pickupRunId}. Close that pickup before reopening this one.`);
       for (const line of summary.lines) {
         const stock = await this.load(tx, line.lineNumber);
+        assertWarehouseFulfillment(stock.unit.piece?.estim.order, 'REOPEN');
         const available = (parts(stock) ?? 0) - stock.inTransit - stock.onHand - stock.released;
         if (line.remaining > Math.max(0, available))
           throw new ConflictException('Some remaining parts have already been collected or received outside this pickup. Create a new pickup for the parts still at the factory.');
@@ -1756,6 +1758,7 @@ export class WarehouseService {
         const stock = await this.load(tx, item);
         if (stock.version !== item.version)
           throw new ConflictException(`Unit I${item.lineNumber} changed. Refresh the selection before receiving. No parts were received by this request.`);
+        assertWarehouseFulfillment(stock.unit.piece?.estim.order, 'RECEIVE', stock.lineNumber);
         if (stock.inTransit < item.quantity)
           throw new BadRequestException(`Unit I${item.lineNumber} does not have that many parts in transit. No parts were received by this request.`);
         await this.move(tx, stock, {
@@ -3086,7 +3089,7 @@ export class WarehouseService {
       const deltas = { transitDelta: 0, onHandDelta: 0, releasedDelta: 0 };
       let installation: ReturnType<typeof installationDestination> = null;
       if (dto.action === 'COLLECT') {
-        if (stock.unit.piece) assertCompanyFactoryCollection(stock.unit.piece.estim.order!);
+        assertWarehouseFulfillment(stock.unit.piece?.estim.order, 'COLLECT');
         const activePickup = await tx.factoryPickupRunOrder.findFirst({
           where: { ...pickupSourceWhere(pickupSource(stock)), activeSlot: 1 }, select: { pickupRunId: true },
         });
@@ -3095,6 +3098,7 @@ export class WarehouseService {
         deltas.transitDelta = 1;
       }
       else if (dto.action === 'RECEIVE') {
+        assertWarehouseFulfillment(stock.unit.piece?.estim.order, 'RECEIVE', stock.lineNumber);
         // Recibir permite llegada directa; si hay partes en tránsito, consume una.
         const transit = tracking(stock).inTransit;
         deltas.transitDelta = stock.inTransit > 0 && (!partType || (transit[partType] ?? 0) > 0 || (transit.UNKNOWN ?? 0) > 0) ? -1 : 0;
@@ -3488,6 +3492,8 @@ export class WarehouseService {
         },
         update: {},
       });
+      if (line.counted >= line.expected)
+        assertWarehouseFulfillment(stock.unit.piece?.estim.order, 'COUNT_INCREASE', lineNumber);
       const otherLocations = stock.onHand - countQuantity(stock, count);
       if (line.counted + 1 + otherLocations + stock.inTransit + stock.released > expectedParts)
         throw new BadRequestException(
@@ -3557,6 +3563,9 @@ export class WarehouseService {
               'Stock changed during this count. Cancel it and start a new count.',
             );
           if (countHasDifference(line)) {
+            // The pickup method can change while a physical count is open.
+            if (line.counted > line.expected)
+              assertWarehouseFulfillment(line.stock.unit.piece?.estim.order, 'COUNT_INCREASE', line.lineNumber);
             const typed = countParts(line);
             const reconciled = reconcilePartCount(line.stock, parts(line.stock), separateFrame(line.stock), {
               storeId: count.storeId, allStores: count.scope === 'ALL',
