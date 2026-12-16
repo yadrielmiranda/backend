@@ -1,5 +1,6 @@
-import { NotFoundException } from '@nestjs/common';
+import { HttpException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { defaultPlan } from '@/payment-plans/payment-plan';
 import { InstallationPricingService } from './installation-pricing.service';
 import { InstallationWorkflowService } from './installation-workflow.service';
 
@@ -45,6 +46,7 @@ function fixture() {
     estimate: { findUnique: jest.fn(async () => estimate) },
     estimateFulfillment: { delete: jest.fn() },
     estimateAgreement: { findMany: jest.fn().mockResolvedValue([]) },
+    stripeProcessingCost: { findMany: jest.fn().mockResolvedValue([]) },
     installationJob: {
       findUnique: jest.fn(async () => job),
       update: jest.fn(async ({ data }) => Object.assign(job, data)),
@@ -79,8 +81,6 @@ function fixture() {
   const notifications = { createAndSend: jest.fn(), createAndSendToRoles: jest.fn() };
   const workflow = new InstallationWorkflowService(prisma as never, pricing, logs as never,
     {} as never, {} as never, notifications as never);
-  // Exercise authorization, request mutations and pricing; presentation is unrelated.
-  jest.spyOn(workflow as any, 'presentJob').mockImplementation(async (record) => record);
   return { workflow, estimate, job, quote, tx, prisma, logs, notifications, resolveProfile };
 }
 
@@ -223,6 +223,49 @@ describe('Preliminary installation request management', () => {
 });
 
 describe('Admin cancellation after the installation deposit is paid', () => {
+  function paidFixture() {
+    const f = fixture();
+    f.job.status = 'MEASUREMENT_SCHEDULING';
+    const deposit = { id: 51, type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: dec(250), paidAt: new Date(0) };
+    f.job.payments.push(deposit);
+    f.estimate.payments.push(deposit);
+    f.estimate.installationJob = f.job;
+    f.estimate.totalPayable = dec(1000);
+    f.estimate.paymentPlanSnapshot = { version: 1, name: 'Default', planId: 1, definition: defaultPlan };
+    return f;
+  }
+
+  const unavailable = { canCancelPaidInstallation: false, paidInstallationCancellationBlock: null };
+  const available = { canCancelPaidInstallation: true, paidInstallationCancellationBlock: null };
+
+  it('keeps preliminary removal separate from paid cancellation', async () => {
+    const unpaid = fixture();
+    await expect(unpaid.workflow.findJob(unpaid.job.id, admin)).resolves.toMatchObject(unavailable);
+  });
+
+  it('hides staff controls from the owner and denies unrelated operators', async () => {
+    const f = paidFixture();
+    await expect(f.workflow.findJobByEstimate(f.estimate.id, owner)).resolves.toMatchObject(unavailable);
+    await expect(f.workflow.cancelInstallation(f.job.id, {}, owner)).rejects.toThrow('only company staff');
+    f.estimate.materialRevisions = [{ id: 3, activeSlot: 1 }];
+    await expect(f.workflow.findJob(f.job.id, owner)).resolves.toMatchObject(unavailable);
+    await expect(f.workflow.findJobByEstimate(f.estimate.id, { id: 99, role: { name: 'operator' } }))
+      .rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('keeps a legacy order without a plan eligible for the operator who owns it', async () => {
+    const f = paidFixture();
+    const operator = { id: owner.id, role: { name: 'operator' } } as const;
+    f.estimate.user.role = operator.role;
+    f.estimate.paymentPlanSnapshot = null;
+    f.estimate.order = { id: 10, status: { name: 'Pending' }, deliveries: [], extraCharges: [] };
+    f.estimate.status.name = 'Ordered';
+    await expect(f.workflow.findJob(f.job.id, operator)).resolves.toMatchObject(available);
+    await expect(f.workflow.cancelInstallation(f.job.id, {}, operator)).resolves.toMatchObject({
+      ...unavailable, status: 'CANCELED',
+    });
+  });
+
   it('retains the record and payment, stores the reason and cancels appointments', async () => {
     const f = fixture();
     f.job.status = 'MEASUREMENT_SCHEDULING';
@@ -256,23 +299,55 @@ describe('Admin cancellation after the installation deposit is paid', () => {
     expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
   });
 
-  it.each(['IN_PROGRESS', 'COMPLETED', 'BALANCE_PAID', 'PLACED_ORDER', 'ACTIVE_CHECKOUT'])(
-    'preserves the existing %s cancellation restriction', async (restriction) => {
-      const f = fixture();
-      f.job.status = 'MEASUREMENT_SCHEDULING';
-      f.job.payments.push({ type: 'INSTALLATION_DEPOSIT', status: 'PAID' });
-      if (restriction === 'IN_PROGRESS' || restriction === 'COMPLETED') f.job.status = restriction;
-      if (restriction === 'BALANCE_PAID') f.job.payments.push({ type: 'INSTALLATION', status: 'PAID' });
-      if (restriction === 'PLACED_ORDER') {
-        f.estimate.paymentPlanSnapshot = { version: 1 };
-        f.estimate.order = { id: 10 };
-      }
-      if (restriction === 'ACTIVE_CHECKOUT') f.job.payments.push({ type: 'INSTALLATION', status: 'PENDING', stripeSessionId: 'cs_started' });
+  const restrictions: [string, string | null, (f: ReturnType<typeof fixture>) => void][] = [
+    ['canceled estimate', null, ({ estimate }) => { estimate.status.name = 'Canceled'; }],
+    ['in progress', 'IN_PROGRESS', ({ job }) => { job.status = 'IN_PROGRESS'; }],
+    ['completed', 'COMPLETED', ({ job }) => { job.status = 'COMPLETED'; }],
+    ['paid balance', 'INSTALLATION_PAID', ({ job }) => job.payments.push({ type: 'INSTALLATION', status: 'PAID' })],
+    ['refunded deposit', 'DEPOSIT_REFUNDED', ({ job }) => { job.payments[0].status = 'REFUNDED'; }],
+    ['placed order', 'ORDER_WITH_PLAN', ({ estimate }) => {
+      estimate.order = { id: 10, status: { name: 'Pending' }, deliveries: [], extraCharges: [] };
+      estimate.status.name = 'Ordered';
+    }],
+    ['pending material revision', 'MATERIAL_REVISION', ({ estimate }) => { estimate.materialRevisions = [{ id: 4, activeSlot: 1 }]; }],
+    ['installation checkout', 'OPEN_CHECKOUT', ({ job, estimate }) => {
+      const payment = { type: 'INSTALLATION', status: 'PENDING', stripeSessionId: 'cs_started' };
+      job.payments.push(payment);
+      estimate.payments.push(payment);
+    }],
+    ['estimate-only checkout', 'OPEN_CHECKOUT', ({ estimate }) => estimate.payments.push(
+      { type: 'INSTALLMENT', status: 'PENDING', stripeSessionId: 'cs_material' },
+    )],
+    ['payment intent without a session', 'OPEN_CHECKOUT', ({ estimate }) => estimate.payments.push(
+      { type: 'INSTALLMENT', status: 'PENDING', stripePaymentIntentId: 'pi_started', stripeSessionId: null },
+    )],
+  ];
 
-      await expect(f.workflow.cancelInstallation(f.job.id, { reason: 'Canceled by admin' }, admin)).rejects.toThrow();
-      expect(f.tx.installationJob.delete).not.toHaveBeenCalled();
-      expect(f.tx.installationJob.update).not.toHaveBeenCalled();
-      expect(f.tx.installationAppointment.updateMany).not.toHaveBeenCalled();
-    },
-  );
+  async function expectCancellationBlocked(f: ReturnType<typeof fixture>) {
+    await expect(f.workflow.cancelInstallation(f.job.id, {}, admin)).rejects.toBeInstanceOf(HttpException);
+    expect(f.tx.installationJob.delete).not.toHaveBeenCalled();
+    expect(f.tx.installationJob.update).not.toHaveBeenCalled();
+    expect(f.tx.installationAppointment.updateMany).not.toHaveBeenCalled();
+    expect(f.logs.log).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+  }
+
+  it.each(restrictions)('reports and enforces the same restriction for %s', async (_, block, restrict) => {
+    const f = paidFixture();
+    restrict(f);
+    const expected = { canCancelPaidInstallation: false, paidInstallationCancellationBlock: block };
+    await expect(f.workflow.findJob(f.job.id, admin)).resolves.toMatchObject(expected);
+    await expect(f.workflow.findJobByEstimate(f.estimate.id, admin)).resolves.toMatchObject(expected);
+    await expectCancellationBlocked(f);
+  });
+
+  it.each(restrictions)('rechecks a concurrent change under the lock for %s', async (_, _block, restrict) => {
+    const f = paidFixture();
+    await expect(f.workflow.findJob(f.job.id, admin)).resolves.toMatchObject(available);
+    f.prisma.$transaction.mockImplementationOnce(async (work) => {
+      restrict(f);
+      return work(f.tx);
+    });
+    await expectCancellationBlocked(f);
+  });
 });

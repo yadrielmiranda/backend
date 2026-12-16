@@ -1183,6 +1183,27 @@ describe('Canceled installation after a paid remeasurement deposit', () => {
     expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '200.00', balance: '200.00', canRelease: false });
   });
 
+  it('allows paid cancellation during order review and blocks it as soon as approval creates the order', async () => {
+    const f = await paidDeposit();
+    const jobId = f.estimate.installationJob.id;
+    await f.manual(1);
+    expect(f.estimate.status.name).toBe('Pending order review');
+    expect(f.estimate.order).toBeNull();
+    await expect(f.workflow.findJobByEstimate(f.estimate.id, admin)).resolves.toMatchObject({
+      canCancelPaidInstallation: true, paidInstallationCancellationBlock: null,
+    });
+    await f.approve();
+    expect(f.estimate.order.status.name).toBe('Pending');
+    await expect(f.workflow.findJob(jobId, admin)).resolves.toMatchObject({
+      canCancelPaidInstallation: false, paidInstallationCancellationBlock: 'ORDER_WITH_PLAN',
+    });
+    const receipts = JSON.stringify(f.ledger.receipts);
+    await expect(f.cancel()).rejects.toThrow('Installation cannot be canceled because it is part of the payment plan for an existing order.');
+    expect(f.estimate.installationJob.status).toBe('MATERIAL_PAID');
+    expect(JSON.stringify(f.ledger.receipts)).toBe(receipts);
+    expect(f.ledger.refunds).toHaveLength(0);
+  });
+
   it('requires the material shortfall before admin approval and the remaining installment before release', async () => {
     const f = await paidDeposit();
     await f.manual(1);

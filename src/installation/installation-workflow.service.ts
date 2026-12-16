@@ -88,6 +88,8 @@ import {
   createEstimateRevisionPieceFingerprint,
   didInstallationMeasurementPricingInputChange,
   canViewAllInstallations,
+  installationCancellationState,
+  paidInstallationCancellationAccess,
   resolveApprovedPreOrderStage,
   installationSearchTokens,
 } from './installation-flow-policy';
@@ -491,15 +493,21 @@ export class InstallationWorkflowService {
           where: { estimateId: job.estimateId }, select: { status: true, allocationSnapshot: true },
         }))
       : null;
+    const paymentSchedule = await getPaymentSchedule(this.prisma, job.estimateId);
     return {
       ...job,
+      ...paidInstallationCancellationAccess(
+        job,
+        isPrivileged(user) && job.estimate.status?.name !== CANCELED_ESTIMATE,
+        Boolean(paymentSchedule?.materialRevisionPending),
+      ),
       ...(installationProcessingSummary ? { installationProcessingSummary } : {}),
       customerChargesSummary: buildEstimateCustomerChargeSummary({
         estimate: job.estimate,
         installation: buildEstimateInstallationSummary(job),
         charges: job.estimate.customerCharges ?? [],
       }),
-      paymentSchedule: await getPaymentSchedule(this.prisma, job.estimateId),
+      paymentSchedule,
       manualDiscountSummary: calculateEstimateDiscount(job.estimate, job),
       revisionComparison: buildInstallationRevisionComparison(job),
     };
@@ -2589,39 +2597,24 @@ export class InstallationWorkflowService {
   ) {
     const job = await this.findJob(jobId, user);
     if (job.status === InstallationJobStatus.CANCELED) return job;
-    if (
-      job.status === InstallationJobStatus.IN_PROGRESS ||
-      job.status === InstallationJobStatus.COMPLETED
-    ) {
+    const { started, activeCheckout, orderWithPlan, deposit, installationPaid } = installationCancellationState(job);
+    if (started) {
       throw new BadRequestException(
         'An installation in progress or completed cannot be canceled.',
       );
     }
 
-    const activeCheckout = job.payments.find(
-      (payment) =>
-        payment.status === PaymentStatus.PENDING &&
-        Boolean(payment.stripeSessionId),
-    );
     if (activeCheckout) {
       throw new BadRequestException(
         `Cancel the active ${activeCheckout.type.toLowerCase()} checkout before canceling installation.`,
       );
     }
 
-    if (job.estimate.paymentPlanSnapshot && job.estimate.order) throw new BadRequestException('A placed order must keep its agreed installation scope. Use an approved change instead of removing installation.');
-    const depositPaid = job.payments.some(
-      (payment) =>
-        payment.type === PaymentType.INSTALLATION_DEPOSIT &&
-        payment.status === PaymentStatus.PAID,
-    );
-    const installationPaid = job.payments.some(
-      (payment) =>
-        payment.type === PaymentType.INSTALLATION &&
-        payment.status === PaymentStatus.PAID,
-    );
+    if (orderWithPlan) {
+      throw new BadRequestException('Installation cannot be canceled because it is part of the payment plan for an existing order.');
+    }
 
-    if (!depositPaid) {
+    if (!deposit) {
       if (!isPrivileged(user) && job.estimate.idUser !== user.id) {
         throw new NotFoundException('Installation job not found.');
       }
@@ -2707,14 +2700,11 @@ export class InstallationWorkflowService {
           } },
         },
       });
-      const deposit = current?.payments.find(p => p.type === PaymentType.INSTALLATION_DEPOSIT && p.status === PaymentStatus.PAID);
-      if (!current || current.status !== job.status || !deposit ||
-          (current.estimate.paymentPlanSnapshot && current.estimate.order) ||
-          current.payments.some(p => p.type === PaymentType.INSTALLATION && p.status === PaymentStatus.PAID)) {
+      const state = current && installationCancellationState(current);
+      if (!current || current.status !== job.status || !state?.deposit || state.orderWithPlan || state.installationPaid) {
         throw new BadRequestException('Installation or its payments changed. Reload the estimate before canceling installation.');
       }
-      if (current.estimate.payments.some(p => (p.status === PaymentStatus.PENDING && p.stripeSessionId) ||
-          (p.stripePaymentIntentId && !p.stripeSessionId))) {
+      if (state.openCheckout) {
         throw new BadRequestException('Cancel the open checkout before canceling installation.');
       }
       if (current.estimate.paymentPlanSnapshot) await assertNoPendingMaterialRevision(tx, job.estimateId);
@@ -2739,7 +2729,7 @@ export class InstallationWorkflowService {
           cancellationReason: dto.reason?.trim() || null,
         },
       });
-      if (!current.estimate.order && deposit.receipts?.some(r => r.stripeChargeId)) {
+      if (!current.estimate.order && state.deposit.receipts?.some(r => r.stripeChargeId)) {
         await refreshMaterialProcessingCost(tx, job.estimateId);
         await reconcileCompanyProfit(tx, job.estimateId);
       }

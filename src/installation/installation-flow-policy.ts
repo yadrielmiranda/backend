@@ -3,6 +3,9 @@ import {
   InstallationPermitStatus,
   InstallationQuoteReason,
   InstallationQuoteStatus,
+  type Payment,
+  PaymentStatus,
+  PaymentType,
 } from "@prisma/client";
 import Decimal from "decimal.js";
 import { isMaterialPaymentLocked } from "@/estimates/estimate-lifecycle-policy";
@@ -232,6 +235,54 @@ export function hasStartedInstallationPayment(payments: Array<{
 
 export function isInstallationRequestLocked(payments: Parameters<typeof isMaterialPaymentLocked>[0]): boolean {
   return isMaterialPaymentLocked(payments) || hasStartedInstallationPayment(payments);
+}
+
+type InstallationPayment = Pick<Payment, "type" | "status"> & { stripeSessionId?: string | null };
+
+// Read the same facts from the detail and again under the estimate lock on cancellation.
+export function installationCancellationState<T extends InstallationPayment>(job: {
+  status: InstallationJobStatus;
+  payments: T[];
+  estimate: {
+    order: unknown;
+    paymentPlanSnapshot: unknown;
+    payments: Pick<Payment, "status" | "stripeSessionId" | "stripePaymentIntentId">[];
+  };
+}) {
+  const { status, payments, estimate } = job;
+  return {
+    started: status === InstallationJobStatus.IN_PROGRESS || status === InstallationJobStatus.COMPLETED ? status : null,
+    activeCheckout: payments.find(p => p.status === PaymentStatus.PENDING && p.stripeSessionId),
+    orderWithPlan: Boolean(estimate.paymentPlanSnapshot && estimate.order),
+    deposit: payments.find(p => p.type === PaymentType.INSTALLATION_DEPOSIT && p.status === PaymentStatus.PAID),
+    installationPaid: payments.some(p => p.type === PaymentType.INSTALLATION && p.status === PaymentStatus.PAID),
+    openCheckout: estimate.payments.some(p =>
+      (p.status === PaymentStatus.PENDING && p.stripeSessionId) ||
+      (p.stripePaymentIntentId && !p.stripeSessionId)),
+  };
+}
+
+export function paidInstallationCancellationAccess(
+  job: Parameters<typeof installationCancellationState>[0],
+  staff: boolean,
+  materialRevisionPending: boolean,
+) {
+  const unavailable = { canCancelPaidInstallation: false, paidInstallationCancellationBlock: null };
+  if (!staff || job.status === InstallationJobStatus.CANCELED) return unavailable;
+  const state = installationCancellationState(job);
+  if (!state.deposit) {
+    const refunded = job.payments.some(p =>
+      p.type === PaymentType.INSTALLATION_DEPOSIT && p.status === PaymentStatus.REFUNDED);
+    return refunded ? { ...unavailable, paidInstallationCancellationBlock: "DEPOSIT_REFUNDED" as const } : unavailable;
+  }
+  if (state.started) return { ...unavailable, paidInstallationCancellationBlock: state.started };
+  if (state.orderWithPlan) return { ...unavailable, paidInstallationCancellationBlock: "ORDER_WITH_PLAN" as const };
+  if (state.installationPaid) return { ...unavailable, paidInstallationCancellationBlock: "INSTALLATION_PAID" as const };
+  if (state.activeCheckout || state.openCheckout) return { ...unavailable, paidInstallationCancellationBlock: "OPEN_CHECKOUT" as const };
+  if (job.estimate.paymentPlanSnapshot && materialRevisionPending) {
+    return { ...unavailable, paidInstallationCancellationBlock: "MATERIAL_REVISION" as const };
+  }
+  return { canCancelPaidInstallation: true, paidInstallationCancellationBlock: null };
 }
 
 export function canEditUnpaidWaivedInstallation(job: {
