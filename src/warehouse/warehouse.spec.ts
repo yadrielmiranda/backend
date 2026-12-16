@@ -35,6 +35,32 @@ function fixture() {
   return { ...f, service, scan };
 }
 
+function inventoryFixture() {
+  const f = fixture();
+  Object.assign(f.pieces[2], {
+    width: '48.375',
+    height: '60.125',
+    rate: '100',
+    price: '120',
+    markup: '0.2',
+  });
+  Object.assign(f.order, { rateReal: '95', discounted_total: '90' });
+  Object.assign(f.users[0], { password: 'test-only' });
+  return f;
+}
+
+function expectSafeInventoryFields(value: unknown, inDimensions = false) {
+  if (!value || typeof value !== 'object') return;
+  for (const [key, child] of Object.entries(value)) {
+    expect(key).not.toMatch(
+      /rateReal|discounted_total|password|price|markup|^rate$|^piece$/i,
+    );
+    if (!inDimensions) expect(key).not.toMatch(/width|height/i);
+    const unitDimensions = key === 'dimensions' && 'lineNumber' in value;
+    expectSafeInventoryFields(child, unitDimensions);
+  }
+}
+
 describe('physical parts and factory barcode', () => {
   it.each(['I1096240', 'i1096240', '1096240', '  I01096240\r\n'])(
     'recognizes %s as the same factory unit',
@@ -335,7 +361,7 @@ describe('warehouse movements', () => {
     expect(f.movements).toHaveLength(1);
   });
   it('groups inventory by factory PO and paginates POs without losing their lines', async () => {
-    const f = fixture();
+    const f = inventoryFixture();
     f.pieces[3].estim.order = {
       ...f.pieces[3].estim.order,
       id: 2,
@@ -368,13 +394,20 @@ describe('warehouse movements', () => {
     expect(second.items[0].units.map((unit) => unit.lineNumber)).toEqual([
       '1096240',
     ]);
-    expect(JSON.stringify(first)).not.toMatch(
-      /rateReal|discounted_total|password|width|height/,
-    );
+    expect(first.items[0].units[1].dimensions).toMatchObject({
+      width: '48.375',
+      height: '60.125',
+    });
+    expect(second.items[0].units[0].dimensions).toMatchObject({
+      width: null,
+      height: null,
+    });
+    expectSafeInventoryFields(first);
+    expectSafeInventoryFields(second);
   });
 
   it('filters and paginates inventory without exposing financial or product duplicates', async () => {
-    const f = fixture();
+    const f = inventoryFixture();
     await f.scan('RECEIVE');
     await f.scan('RECEIVE', windowLine);
     expect(
@@ -397,9 +430,11 @@ describe('warehouse movements', () => {
     );
     expect(paged.items).toHaveLength(1);
     expect(paged.total).toBe(4);
-    expect(JSON.stringify(paged)).not.toMatch(
-      /rateReal|discounted_total|password|width|height/,
-    );
+    expect(paged.items[0]).toMatchObject({
+      lineNumber: windowLine,
+      dimensions: { width: '48.375', height: '60.125' },
+    });
+    expectSafeInventoryFields(paged);
   });
 });
 
