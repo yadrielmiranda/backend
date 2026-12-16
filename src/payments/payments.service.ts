@@ -1247,6 +1247,17 @@ export class PaymentsService {
     });
   }
 
+  private async lockedScheduleForPayer(tx: Prisma.TransactionClient, estimateId: number, user: AuthUser) {
+    // Revalidate the payer and principal under the same lock as payment writes.
+    await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
+    const estimate = await tx.estimate.findUnique({
+      where: { id: estimateId },
+      select: { idUser: true, dealerNetworkSnapshot: true },
+    });
+    if (!estimate || billingAccountId(estimate) !== user.id) throw new NotFoundException('Estimate not found.');
+    return getPaymentSchedule(tx, estimateId);
+  }
+
   private async selectedPaymentContexts(
     tx: Prisma.TransactionClient,
     params: { estimateId: number; type: PaymentType; sequence?: number; sequences?: number[]; items?: PaymentSelection[]; publicToken?: string; payFullBalance?: boolean; expectedBalance?: number; customAmount?: number; installationDepositTermsAccepted?: boolean },
@@ -1268,11 +1279,7 @@ export class PaymentsService {
     const advanceSelectionKeys = new Set<string>();
     const customAmounts = new Map<number, string>();
     if (isCustom) {
-      // Revalidate the approved principal under the same lock as payment writes.
-      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${params.estimateId} FOR UPDATE`;
-      const owner = await tx.estimate.findUnique({ where: { id: params.estimateId }, select: { idUser: true, dealerNetworkSnapshot: true } });
-      if (!owner || billingAccountId(owner) !== user.id) throw new NotFoundException('Estimate not found.');
-      const schedule = await getPaymentSchedule(tx, params.estimateId);
+      const schedule = await this.lockedScheduleForPayer(tx, params.estimateId, user);
       const allocations = allocateCustomPayment(schedule, params.customAmount!, params.expectedBalance);
       selections = allocations.map(allocation => {
         customAmounts.set(allocation.sequence, allocation.amount);
@@ -1308,11 +1315,7 @@ export class PaymentsService {
         params.expectedBalance <= 0 || new Prisma.Decimal(params.expectedBalance).decimalPlaces() > 2) {
         throw new BadRequestException('Review the full project balance before payment.');
       }
-      // Obtiene y valida el saldo bajo el mismo bloqueo que protege los cobros.
-      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${params.estimateId} FOR UPDATE`;
-      const owner = await tx.estimate.findUnique({ where: { id: params.estimateId }, select: { idUser: true } });
-      if (!owner || owner.idUser !== user.id) throw new NotFoundException('Estimate not found.');
-      const schedule = await getPaymentSchedule(tx, params.estimateId);
+      const schedule = await this.lockedScheduleForPayer(tx, params.estimateId, user);
       let fullBalance: { amount: string; items: PaymentSelection[] } | null = schedule?.fullBalance
         ? { amount: schedule.fullBalance.amount, items: schedule.fullBalance.sequences.map(sequence => ({ type: PaymentType.INSTALLMENT, sequence })) } : null;
       if (params.publicToken) {

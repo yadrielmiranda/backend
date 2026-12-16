@@ -1936,6 +1936,88 @@ describe('Early full balance and operational milestones', () => {
     method: PaymentMethod.CHECK, fundsVerified: true, reference: 'FULL-42', actor: { id: 1, role: { name: 'admin' } },
   });
 
+  describe('Full balance for a dealer network', () => {
+    const full = { estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true,
+      expectedBalance: 2000, fulfillmentRevision: pickupRevision };
+    const dealer = (id: number) => ({ user: { id, role: { name: 'dealer' } } }) as any;
+    function networkFixture(internalParent = false) {
+      const f = fixture({ deposit: 0, installation: 0, material: 2400 });
+      const nodes = [
+        ...(internalParent ? [{ id: 5, mode: 'INTERNAL' }] : []),
+        { id: 6, mode: 'EXTERNAL' }, { id: f.estimate.idUser, mode: 'EXTERNAL' },
+      ];
+      f.estimate.networkBillingPriceT = decimal(2000);
+      f.estimate.dealerNetworkSnapshot = {
+        version: 1, nodes, billingIndex: internalParent ? 1 : 0, billingAccountId: 6, billingTaxRate: '0',
+        payerType: 'ACCOUNT_OWNER', payer: { name: 'Billed dealer', email: 'payer@example.test', phone: null },
+      };
+      f.estimate.user.parentDealerId = 6;
+      f.tx.user = { findUnique: jest.fn(async ({ where }) => ({
+        id: where.id, role: { name: 'dealer' }, parentDealerId: where.id === 7 ? 6 : internalParent && where.id === 6 ? 5 : null,
+      })) };
+      // Simulate Prisma's projection so omitting the saved network cannot silently pass.
+      const findEstimate = f.tx.estimate.findUnique.getMockImplementation();
+      f.tx.estimate.findUnique.mockImplementation(async args => args.select
+        ? Object.fromEntries(Object.keys(args.select).map(key => [key, f.estimate[key]]))
+        : findEstimate(args));
+      return { ...f, controller: new PaymentsController(f.service) };
+    }
+
+    it.each([false, true])('only lets the billed dealer pay the current balance (existing order=%s)', async ordered => {
+      const f = networkFixture();
+      if (ordered) await f.manual(1);
+      const dto = { ...full, expectedBalance: ordered ? 1000 : 2000 };
+      for (const id of [f.estimate.idUser, 99])
+        await expect(f.controller.createCheckoutSession(dto, dealer(id))).rejects.toMatchObject({ status: 404 });
+      await expect(f.controller.createCheckoutSession({ ...dto, expectedBalance: 2400 }, dealer(6))).rejects.toThrow('balance changed');
+      expect(f.createSession).not.toHaveBeenCalled();
+      await f.controller.createCheckoutSession(dto, dealer(6));
+      expect(f.createSession).toHaveBeenCalledTimes(1);
+      const pending = f.estimate.payments.filter(p => p.status === 'PENDING');
+      expect(pending.map(p => p.sequence)).toEqual(ordered ? [2] : [1, 2]);
+      for (const payment of pending) {
+        expect(payment).toMatchObject({ userId: 7, payerEmail: 'payer@example.test' });
+        expect(payment.baseAmount.toFixed(2)).toBe('1000.00');
+      }
+      await (f.service as any).processPaidCheckoutSession(f.tx, {
+        id: 'cs_simulated', payment_status: 'paid', payment_intent: 'pi_cs_simulated',
+        amount_total: ordered ? 103000 : 206000, currency: 'usd',
+      });
+      expect(buildPaymentSchedule(f.estimate)?.balance).toBe('0.00');
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+      expect(f.estimate.order.userId).toBe(7);
+    });
+
+    it.each(['admin', 'internal dealer'])('allows verified full payment by an authorized %s', async role => {
+      const f = networkFixture(role === 'internal dealer');
+      const manual = { ...full, method: PaymentMethod.CHECK, reference: 'NET-42', fundsVerified: true as const };
+      const recorder = role === 'admin' ? { user: { id: 1, role: { name: 'admin' } } } : dealer(5);
+      await expect(f.controller.recordManualPayment(manual, dealer(6))).rejects.toMatchObject({ status: 403 });
+      await f.controller.recordManualPayment(manual, recorder);
+      expect(buildPaymentSchedule(f.estimate)?.balance).toBe('0.00');
+      expect(f.estimate.order.userId).toBe(7);
+      expect(f.estimate.payments.map(p => p.recordedById)).toEqual([recorder.user.id, recorder.user.id]);
+      expect(f.createSession).not.toHaveBeenCalled();
+    });
+
+    it('still requires the customer link for a fully internal network', async () => {
+      const f = fixture({ mode: 'INTERNAL', deposit: 0, installation: 0, material: 2000 });
+      f.estimate.networkBillingPriceT = decimal(2000);
+      f.estimate.dealerNetworkSnapshot = {
+        version: 1, nodes: [{ id: 6, mode: 'INTERNAL' }, { id: 7, mode: 'INTERNAL' }],
+        billingIndex: 2, billingAccountId: 7, payerType: 'CUSTOMER',
+      };
+      const controller = new PaymentsController(f.service);
+      await expect(controller.createCheckoutSession(full, dealer(7))).rejects.toThrow('final customer');
+      expect(f.createSession).not.toHaveBeenCalled();
+      await controller.createPublicCheckoutSession(f.estimate.publicToken, {
+        payFullBalance: true, expectedBalance: 2000, fulfillmentRevision: pickupRevision,
+      });
+      expect(f.createSession).toHaveBeenCalledTimes(1);
+      expect(f.estimate.payments.map(p => p.payerType)).toEqual(['CUSTOMER', 'CUSTOMER']);
+    });
+  });
+
   it('announces one new order and one full payment across both installments, without replaying either notice', async () => {
     const f = fixture({ deposit: 0, installation: 0 });
     await f.service.createCheckoutSessionForEstimate({
