@@ -11,7 +11,7 @@ import {
   estimatePaymentLockSelect, paymentBlockingEstimateExpiry, paymentReceiptCount,
 } from './estimate-lifecycle-policy';
 import { canDeleteEstimateInstallation } from './estimate-deletion-policy';
-import { fulfillmentState } from '@/deliveries/estimate-fulfillment-policy';
+import { canViewEstimateFulfillment, fulfillmentState, reportFulfillmentSummary } from '@/deliveries/estimate-fulfillment-policy';
 import { isUUID } from 'class-validator';
 import { type DealerEarningsSummary, validateSavedEarningsPlan } from '@/common/dealer-earnings';
 import type { NetworkProfitBreakdown } from '@/common/network-profit-breakdown';
@@ -165,6 +165,7 @@ type PieceWithRelations = Piece & {
 
 // incluyo order para que el front sepa si ya fue ordenado
 export type EstimateWithRelations = Estimate & {
+  fulfillmentSummary?: ReturnType<typeof reportFulfillmentSummary>;
   materialPaymentLocked?: boolean;
   networkProfitBreakdown?: NetworkProfitBreakdown | null;
   dealerEarnings?: DealerEarningsSummary | null;
@@ -943,6 +944,7 @@ export class EstimatesService {
   async estimate(
     where: Prisma.EstimateWhereUniqueInput,
     { refreshDraftPlan = true } = {},
+    viewer?: AuthUser,
   ): Promise<EstimateWithRelations | null> {
     const estimate = await this.prisma.estimate.findUnique({
       where,
@@ -950,6 +952,7 @@ export class EstimatesService {
         user: { include: { role: true, parentDealer: { select: networkParentSelect } } },
         status: true,
         order: { include: referralReportOrderInclude },
+        fulfillment: { select: { choice: true, quote: true } },
         materialRevisions: referralReportMaterialRelations.materialRevisions,
         payments: { include: paymentReceiptCount },
         customerCharges: {
@@ -1023,10 +1026,13 @@ export class EstimatesService {
         }
       : null;
 
-    const { customerCharges: _customerCharges, ...estimateResult } = estimate;
+    const { customerCharges: _customerCharges, fulfillment: _fulfillment, ...estimateResult } = estimate;
+    const fulfillmentSummary = viewer && ['admin', 'dealer', 'client'].includes(viewer.role?.name ?? '') &&
+      canViewEstimateFulfillment(estimate, viewer) ? reportFulfillmentSummary(estimate) : null;
 
     return {
       ...(estimateResult as any),
+      ...(fulfillmentSummary && { fulfillmentSummary }),
       ...estimatePaymentState(estimate.payments),
       ...await buildDetailProfitReport(this.prisma, estimate),
       dealerNetwork: networkPresentation(estimate),
@@ -1109,7 +1115,7 @@ export class EstimatesService {
   }
 
   async findOneForUser(id: number, user: AuthUser, options?: { refreshDraftPlan: boolean }) {
-    const estimate = await this.estimate({ id }, options);
+    const estimate = await this.estimate({ id }, options, user);
     if (!estimate)
       throw new NotFoundException(`Estimate with ID #${id} not found.`);
 

@@ -1,6 +1,7 @@
 import Decimal from 'decimal.js';
 import { Prisma } from '@prisma/client';
 import { EstimatesService } from './estimates.service';
+import { EstimateCustomerChargesService } from './estimate-customer-charges.service';
 import { EstimatePieceCalculatorService } from './calculation/estimate-piece-calculator.service';
 
 const admin: any = { id: 1, role: { name: 'admin' } };
@@ -64,7 +65,7 @@ function fixture() {
   const logs = { log: jest.fn() };
   const workflow = { assertEstimateEditAllowed: jest.fn(), refreshUnpaidDealerMeasurements: jest.fn(), refreshAfterEstimateChange: jest.fn() };
   const service = new EstimatesService(tx, logs as any, {} as any, {} as any, calculator,
-    {} as any, workflow as any, {} as any, { eligible: jest.fn(async () => []) } as any, {} as any);
+    {} as any, workflow as any, new EstimateCustomerChargesService(tx), { eligible: jest.fn(async () => []) } as any, {} as any);
   return { service, tx, estimate: () => estimate, activePlan, calculate, logs };
 }
 
@@ -79,6 +80,23 @@ describe('Saved estimates when their owner changes role or dealer mode', () => {
     expect(JSON.stringify(f.estimate())).toBe(original);
     expect(f.tx.estimate.updateMany).not.toHaveBeenCalled();
     expect(f.tx.estimate.update).not.toHaveBeenCalled();
+  });
+
+  it('only exposes the saved fulfillment summary to authorized viewers of the estimate', async () => {
+    const f = fixture();
+    f.tx.branding = { findFirst: jest.fn().mockResolvedValue(null) };
+    Object.assign(f.estimate(), { pieces: [], paymentPlanSnapshot: null, customerCharges: [],
+      fulfillment: { choice: 'PICKUP', quote: null, revision: 'private' } });
+    const load = (user: typeof dealer) => f.service.findOneForUser(1, user, { refreshDraftPlan: false });
+    for (const viewer of [dealer, admin]) {
+      const result = await load(viewer);
+      expect(result.fulfillmentSummary).toEqual({ choice: 'PICKUP', deliveryTotal: null });
+      expect(result).not.toHaveProperty('fulfillment');
+    }
+    const operator = await load({ id: 2, role: { name: 'operator' } });
+    expect(operator).not.toHaveProperty('fulfillmentSummary');
+    expect(operator).not.toHaveProperty('fulfillment');
+    await expect(load({ id: 45, role: { name: 'client' } })).rejects.toThrow('not found');
   });
 
   it('does not synchronize or write terms when the dealer opens one estimate', async () => {

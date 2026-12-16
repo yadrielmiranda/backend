@@ -688,16 +688,21 @@ export class EstimatePdfHtmlBuilder {
     ));
     const dealerServiceProfit = network && viewerId !== estimate.idUser && reportKind !== 'admin' ? 0 : roundMoney(customerServiceCharges - internalCharges);
     const dealerProjectProfit = roundMoney(dealerMaterialProfit + dealerServiceProfit);
+    // The accepted delivery price is a separate future charge, outside materials and earnings.
+    const fulfillment = estimate.order ? null : estimate.fulfillmentSummary;
+    const hasInstallation = Boolean(installationSummary ||
+      (estimate.installationJob && estimate.installationJob.status !== 'CANCELED'));
+    const deliveryTotal = fulfillment?.choice === 'DELIVERY' && !hasInstallation
+      ? Math.max(0, roundMoney(numberValue(fulfillment.deliveryTotal)))
+      : 0;
+    const includesDelivery = deliveryTotal > 0;
     const internalProjectTotal = roundMoney(
-      internalMaterial.total + internalCharges,
+      internalMaterial.total + internalCharges + deliveryTotal,
     );
     const customerProjectTotal = roundMoney(
-      customerMaterial.total + customerServiceCharges,
+      customerMaterial.total + customerServiceCharges + deliveryTotal,
     );
-    const selectedProjectTotal = roundMoney(
-      selectedMaterial.total +
-        (customerFacing ? customerServiceCharges : internalCharges),
-    );
+    const selectedProjectTotal = customerFacing ? customerProjectTotal : internalProjectTotal;
     const cityFeePending = Boolean(
       installationSummary?.permitIncluded &&
         installationSummary.cityFee == null,
@@ -1057,7 +1062,17 @@ export class EstimatePdfHtmlBuilder {
         </div>`;
     })();
 
-    const notices = `
+    const fulfillmentRow = includesDelivery && !projectTotalOnly
+      ? summaryRow(t('Standard delivery'), formatMoney(deliveryTotal))
+      : fulfillment?.choice === 'PICKUP' && !hasInstallation
+        ? summaryRow(t('Warehouse pickup'), t('No delivery charge'))
+        : '';
+    const fulfillmentNotice = includesDelivery
+      ? t('Delivery will be charged separately when the order is ready for delivery.')
+      : fulfillment?.choice === 'INSTALLATION' && hasInstallation
+        ? t('Delivery included with installation')
+        : '';
+    const notices = `${fulfillmentNotice ? `<p class="notice">${fulfillmentNotice}</p>` : ''}
       ${!customerCharges && installationAmountPending ? `<p class="notice warning">${t('Installation amount is pending.')}</p>` : ''}
       ${(!customerCharges || comparisonView) && cityFeePending ? `<p class="notice warning">${t('Final total is pending the City Fee.')}</p>` : ''}
       ${!customerCharges && preliminaryInstallation && !installationAmountPending ? `<p class="notice">${t('Installation is proposed and is not yet confirmed.')}</p>` : ''}
@@ -1068,20 +1083,26 @@ export class EstimatePdfHtmlBuilder {
     const costAccount = projectCostColumn && !projectCostColumn.isYourCost
       ? projectCostColumn.name || t(materialLevelLabels[projectCostColumn.level])
       : fallbackOwner?.username || (fallbackOwner && t(materialLevelLabels[fallbackOwner.level]));
-    const projectCostLabel = costAccount ? `${t('Project cost')} · ${costAccount}` : t('Your Project Cost');
+    const projectCostLabel = costAccount
+      ? `${t(includesDelivery ? 'Project Cost Including Delivery' : 'Project cost')} · ${costAccount}`
+      : t(includesDelivery ? 'Your Project Cost Including Delivery' : 'Your Project Cost');
     const projectCostValue = projectCostColumn
-      ? projectCostColumn.total == null ? t('Pending') : formatMoney(roundMoney(Number(projectCostColumn.total) + internalCharges))
+      ? projectCostColumn.total == null ? t('Pending') : formatMoney(roundMoney(Number(projectCostColumn.total) + internalCharges + deliveryTotal))
       : formatMoney(internalProjectTotal);
+    const customerTotalLabel = t(includesDelivery ? 'Customer Project Total Including Delivery' : 'Customer Project Total');
+    const projectTotalLabel = incompleteTotal
+      ? t(includesDelivery ? 'Current Project Total Including Delivery' : 'Current Project Total')
+      : t(includesDelivery ? 'Project Total Including Delivery' : 'Project Total');
     const projectTotalHtml = comparisonView
       ? `
         <div class="project-total keep-together">
-          ${summaryRow(t('Customer Project Total'), formatMoney(customerProjectTotal), { strong: true })}
+          ${fulfillmentRow}${summaryRow(customerTotalLabel, formatMoney(customerProjectTotal), { strong: true })}
           ${summaryRow(projectCostLabel, projectCostValue, { strong: true })}
           ${notices}
         </div>`
       : `
         <div class="project-total project-total-success keep-together">
-          ${summaryRow(incompleteTotal ? t('Current Project Total') : t('Project Total'), formatMoney(selectedProjectTotal), { strong: true })}
+          ${fulfillmentRow}${summaryRow(projectTotalLabel, formatMoney(selectedProjectTotal), { strong: true })}
           ${notices}
         </div>`;
     const earningsAmount = (earnings: { amount: string | null; status: string }) =>
@@ -1230,11 +1251,12 @@ export class EstimatePdfHtmlBuilder {
           (serviceDiscount ? summaryRow(t('Included installation & services discount'), '−' + formatMoney(serviceDiscount)) : '');
       return `<div class="card keep-together"><div class="card-body">${rows}</div></div>`;
     })();
-    const schedule = canViewNetworkBilling ? (estimate as any).paymentSchedule : null;
+    const schedule = canViewNetworkBilling && !(projectTotalOnly && includesDelivery) ? estimate.paymentSchedule : null;
     const scheduleHtml = schedule && !(customerFacing && isExternalDealerEstimate(estimate))
       ? `<section class="card keep-together" style="margin-top:16px"><div class="card-title">${t('Payment Schedule')}</div><div class="card-body">
           ${schedule.provisional ? `<p class="notice warning">${escapeHtml(paymentScheduleNotice(locale, schedule.provisionalMessage ?? 'Amounts are preliminary until the included charges are finalized.'))}</p>` : ''}
           ${schedule.rows.map((row: any) => `<div style="padding:7px 0;border-bottom:1px solid #e2e8f0">${summaryRow(paymentRowTitle(locale, row), formatMoney(row.amount))}<small>${escapeHtml(paymentRowDescription(locale, row))}</small></div>`).join('')}
+          ${includesDelivery && schedule.total != null ? summaryRow(t('Payment Plan Total'), formatMoney(numberValue(schedule.total)), { strong: true }) : ''}
           ${schedule.installationCanceled ? '' : `<p style="font-size:10px;margin-top:10px">${t('The installation deposit and any permit fee paid in advance are credited toward the first order installment. Remaining credit carries forward and is counted once. Delivery and separate extra charges are excluded.')}</p>`}
         </div></section>` : '';
     const projectSummaryHtml = projectTotalOnly

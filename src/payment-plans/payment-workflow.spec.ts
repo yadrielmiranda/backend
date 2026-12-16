@@ -21,6 +21,7 @@ import { CreatePublicCheckoutSessionDto } from '@/payments/dto/create-public-che
 import { CreateCheckoutSessionDto } from '@/payments/dto/create-checkout-session.dto';
 import { RecordManualPaymentDto } from '@/payments/dto/record-manual-payment.dto';
 import { DeliveriesService } from '@/deliveries/deliveries.service';
+import { fulfillmentState, publicFulfillment, reportFulfillmentSummary } from '@/deliveries/estimate-fulfillment-policy';
 import { EstimatesService } from '@/estimates/estimates.service';
 import { MaterialRevisionsService } from '@/estimates/material-revisions/material-revisions.service';
 
@@ -280,6 +281,60 @@ describe('First payment fulfillment through the payment controller', () => {
   const first = { estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1 };
   const admin = { user: { id: 1, role: { name: 'admin' } } } as any;
   const manual = { ...first, reference: 'FIRST-1', method: PaymentMethod.CASH, fundsVerified: true as const };
+
+  it('shows the accepted delivery separately after a partial payment until the order takes over', async () => {
+    const f = fixture({ mode: 'INTERNAL', material: 1000, threshold: 1000, installation: 0, deposit: 0 });
+    f.estimate.fulfillment = structuredClone(delivery);
+    f.estimate.publicToken = 'v2_customer-link';
+    const controller = new PaymentsController(f.service);
+    const context = () => controller.getPublicPaymentContext(f.estimate.publicToken);
+    const pay = (customAmount: number, expectedBalance: number, fulfillmentRevision?: string) =>
+      controller.recordManualPayment({
+        estimateId: 1, type: PaymentType.INSTALLMENT, method: PaymentMethod.CASH, reference: 'PARTIAL-' + customAmount,
+        fundsVerified: true, customAmount, expectedBalance, fulfillmentRevision,
+      }, admin);
+    const summary = { choice: 'DELIVERY', deliveryTotal: '130.00' };
+    expect(reportFulfillmentSummary(f.estimate)).toEqual(summary);
+    await expect(context()).resolves.toMatchObject({
+      fulfillment: { ...summary, revision: delivery.revision }, payment: { baseAmount: '1000.00' },
+    });
+    await pay(100, 1000, delivery.revision);
+    expect(f.estimate.order).toBeNull();
+    expect(fulfillmentState(f.estimate)).toMatchObject({ eligible: false, choice: null, revision: null });
+    expect(reportFulfillmentSummary(f.estimate)).toEqual(summary);
+    const after = await context();
+    expect(after).toMatchObject({
+      fulfillmentRequired: false, payment: { baseAmount: '900.00' },
+      schedule: { total: '1000.00', paid: '100.00', balance: '900.00', fullBalance: { amount: '900.00' } },
+    });
+    expect(after).toHaveProperty('fulfillment', { ...summary, revision: null });
+    expect(JSON.stringify(after)).not.toContain(destination.street);
+    expect(JSON.stringify(after)).not.toContain(delivery.revision);
+    await pay(900, 900);
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(f.estimate.order.estimateFulfillment.connect.revision).toBe(delivery.revision);
+    expect(reportFulfillmentSummary(f.estimate)).toBeNull();
+    await expect(context()).resolves.not.toHaveProperty('fulfillment');
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ total: '1000.00', balance: '0.00' });
+    expect(f.estimate.payments.map(p => p.type)).toEqual(['INSTALLMENT']);
+  });
+
+  it('reports only persisted choices and never adds an invalid, canceled or included delivery', () => {
+    const paid = { payments: [{ status: 'PAID' }] };
+    const installationJob = { status: 'REQUESTED' };
+    expect(reportFulfillmentSummary({ installationJob })).toBeNull();
+    expect(publicFulfillment(paid, 'customer-link')).toEqual({});
+    expect(reportFulfillmentSummary({ fulfillment: { choice: 'DELIVERY', quote: null } })).toBeNull();
+    expect(reportFulfillmentSummary({ fulfillment: { choice: 'DELIVERY', quote: { pricing: { total: '99.00' } } } })).toBeNull();
+    const installation = { choice: 'INSTALLATION' as const, quote: null };
+    expect(reportFulfillmentSummary({ installationJob, fulfillment: installation }))
+      .toEqual({ choice: 'INSTALLATION', deliveryTotal: null });
+    expect(reportFulfillmentSummary({ installationJob, fulfillment: { choice: 'DELIVERY', quote: delivery.quote } }))
+      .toEqual({ choice: 'INSTALLATION', deliveryTotal: null });
+    expect(reportFulfillmentSummary({ installationJob: { status: 'CANCELED' }, fulfillment: installation })).toBeNull();
+    expect(reportFulfillmentSummary({ fulfillment: { choice: 'PICKUP', quote: null } }))
+      .toEqual({ choice: 'PICKUP', deliveryTotal: null });
+  });
 
   it.each([false, true])('keeps the same principal and fees, resumes and processes a single order (public=%s)', async internal => {
     const f = fixture({ deposit: 0, installation: 0, mode: internal ? 'INTERNAL' : 'EXTERNAL' });

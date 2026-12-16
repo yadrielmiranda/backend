@@ -24,6 +24,23 @@ export function canViewEstimateFulfillment(estimate: { idUser: number; dealerNet
     Boolean(networkSnapshot(estimate)?.nodes.some(node => node.id === actor.id && node.mode === 'INTERNAL'));
 }
 
+// A partial payment locks the choice, but the accepted price still belongs on the estimate.
+// Once linked to an order, the same row can change with operational delivery decisions.
+export function reportFulfillmentSummary(estimate: {
+  order?: unknown;
+  installationJob?: { status: string } | null;
+  fulfillment?: Pick<EstimateFulfillment, 'choice' | 'quote'> | null;
+}): { choice: EstimateFulfillment['choice']; deliveryTotal: string | null } | null {
+  const selection = estimate.fulfillment;
+  if (estimate.order || !selection) return null;
+  if (estimate.installationJob && estimate.installationJob.status !== 'CANCELED')
+    return { choice: 'INSTALLATION', deliveryTotal: null };
+  if (selection.choice === 'PICKUP') return { choice: 'PICKUP', deliveryTotal: null };
+  if (selection.choice !== 'DELIVERY') return null;
+  const quote = acceptedStandardQuote(selection.quote);
+  return quote ? { choice: 'DELIVERY', deliveryTotal: quote.pricing.total } : null;
+}
+
 export function fulfillmentState(estimate: FulfillmentEstimate) {
   const eligible = !estimate.order && !hasEstimatePaymentHistory(estimate.payments);
   const locked = eligible && estimate.payments.some(p => p.status === 'PENDING' && p.stripeSessionId);
@@ -46,7 +63,10 @@ const legacyLink = (token?: string) => Boolean(token && !/^(?:total_)?v2_/i.test
 
 export function publicFulfillment(estimate: FulfillmentEstimate, token: string) {
   const state = fulfillmentState(estimate);
-  if (!state.eligible) return {};
+  if (!state.eligible) {
+    const summary = reportFulfillmentSummary(estimate);
+    return summary ? { fulfillmentRequired: false, fulfillment: { ...summary, revision: null } } : {};
+  }
   return {
     fulfillmentRequired: !state.choice && !state.locked && !legacyLink(token),
     fulfillment: state.choice ? { choice: state.choice, deliveryTotal: state.pricing?.total ?? null,

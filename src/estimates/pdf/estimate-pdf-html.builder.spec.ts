@@ -231,6 +231,83 @@ describe('solid garage design output in PDFs', () => {
   });
 });
 
+describe('Estimate PDF fulfillment totals', () => {
+  const delivery = { choice: 'DELIVERY', deliveryTotal: '100.25' } as const;
+  const text = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+  it.each(['dealer_internal', 'admin'] as const)('includes delivery once in both %s totals, outside tax, earnings and installments', view => {
+    const estimate = Object.assign(estimateFixture(false), {
+      paymentSchedule: { total: '243.72', rows: [{ title: 'Place order · 50% material', amount: '121.86', description: 'First payment' }] },
+    });
+    const html = EstimatePdfHtmlBuilder.build({ ...estimate, fulfillmentSummary: delivery }, view);
+    const report = text(html);
+    expect(report).toContain('Standard delivery $100.25');
+    expect(report.match(/\$100\.25/g)).toHaveLength(1);
+    expect(report).toContain('Customer Project Total Including Delivery $380.54');
+    expect(report).toContain('Your Project Cost Including Delivery $343.97');
+    expect(report).toContain('$15.94');
+    expect(report).toContain('$18.34');
+    expect(report).toContain('$121.86');
+    expect(report).toContain('Payment Plan Total $243.72');
+    const earnings = (body: string) => body.match(/<section class="dealer-profit[\s\S]*?<\/section>/)?.[0];
+    expect(earnings(html)).toBeDefined();
+    expect(earnings(html)).toBe(earnings(EstimatePdfHtmlBuilder.build(estimate, view)));
+  });
+
+  it.each(['en', 'es'] as const)('keeps the separate charge private in the customer total-only PDF (%s)', locale => {
+    const es = locale === 'es';
+    const estimate = Object.assign(estimateFixture(false), {
+      dealerModeSnapshot: 'INTERNAL', fulfillmentSummary: delivery,
+      paymentSchedule: { total: '280.29', rows: [{ title: 'Place order', amount: '280.29', description: 'First payment' }] },
+    });
+    const render = (view: 'dealer_public' | 'dealer_public_total' | 'client') =>
+      text(EstimatePdfHtmlBuilder.build(estimate, view, {}, undefined, undefined, false, locale));
+    const label = es ? 'Total del proyecto con entrega' : 'Project Total Including Delivery';
+    const row = es ? 'Entrega estándar' : 'Standard delivery';
+    const note = es ? 'La entrega se cobrará por separado cuando la orden esté lista para entrega.'
+      : 'Delivery will be charged separately when the order is ready for delivery.';
+    const detailed = render('dealer_public');
+    const totalOnly = render('dealer_public_total');
+    for (const report of [detailed, totalOnly]) {
+      expect(report).toContain(label + ' $380.54');
+      expect(report).toContain(note);
+      expect(report).not.toContain('$343.97');
+    }
+    expect(detailed).toContain(row + ' $100.25');
+    expect(detailed).toContain((es ? 'Total del plan de pagos' : 'Payment Plan Total') + ' $280.29');
+    expect(totalOnly).not.toContain(es ? 'Plan de pagos' : 'Payment Schedule');
+    expect(totalOnly).not.toContain(row);
+    expect(totalOnly).not.toMatch(/\$100\.25|\$280\.29|\$261\.95|\$18\.34/);
+    estimate.user.role.name = 'client';
+    expect(render('client')).toContain(label + ' $343.97');
+  });
+
+  it.each(['en', 'es'] as const)('identifies pickup and included installation delivery without adding a fee (%s)', locale => {
+    const es = locale === 'es';
+    const render = (choice: 'PICKUP' | 'INSTALLATION') => text(EstimatePdfHtmlBuilder.build({
+      ...estimateFixture(choice === 'INSTALLATION'), fulfillmentSummary: { choice, deliveryTotal: null },
+    }, 'dealer_public', {}, undefined, undefined, false, locale));
+    const pickup = render('PICKUP');
+    expect(pickup).toContain(es ? 'Recogida en almacén Sin cargo de entrega' : 'Warehouse pickup No delivery charge');
+    expect(pickup).toContain('$280.29');
+    const installation = render('INSTALLATION');
+    expect(installation).toContain(es ? 'Entrega incluida con la instalación' : 'Delivery included with installation');
+    expect(installation).toContain('$1,805.29');
+  });
+
+  it('keeps legacy totals for orders, active installations and absent or invalid prices', () => {
+    const render = (estimate: EstimateWithRelations) => EstimatePdfHtmlBuilder.build(estimate, 'dealer_public');
+    const legacy = estimateFixture(false);
+    for (const estimate of [estimateFixture(), Object.assign(estimateFixture(false), { order: { id: 1 } }),
+      Object.assign(estimateFixture(false), { installationJob: { id: 1, status: 'REQUESTED' } })]) {
+      expect(render({ ...estimate, fulfillmentSummary: delivery })).toBe(render(estimate));
+    }
+    for (const deliveryTotal of [null, '0.00', '-100.00', 'invalid']) {
+      expect(render({ ...legacy, fulfillmentSummary: { ...delivery, deliveryTotal } })).toBe(render(legacy));
+    }
+  });
+});
+
 describe('EstimatePdfHtmlBuilder', () => {
   it.each(['en', 'es'] as const)('omits the deposit credit note only for a canceled installation (%s)', locale => {
     const schedule = { installationCanceled: false, rows: [{

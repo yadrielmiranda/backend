@@ -114,6 +114,21 @@ describe('Administrative PDF participant profit breakdown', () => {
     expect(totals).toContain(id === 3 ? 'Your Project Cost $1,605.00' : 'Project cost · Owner distributor $1,605.00');
   });
 
+  it.each(['en', 'es'] as const)('includes delivery in the named account project cost but leaves each material column intact (%s)', locale => {
+    const estimate = materialEstimate();
+    estimate.order = null;
+    const render = () => EstimatePdfHtmlBuilder.build(estimate, 'dealer_internal', {}, 2, 'dealer', false, locale, 1);
+    const before = materialRows(render());
+    estimate.fulfillmentSummary = { choice: 'DELIVERY', deliveryTotal: '100.00' };
+    const html = render();
+    expect(materialRows(html)).toEqual(before);
+    const totals = plainText(html);
+    const cost = locale === 'es' ? 'Costo del proyecto con entrega' : 'Project Cost Including Delivery';
+    const customer = locale === 'es' ? 'Total del proyecto para el cliente con entrega' : 'Customer Project Total Including Delivery';
+    expect(totals).toContain(cost + ' · Owner distributor $1,705.00');
+    expect(totals).toContain(customer + ' $1,919.00');
+  });
+
   it('localizes the private price table and distinguishes an unknown past tax rate from zero', () => {
     const estimate = materialEstimate();
     const network = estimate.dealerNetworkSnapshot as unknown as NetworkSnapshot;

@@ -1,4 +1,5 @@
 import { EstimatePublicShareService } from './estimate-public-share.service';
+import { buildPublicEstimateData } from './public-estimate-data';
 import { EstimateCustomerChargesService } from '../estimate-customer-charges.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 
@@ -168,6 +169,47 @@ function buildService(estimate = sharedEstimateFixture()) {
 }
 
 describe('EstimatePublicShareService customer pricing modes', () => {
+  it.each(['INTERNAL', 'EXTERNAL'])('keeps accepted delivery separate from %s material prices and agreement snapshots', async mode => {
+    const estimate = sharedEstimateFixture();
+    const address = { street: 'Private delivery street', city: 'Miami', state: 'FL', postalCode: '33175' };
+    Object.assign(estimate, {
+      dealerModeSnapshot: mode, installationJob: null, payments: [{ status: 'PAID', baseAmount: '100.00' }],
+      paymentPlanSnapshot: { version: 1, planId: 1, name: 'Order', definition: {
+        withInstallation: [{ milestone: 'ORDER', basis: 'PROJECT', percent: 100 }],
+        withoutInstallation: [{ milestone: 'ORDER', basis: 'MATERIAL', percent: 100 }],
+      } },
+      fulfillment: { choice: 'DELIVERY', quote: {
+        origin: address, destination: address, revision: 3, distanceMeters: 4000, routeProvider: 'test',
+        maxDeliveryMiles: '50', pricing: { basePrice: '100.25', includedMiles: '5', additionalMiles: '0',
+          additionalMilePrice: '2', additionalMileageCharge: '0', roadMiles: '2.49', total: '100.25' },
+      } },
+    });
+    estimate.user.dealerMode = mode;
+    const { service } = buildService(estimate);
+    const detailed = await service.findPublicEstimateByToken('detailed-token');
+    expect(detailed.fulfillmentSummary).toEqual({ choice: 'DELIVERY', deliveryTotal: '100.25' });
+    expect(detailed.customerTotalPayable).toBe('280.29');
+    expect(detailed.customerTaxAmount).toBe('18.34');
+    if (mode === 'INTERNAL') expect(detailed.paymentSchedule?.total).toBe('280.29');
+    const total = await service.findPublicEstimateByToken('total-token');
+    expect(total.publicProjectTotal).toBe(380.54);
+    expect(total.fulfillmentSummary).toEqual({ choice: 'DELIVERY', deliveryTotal: null });
+    expect(total).not.toHaveProperty('paymentSchedule');
+    expect(total).not.toHaveProperty('paymentPlanTerms');
+    expect(JSON.stringify(total)).not.toMatch(/100\.25|280\.29/);
+    for (const result of [total, detailed]) {
+      expect(result).not.toHaveProperty('fulfillment');
+      expect(JSON.stringify(result)).not.toContain(address.street);
+    }
+    const snapshot = buildPublicEstimateData(estimate, null, [], 'total');
+    expect(snapshot.publicProjectTotal).toBe(280.29);
+    expect(snapshot).not.toHaveProperty('fulfillmentSummary');
+    Object.assign(estimate, { order: { id: 1 } });
+    const converted = await service.findPublicEstimateByToken('total-token');
+    expect(converted.publicProjectTotal).toBe(280.29);
+    expect(converted).not.toHaveProperty('fulfillmentSummary');
+  });
+
   it.each(['detailed-token', 'total-token'])('exposes only owner display contacts for unbranded external link %s', async (token) => {
     const estimate = sharedEstimateFixture();
     Object.assign(estimate.user, {

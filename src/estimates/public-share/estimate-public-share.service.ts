@@ -1,4 +1,5 @@
 import { buildPublicEstimateData } from './public-estimate-data';
+import { reportFulfillmentSummary } from '@/deliveries/estimate-fulfillment-policy';
 import { withCurrentPaymentPlan } from '@/payment-plans/payment-schedule';
 import { canShareEstimate } from './estimate-share-access';
 import {
@@ -6,7 +7,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { BrandingType } from '@prisma/client';
+import { BrandingType, Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 
 import { PrismaService } from '@/prisma/prisma.service';
@@ -158,6 +159,7 @@ export class EstimatePublicShareService {
       include: {
         payments: true,
         order: { select: { id: true } },
+        fulfillment: { select: { choice: true, quote: true } },
         user: {
           include: {
             role: true,
@@ -214,8 +216,20 @@ export class EstimatePublicShareService {
       attachEstimatePieceDiagramMetadata(this.prisma, estimate.pieces),
       withCurrentPaymentPlan(this.prisma, estimate),
     ]);
+    // Only live links include the accepted delivery. Signed snapshots use the original report.
+    const report = buildPublicEstimateData(currentEstimate, branding, pieces, pricingMode);
+    const summary = reportFulfillmentSummary(currentEstimate);
+    if (report.publicProjectTotal != null && summary?.deliveryTotal != null) {
+      report.publicProjectTotal = new Prisma.Decimal(report.publicProjectTotal)
+        .plus(summary.deliveryTotal).toDecimalPlaces(2).toNumber();
+      // A material-only schedule would reveal the separate fee by subtraction.
+      delete report.paymentSchedule;
+      delete report.paymentPlanTerms;
+    }
     return {
-      ...buildPublicEstimateData(currentEstimate, branding, pieces, pricingMode),
+      ...report,
+      ...(summary && { fulfillmentSummary: pricingMode === 'total'
+        ? { choice: summary.choice, deliveryTotal: null } : summary }),
       externalDealerPresentation: buildExternalDealerPresentation(currentEstimate, branding),
     };
   }
