@@ -106,9 +106,6 @@ export async function assertWarehouseRelease(
       'Delivery payment must be covered before releasing parts.',
     );
   return {
-    fulfillmentMethod: order.fulfillmentMethod,
-    installationDeliveryCovered: order.deliveries.every((delivery) =>
-      delivery.type !== 'INSTALLATION_OVERRIDE' || delivery.status === 'CANCELED' || paymentIsCovered(delivery.payment)),
     installation: ['INSTALLATION_DELIVERY', 'COMPANY_DELIVERY'].includes(order.fulfillmentMethod)
       ? installationDestination(installation) : null,
   };

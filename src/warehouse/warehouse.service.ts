@@ -9,7 +9,6 @@ import { Prisma, WarehouseMovementType, WarehouseCustomerDelivery, WarehouseCust
 import { createHash } from 'crypto';
 import { PrismaService } from '@/prisma/prisma.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
-import { assertScheduleMilestone } from '@/payment-plans/payment-schedule';
 import {
   barcodeLine,
   PANEL_LABEL_SERIES,
@@ -2749,12 +2748,8 @@ export class WarehouseService {
       // without an installation address. Internal orders retain their payment
       // and release requirements; supplied destination data is never trusted.
       if (estimateId !== undefined) {
-        const release = await assertWarehouseRelease(tx, estimateId);
-        if (release.fulfillmentMethod === 'INSTALLATION_DELIVERY') {
-          await assertScheduleMilestone(tx, estimateId, 'INSTALL');
-          if (!release.installationDeliveryCovered)
-            throw new BadRequestException('The delivery charge must be paid before delivering parts to the installation.');
-        }
+        // Like a warehouse release, this moves parts without starting the installation.
+        await assertWarehouseRelease(tx, estimateId);
         // Re-read after assertWarehouseRelease locks the estimate so the saved
         // destination comes from the same protected state as its release checks.
         const current = await this.load(tx, items[0].lineNumber);

@@ -162,18 +162,17 @@ describe('physical delivery to installation', () => {
     assert.deepEqual(f.snapshot(), before); f.invariant();
   });
 
-  it('keeps internal release and installation payment requirements when no destination is supplied', async () => {
+  it('still requires material release when no destination is supplied', async () => {
     const f = fixture(); await f.collect();
     (f.job as any).installationAddress = null;
     const dto = { ...request(), items: [f.item()] }, before = f.snapshot();
     f.db.releaseCovered = false;
     await assert.rejects(f.service.deliverToInstallation(dto, admin), /Release installment/);
-    f.db.releaseCovered = true; f.db.installationCovered = false;
-    await assert.rejects(f.service.deliverToInstallation(dto, admin), /Installation installment/);
-    f.db.installationCovered = true;
-    (f.order.deliveries as any[]).push({ type: 'INSTALLATION_OVERRIDE', status: 'PENDING_PAYMENT', payment: { status: 'PENDING' } });
-    await assert.rejects(f.service.deliverToInstallation(dto, admin), /delivery charge/);
     assert.deepEqual(f.snapshot(), before);
+    f.db.releaseCovered = true; f.db.installationCovered = false;
+    const result = await f.service.deliverToInstallation(dto, admin);
+    assert.deepEqual(result.installation, { id: f.job.id, address: '' });
+    assert.equal(f.stock().released, 1);
   });
 
   it('combines direct delivery and warehouse release without deducting the same quantity twice', async () => {
@@ -209,24 +208,44 @@ describe('physical delivery to installation', () => {
     const f = fixture(); await f.collect();
     f.db.installationCovered = false;
     f.order.fulfillmentMethod = 'COMPANY_DELIVERY';
+    const delivery = { type: 'PRE_DELIVERY', status: 'PAYMENT_DUE', payment: { status: 'PENDING' } };
+    Object.assign(f.order, { deliveries: [delivery] });
+    const before = f.snapshot();
     await assert.rejects(f.service.deliverToInstallation(f.dto(), tech), /Delivery payment/);
-    (f.order.deliveries as any[]).push({ status: 'SCHEDULED', payment: { status: 'PAID' } });
+    assert.deepEqual(f.snapshot(), before);
+    delivery.status = 'SCHEDULED';
+    delivery.payment.status = 'PAID';
     const result = await f.service.deliverToInstallation(f.dto(), tech);
     assert.equal(result.installation?.id, 71);
     assert.equal(f.order.status.name, 'Preparing for pickup'); f.invariant();
   });
 
-  it('requires the pre-installation installments and any installation delivery charge', async () => {
-    const f = fixture(); await f.collect(); f.db.installationCovered = false;
-    const before = f.snapshot();
-    await assert.rejects(f.service.deliverToInstallation(f.dto(), tech), /Installation installment/);
-    f.db.installationCovered = true;
-    const payment = { status: 'PENDING' };
-    (f.order.deliveries as any[]).push({ type: 'INSTALLATION_OVERRIDE', status: 'PENDING_PAYMENT', payment });
-    await assert.rejects(f.service.deliverToInstallation(f.dto(), tech), /delivery charge/);
-    assert.deepEqual(f.snapshot(), before);
-    payment.status = 'PAID';
-    await f.service.deliverToInstallation(f.dto(), tech); assert.equal(f.stock().released, 1);
+  it.each([
+    { installationPaid: false, overrideDue: false },
+    { installationPaid: true, overrideDue: true },
+    { installationPaid: false, overrideDue: true },
+  ])('applies the same release rules from truck and warehouse (installationPaid: $installationPaid, overrideDue: $overrideDue)', async ({ installationPaid, overrideDue }) => {
+    const f = fixture();
+    f.db.installationCovered = installationPaid;
+    if (!installationPaid) f.job.status = 'INSTALLATION_PAYMENT_PENDING';
+    if (overrideDue) Object.assign(f.order, {
+      deliveries: [{ type: 'INSTALLATION_OVERRIDE', status: 'PAYMENT_DUE', total: '120.00', payment: null }],
+    });
+    await f.collect(2);
+    await f.service.receive({ ...request(), storeId: 1, items: [f.item()] }, tech);
+    const commercialBefore = structuredClone(f.order);
+    await f.service.technicianRelease({ ...request(), storeId: 1, items: [f.item()] }, tech);
+    assert.equal(f.stock().released, 1);
+    assert.equal(f.stock().inTransit, 1);
+
+    const result = await f.service.deliverToInstallation(f.dto(), tech);
+    assert.deepEqual(result.installation, { id: f.job.id, address });
+    assert.equal(f.stock().inTransit, 0);
+    assert.equal(f.stock().onHand, 0);
+    assert.equal(f.stock().released, 2);
+    assert.deepEqual(f.movements.map(m => m.type), ['COLLECT', 'COLLECT', 'RECEIVE', 'RELEASE', 'INSTALLATION_DELIVERY']);
+    assert.deepEqual(structuredClone(f.order), commercialBefore);
+    f.invariant();
   });
 
   it('replays a lost response once, including reordered items and a later address change', async () => {
