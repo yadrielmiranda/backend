@@ -14,6 +14,20 @@ export type AccountedPayment = {
 
 export const decimalAmount = (value: Money) =>
   new Decimal(value == null ? 0 : String(value));
+
+export const isZeroConfirmation = (payment: AccountedPayment) =>
+  payment.status === 'PAID' && payment.baseAmount != null && decimalAmount(payment.baseAmount).isZero() &&
+  decimalAmount(payment.netPaidBaseAmount).isZero() && decimalAmount(payment.originalBaseAmount).isZero() &&
+  decimalAmount(payment.refundedAmount).isZero() && decimalAmount(payment.refundCreditAmount).isZero() &&
+  !payment.refundReviewPending;
+
+// La confirmación por $0 cubierta por el depósito pudo no generar recibo.
+export const canCollectInstallmentBalance = (payment: AccountedPayment, installationCanceled: boolean) =>
+  payment.status === 'PAID' && !payment.refundReviewPending && (
+    (payment.netPaidBaseAmount != null && payment.originalBaseAmount != null) ||
+    (installationCanceled && isZeroConfirmation(payment))
+  );
+
 export const paidPrincipal = (payment: AccountedPayment) =>
   payment.netPaidBaseAmount != null
     ? Decimal.max(0, decimalAmount(payment.netPaidBaseAmount))

@@ -7,6 +7,7 @@ import { scheduleAmounts } from '@/payment-plans/payment-schedule';
 export function legacyMaterialRevisionPlan(estimate: any, at = new Date()): PlanSnapshot {
   const hasInstallation = Boolean(estimate.installationJob && estimate.installationJob.status !== 'CANCELED');
   const snapshot: PlanSnapshot = { version: 1, planId: null, name: 'Original payment terms', definition: defaultPlan };
+  if (estimate.installationJob?.status === 'CANCELED') snapshot.installationCanceled = true;
   const amounts = scheduleAmounts(estimate);
   const rows = planRows(snapshot, amounts, hasInstallation);
   snapshot.locked = { amounts, rows, at: at.toISOString() };

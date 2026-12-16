@@ -47,6 +47,25 @@ function database(estimate = fixture(), threshold = '700.00') {
 }
 
 describe('Current material-only terms in public links and contracts', () => {
+  it.each(['detailed', 'total'] as const)('shows one full material installment after cancellation in the %s agreement and link', async mode => {
+    const estimate = fixture();
+    estimate.installationJob = { status: 'CANCELED', quotes: [], permit: null };
+    estimate.payments = [{ type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250.00' }];
+    const before = JSON.stringify(estimate);
+    const db = database(estimate, '1000.00');
+    const service = new EstimatePublicShareService(db, {} as any, {} as any);
+    const result = await service.findPublicEstimateByToken(mode + '-token');
+    const agreement = await loadAgreementContent(db, estimate.id, mode, true);
+    for (const schedule of [result.paymentSchedule, agreement?.snapshot.paymentSchedule]) {
+      expect(schedule).toMatchObject({ installationCanceled: true, total: '400.00', paid: '0.00', balance: '400.00',
+        rows: [{ milestone: 'ORDER', amount: '400.00', credit: '0.00' }] });
+    }
+    expect(result.paymentPlanTerms?.definition.withoutInstallation).toEqual([{ milestone: 'ORDER', basis: 'MATERIAL', percent: 100 }]);
+    expect(JSON.stringify(result)).not.toMatch(/materialOnlyUpfront|threshold|250\.00/);
+    expect(JSON.stringify(estimate)).toBe(before);
+    expect(db.estimate.update).not.toHaveBeenCalled();
+  });
+
   it.each(['detailed-token', 'total-token'])('uses the current limit for an older unpaid public estimate (%s) without exposing the rule', async (token) => {
     const estimate = fixture();
     const before = JSON.stringify(estimate);

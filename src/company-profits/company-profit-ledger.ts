@@ -5,6 +5,7 @@ import { networkSnapshot } from '@/dealer-network/dealer-network';
 import { buildMaterialEarningsReport, directMaterialProfits, referralReportOrderInclude } from '@/referrals/referral-report';
 import { referralMaterialSettlement, referralRewardEstimateInclude } from '@/referrals/referral-rewards';
 import { cents } from '@/payments/payment-accounting';
+import { retainedDepositCharges } from '@/payments/processing-costs';
 import { internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
 import { inspectLoadedProfitReceiptGroup, inspectProfitReceiptGroup } from './company-profit-receipt-identity';
 import { legacyRoundingChanges, materialRoundingAvailable, resizeMaterialSplit } from './company-profit-material-rounding';
@@ -137,7 +138,8 @@ type CaptureFacts = {
   principal: number; fee: number; materialAffected: boolean; installation: number; installationDealer: number;
   reasons: string[]; evidence: Record<string, Prisma.InputJsonValue>;
 };
-function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefined, estimateId: number): CaptureFacts {
+function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefined, estimateId: number,
+  deposit?: 'DEPOSIT' | 'MIXED'): CaptureFacts {
   const facts: CaptureFacts = { principal: 0, fee: 0, materialAffected: false, installation: 0, installationDealer: 0, reasons: [],
     evidence: { receiptIds: receipts.map(row => row.id), refundIds: [] } };
   const pending = (reason: string) => { facts.reasons.push(reason); return facts; };
@@ -160,6 +162,12 @@ function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefine
     if ([...refundStates.values()].some(status => ['pending', 'requires_action'].includes(status))) facts.reasons.push('REFUND_PENDING');
     if (!receipts.length || receipts.some(row => row.payment.idEst !== estimateId || row.currency.toLowerCase() !== 'usd'))
       return pending('RECEIPT_REVIEW');
+    if (deposit === 'MIXED') return pending('RECEIPT_REVIEW');
+    if (deposit === 'DEPOSIT') {
+      facts.evidence.retainedInstallationDeposit = true;
+      facts.evidence.materialPrincipal = '0.00';
+      facts.evidence.materialProcessingCost = '0.00';
+    }
     if (receipts.some(row => asRecord(row.processingCostSnapshot).version !== 1 ||
       asRecord(row.processingCostSnapshot).allocationPending)) return pending('RECEIPT_REVIEW');
     if (!cost || cost.status === 'PENDING') return pending('PROCESSING_PENDING');
@@ -192,6 +200,9 @@ function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefine
     }
     if (amounts.reduce((sum, value) => sum + value, 0) !== cents(cost.capturedAmount) ||
       componentKeys.some((key, i) => amounts[i] !== cents(saved.components[key]))) return pending('RECEIPT_REVIEW');
+    // Keep refund and verification history, without treating a retained remeasurement
+    // deposit as earnings from either the materials or the canceled installation.
+    if (deposit === 'DEPOSIT') return facts;
     const refundedMaterial = saved.refunds.reduce((total: number, row: any) => total + cents(row.components.material), 0);
     const principal = amounts[0] - refundedMaterial - cents(cost.materialSurcharge);
     if (principal < 0 || (amounts[0] > 0 && cost.materialFee == null)) return pending('PROCESSING_REVIEW');
@@ -440,9 +451,10 @@ export async function reconcileCompanyProfit(tx: Prisma.TransactionClient, estim
   const costs = await tx.stripeProcessingCost.findMany({ where: { estimateId } });
   const enrolled = new Set(captures.map(row => row.stripeChargeId));
   const costByCharge = new Map(costs.map(cost => [cost.stripeChargeId, cost]));
+  const deposits = await retainedDepositCharges(tx, estimate, [...new Set([...enrolled, ...costByCharge.keys()])]);
   const facts = captures.map(row => {
     if (!needsIdentityReview.has(row.stripeChargeId))
-      return captureFacts(byCharge.get(row.stripeChargeId) ?? [], costByCharge.get(row.stripeChargeId), estimateId);
+      return captureFacts(byCharge.get(row.stripeChargeId) ?? [], costByCharge.get(row.stripeChargeId), estimateId, deposits.get(row.stripeChargeId));
     // Do not reverse or increase previously recognized earnings on contradictory identity.
     // Preserve the last audited basis for the unaffected installments on this same order.
     const evidence = asRecord(row.evidence);
@@ -452,7 +464,7 @@ export async function reconcileCompanyProfit(tx: Prisma.TransactionClient, estim
   // Unenrolled costs supply the opening fee basis for cent rounding only. Their receipts
   // never earn principal or entries, even when their order later receives a qualifying payment.
   const progress: Progress = { principal: 0, fee: 0, unknownFee: false, company: 0 };
-  for (const cost of costs) if (!enrolled.has(cost.stripeChargeId)) advanceFeeBasis(progress, cost);
+  for (const cost of costs) if (!enrolled.has(cost.stripeChargeId) && !deposits.has(cost.stripeChargeId)) advanceFeeBasis(progress, cost);
   const eligiblePrincipal = facts.reduce((sum, row) => sum + row.principal, 0);
   const confirmedEstimate = await confirmedCashEstimate(tx, estimate);
   // Manual settlements lock this same row exclusively while checking the available balance.
@@ -503,6 +515,6 @@ export async function reconcileCompanyProfit(tx: Prisma.TransactionClient, estim
     }
     authenticBefore += target.yadriel + target.anthony;
     await recordTarget(tx, row, target, facts[i]);
-    advanceFeeBasis(progress, costByCharge.get(row.stripeChargeId), byCharge.get(row.stripeChargeId));
+    if (!deposits.has(row.stripeChargeId)) advanceFeeBasis(progress, costByCharge.get(row.stripeChargeId), byCharge.get(row.stripeChargeId));
   }
 }

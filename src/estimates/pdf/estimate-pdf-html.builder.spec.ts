@@ -232,6 +232,20 @@ describe('solid garage design output in PDFs', () => {
 });
 
 describe('EstimatePdfHtmlBuilder', () => {
+  it.each(['en', 'es'] as const)('omits the deposit credit note only for a canceled installation (%s)', locale => {
+    const schedule = { installationCanceled: false, rows: [{
+      title: 'Place order · 100% material', description: 'Required to place the order with the manufacturer.', amount: '800.00',
+    }] };
+    const estimate = Object.assign(estimateFixture(false), { paymentSchedule: schedule });
+    const render = () => EstimatePdfHtmlBuilder.build(estimate, 'client', {}, undefined, undefined, false, locale);
+    const deposit = locale === 'es' ? 'El depósito de instalación' : 'The installation deposit';
+    expect(render()).toContain(deposit);
+    schedule.installationCanceled = true;
+    const html = render();
+    expect(html).not.toContain(deposit);
+    expect(html).toContain('$800.00');
+  });
+
   it('localizes the document and footer while preserving catalog values, free text and the customer price', () => {
     const estimate = withExternalDealerCustomerCharges();
     estimate.name = 'Material subtotal & Installation';

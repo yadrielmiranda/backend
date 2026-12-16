@@ -1235,7 +1235,7 @@ export class EstimatePdfHtmlBuilder {
       ? `<section class="card keep-together" style="margin-top:16px"><div class="card-title">${t('Payment Schedule')}</div><div class="card-body">
           ${schedule.provisional ? `<p class="notice warning">${escapeHtml(paymentScheduleNotice(locale, schedule.provisionalMessage ?? 'Amounts are preliminary until the included charges are finalized.'))}</p>` : ''}
           ${schedule.rows.map((row: any) => `<div style="padding:7px 0;border-bottom:1px solid #e2e8f0">${summaryRow(paymentRowTitle(locale, row), formatMoney(row.amount))}<small>${escapeHtml(paymentRowDescription(locale, row))}</small></div>`).join('')}
-          <p style="font-size:10px;margin-top:10px">${t('The installation deposit and any permit fee paid in advance are credited toward the first order installment. Remaining credit carries forward and is counted once. Delivery and separate extra charges are excluded.')}</p>
+          ${schedule.installationCanceled ? '' : `<p style="font-size:10px;margin-top:10px">${t('The installation deposit and any permit fee paid in advance are credited toward the first order installment. Remaining credit carries forward and is counted once. Delivery and separate extra charges are excluded.')}</p>`}
         </div></section>` : '';
     const projectSummaryHtml = projectTotalOnly
       ? `<div class="summary-start"><h2 class="section-heading">${t('Project Summary')}</h2></div>${projectScopeHtml}${projectTotalHtml}${scheduleHtml}<p class="illustration-footer">${t('Product illustrations are visual references and are not to scale; written specifications govern.')}</p>`

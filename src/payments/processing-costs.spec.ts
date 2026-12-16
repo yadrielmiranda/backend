@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import type Stripe from 'stripe';
-import { reconcileStripeProcessingCost } from './processing-costs';
+import { reconcileStripeProcessingCost, refreshMaterialProcessingCost } from './processing-costs';
+import { defaultPlan } from '@/payment-plans/payment-plan';
 import { buildInstallationProcessingShare, withInstallationProcessingShare } from './installation-processing-cost';
 import { freezeProcessingCostSnapshot, singleProcessingComponent } from './processing-cost-snapshot';
 
@@ -15,7 +16,7 @@ const snapshot = (parts: Partial<Record<(typeof keys)[number], string>>, surchar
 function receipt(id: number, parts: Partial<Record<(typeof keys)[number], string>>, surcharge = '0.00', materialSurcharge = '0.00') {
   const saved = snapshot(parts, materialSurcharge);
   return { id, stripeChargeId: 'ch_test', amount: decimal(saved.total), surchargeAmount: decimal(surcharge),
-    currency: 'usd', processingCostSnapshot: saved as any, payment: { idEst: 7 }, allocations: [] as any[] };
+    currency: 'usd', processingCostSnapshot: saved as any, payment: { idEst: 7, type: 'INSTALLMENT' }, allocations: [] as any[] };
 }
 const balance = (id: string, fee: number, currency = 'usd') => ({ id, fee, currency }) as Stripe.BalanceTransaction;
 const refund = (id: string, amount: number, transaction: string | Stripe.BalanceTransaction | null, status = 'succeeded') => ({
@@ -26,7 +27,8 @@ function fixture(receipts = [receipt(1, { material: '100.00' })]) {
   const rows = new Map<string, any>(), transactions = new Map<string, Stripe.BalanceTransaction | Error>();
   const estimate = { id: 7, materialProcessingCost: decimal(0), materialProcessingCostPending: false };
   const tx = {
-    paymentReceipt: { findMany: jest.fn(async ({ where }) => receipts.filter(row => row.stripeChargeId === where.stripeChargeId)) },
+    paymentReceipt: { findMany: jest.fn(async ({ where }) => receipts.filter(row =>
+      where.stripeChargeId.in ? where.stripeChargeId.in.includes(row.stripeChargeId) : row.stripeChargeId === where.stripeChargeId)) },
     stripeProcessingCost: {
       findUnique: jest.fn(async ({ where }) => rows.get(where.stripeChargeId) ?? null),
       upsert: jest.fn(async ({ where, create, update }) => {
@@ -35,7 +37,7 @@ function fixture(receipts = [receipt(1, { material: '100.00' })]) {
       }),
       findMany: jest.fn(async ({ where }) => [...rows.values()].filter(row => row.estimateId === where.estimateId)),
     },
-    estimate: { update: jest.fn(async ({ data }) => Object.assign(estimate, data)) },
+    estimate: { findUnique: jest.fn(async () => estimate), update: jest.fn(async ({ data }) => Object.assign(estimate, data)) },
   };
   const stripe = { balanceTransactions: { retrieve: jest.fn(async (id: string) => {
     const transaction = transactions.get(id);
@@ -54,6 +56,56 @@ function fixture(receipts = [receipt(1, { material: '100.00' })]) {
 }
 
 describe('Stripe processing costs from immutable payment allocations', () => {
+  it('removes only the retained deposit fee and surcharge on cancellation, retries and refunds', async () => {
+    const item = receipt(1, { material: '257.50' }, '7.50', '7.50');
+    item.payment.type = 'INSTALLATION_DEPOSIT';
+    const f = fixture([item]);
+    f.charge.balance_transaction = balance('txn_charge', 800);
+    f.rows.set('ch_material', { stripeChargeId: 'ch_material', estimateId: 7, status: 'CONFIRMED',
+      materialFee: decimal('2.15'), materialSurcharge: decimal('1.00'), allocationSnapshot: { materialAffected: true } });
+    await f.run();
+    expect(f.estimate.materialProcessingCost.toFixed(2)).toBe('1.65');
+    const original = JSON.stringify(f.cost());
+    const plan = { version: 1, definition: defaultPlan };
+    Object.assign(f.estimate, { installationJob: { status: 'CANCELED' }, paymentPlanSnapshot: plan, order: null });
+    await refreshMaterialProcessingCost(f.tx as unknown as Prisma.TransactionClient, 7);
+    expect(f.estimate.materialProcessingCost.toFixed(2)).toBe('1.15');
+    expect(JSON.stringify(f.cost())).toBe(original);
+    Object.assign(f.estimate, { order: { id: 12 }, paymentPlanSnapshot: { ...plan, installationCanceled: true } });
+    await f.run();
+    expect(f.estimate.materialProcessingCost.toFixed(2)).toBe('1.15');
+    const refunded = refund('re_full', 25750, balance('txn_refund', 25));
+    item.allocations.push({ refundId: refunded.id, amount: decimal('257.50'), baseAmount: decimal(250) });
+    await f.run([refunded]);
+    expect(f.cost().fee.toFixed(2)).toBe('8.25');
+    expect(f.estimate.materialProcessingCost.toFixed(2)).toBe('1.15');
+    expect(f.estimate.materialProcessingCostPending).toBe(false);
+  });
+
+  it('preserves an existing unmarked order and ignores a pending deposit fee without a plan', async () => {
+    const f = fixture();
+    f.receipts[0].payment.type = 'INSTALLATION_DEPOSIT';
+    f.charge.balance_transaction = null;
+    Object.assign(f.estimate, { installationJob: { status: 'CANCELED' }, order: { id: 12 },
+      paymentPlanSnapshot: { version: 1, definition: defaultPlan } });
+    await f.run();
+    expect(f.estimate.materialProcessingCostPending).toBe(true);
+    Object.assign(f.estimate, { paymentPlanSnapshot: null });
+    await f.run();
+    expect(f.cost().status).toBe('PENDING');
+    expect(f.estimate.materialProcessingCostPending).toBe(false);
+  });
+
+  it('holds a combined deposit and installment fee for review without guessing its split', async () => {
+    const f = fixture([receipt(1, { material: '250.00' }), receipt(2, { material: '1000.00' })]);
+    f.receipts[0].payment.type = 'INSTALLATION_DEPOSIT';
+    Object.assign(f.estimate, { installationJob: { status: 'CANCELED' } });
+    await f.run();
+    expect(f.cost().fee.toFixed(2)).toBe('3.00');
+    expect(f.estimate.materialProcessingCost.toFixed(2)).toBe('0.00');
+    expect(f.estimate.materialProcessingCostPending).toBe(true);
+  });
+
   it('reconciles installation provider and profile margin fees without changing the material allocation', async () => {
     const item = receipt(1, { material: '100.00', installation: '180.00' });
     item.processingCostSnapshot = freezeProcessingCostSnapshot({ baseAmount: '280', surchargeAmount: '0', totalAmount: '280',

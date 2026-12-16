@@ -316,6 +316,24 @@ describe('Agreed prices, payments and factory safeguards', () => {
   it('rejects negative preserved-price outcomes', () => assert.throws(() => preserveAgreedPiecePrices({ rate: 10, price: 10, customerPrice: 10 }, pricing(), pricing(1, 1, 1)), /negative/));
   it('retains the sample $3,000 total including its $168 material discount', () => { const summary = revisionProjectSummary(estimate()); assert.equal(summary.projectTotal, '3000.00'); assert.equal(summary.paid, '1500.00'); assert.equal(summary.balance, '1500.00'); });
   it('credits the paid installation deposit only once', () => { const summary = revisionProjectSummary(beforeMeasurement()); assert.equal(summary.projectTotal, '3500.00'); assert.equal(summary.paid, '250.00'); assert.equal(summary.balance, '3250.00'); });
+  it('keeps retained remeasurement and its refund credit out of a legacy order revision', async () => {
+    const e = estimate();
+    e.installationJob = { ...beforeMeasurement().installationJob, status: 'CANCELED' };
+    e.payments[0].baseAmount = '3000.00';
+    e.payments.push({ ...beforeMeasurement().payments[0], netPaidBaseAmount: '200.00', refundCreditAmount: '50.00' });
+    const receipts = JSON.stringify(e.payments);
+    expect(revisionProjectSummary(e)).toMatchObject({ paid: '3000.00', approvedCredit: '0.00', creditBalance: '0.00' });
+    e.paymentPlanSnapshot = legacyMaterialRevisionPlan(e);
+    e.customerPriceT = '3071.74';
+    e.customerTotalPayable = '3286.76';
+    const db: any = { estimate: { findUnique: async () => e, update: async ({ data }) => Object.assign(e, data) } };
+    await synchronizeScheduleChanges(db, e.id, { approvedMaterialRevision: true });
+    expect(revisionProjectSummary(e)).toMatchObject({ balance: '107.00', paid: '3000.00' });
+    expect(buildPaymentSchedule(e)).toMatchObject({
+      paid: '3000.00', depositPaid: '0.00', balance: '107.00', next: { materialRevision: true, balance: '107.00' },
+    });
+    expect(JSON.stringify(e.payments)).toBe(receipts);
+  });
   it('keeps the agreed material discount amount when a new piece raises the subtotal', () => { const e = estimate(); e.customerPriceT = '3471.74'; e.customerTotalPayable = '3714.76'; const summary = revisionProjectSummary(e); assert.equal(summary.projectTotal, '3535.00'); assert.equal(summary.balance, '2035.00'); });
   it('excludes separate delivery and extra charges from the revision credit', () => { const e = estimate(); e.payments.push({ type: 'DELIVERY', status: 'PAID', baseAmount: '90' }, { type: 'EXTRA', status: 'PAID', baseAmount: '30' }); assert.equal(revisionProjectSummary(e).paid, '1500.00'); });
   it('projects staged material only for the new contract, without changing the original', () => { const e = estimate(); const before = JSON.stringify(e); const projected = projectMaterialRevision(e, { proposal: { pieces: [{ id: 99, idActiveOption: 2 }], totals: { units: 2 }, installation: null } }); assert.equal(projected.pieces[0].idActiveOption, 2); assert.equal(projected.units, 2); assert.equal(JSON.stringify(e), before); assert.deepEqual(projected.payments, e.payments); });

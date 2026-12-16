@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import Decimal from 'decimal.js';
 import type Stripe from 'stripe';
+import { hasRetainedInstallationDeposit } from '@/payment-plans/payment-plan';
 import { cents, distributeCents } from './payment-accounting';
 import { buildInstallationProcessingAllocation } from './installation-processing-cost';
 
@@ -238,11 +239,48 @@ export async function reconcileStripeProcessingCost(
       REVIEW: 'Stripe processing allocation or currency requires review.' } as Record<Status, string | null>)[status],
   };
   await tx.stripeProcessingCost.upsert({ where: { stripeChargeId: charge.id }, create: { stripeChargeId: charge.id, ...data }, update: data });
+  await refreshMaterialProcessingCost(tx, estimateId);
+  return { status };
+}
+
+// A deposit can be frozen as material at checkout. Keep the receipt and all Stripe
+// allocations intact, including later refunds. Only the material projection changes.
+export async function retainedDepositCharges(
+  tx: Prisma.TransactionClient,
+  estimate: Parameters<typeof hasRetainedInstallationDeposit>[0] & { id: number },
+  chargeIds: string[],
+) {
+  const result = new Map<string, 'DEPOSIT' | 'MIXED'>();
+  if (!chargeIds.length || !hasRetainedInstallationDeposit(estimate)) return result;
+  const receipts = await tx.paymentReceipt.findMany({
+    where: { stripeChargeId: { in: chargeIds } },
+    select: { stripeChargeId: true, payment: { select: { idEst: true, type: true } } },
+  });
+  const others = new Set<string>();
+  for (const { stripeChargeId, payment } of receipts) {
+    if (payment.idEst === estimate.id && payment.type === 'INSTALLATION_DEPOSIT') result.set(stripeChargeId, 'DEPOSIT');
+    else others.add(stripeChargeId);
+  }
+  // A combined charge has one processor fee. Never invent a split for it.
+  for (const id of others) if (result.has(id)) result.set(id, 'MIXED');
+  return result;
+}
+
+/** Called with the estimate locked, on cancellation and on every cost reconciliation. */
+export async function refreshMaterialProcessingCost(tx: Prisma.TransactionClient, estimateId: number) {
   const costs = await tx.stripeProcessingCost.findMany({ where: { estimateId } });
-  const materialCost = costs.reduce((total, cost) => total.plus(cost.materialFee ?? 0).minus(cost.materialSurcharge), new Prisma.Decimal(0));
-  const pending = costs.some(cost => cost.status !== 'CONFIRMED' && object(cost.allocationSnapshot)?.materialAffected !== false);
+  if (!costs.length) return;
+  const estimate = await tx.estimate.findUnique({
+    where: { id: estimateId },
+    select: { id: true, paymentPlanSnapshot: true, installationJob: { select: { status: true } }, order: { select: { id: true } } },
+  });
+  if (!estimate) throw new Error('Missing estimate for processing costs.');
+  const deposits = await retainedDepositCharges(tx, estimate, costs.map(cost => cost.stripeChargeId));
+  const materials = costs.filter(cost => !deposits.has(cost.stripeChargeId));
+  const materialCost = materials.reduce((total, cost) => total.plus(cost.materialFee ?? 0).minus(cost.materialSurcharge), new Prisma.Decimal(0));
+  const pending = [...deposits.values()].includes('MIXED') ||
+    materials.some(cost => cost.status !== 'CONFIRMED' && object(cost.allocationSnapshot)?.materialAffected !== false);
   await tx.estimate.update({ where: { id: estimateId }, data: {
     materialProcessingCost: materialCost, materialProcessingCostPending: pending,
   } });
-  return { status };
 }

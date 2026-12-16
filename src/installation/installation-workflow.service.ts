@@ -20,6 +20,8 @@ import { decimalAmount, paidPrincipal, paymentIsCovered } from '@/payments/payme
 
 import { aggregateInstallationProcessingCosts } from '@/payments/installation-processing-cost';
 import { assertScheduleMilestone, getPaymentSchedule, refreshScheduledInstallation } from '@/payment-plans/payment-schedule';
+import { refreshMaterialProcessingCost } from '@/payments/processing-costs';
+import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger';
 import { withAgreementTransaction, type AgreementInstallmentNotices } from '@/contracts/agreement-content';
 import { buildEnergyPersistence, stripEnergySnapshotMetadata } from '@/energy-ratings/energy-rating-lookup';
 
@@ -2692,7 +2694,30 @@ export class InstallationWorkflowService {
       );
     }
 
-    await this.withAgreementJobTransaction(jobId, async (tx) => {
+    const previousPlan = await this.withAgreementJobTransaction(jobId, async (tx) => {
+      // El bloqueo del estimado serializa la cancelación con la creación de la orden y los cobros.
+      const current = await tx.installationJob.findUnique({
+        where: { id: jobId },
+        select: {
+          status: true,
+          payments: { select: { type: true, status: true, receipts: { select: { stripeChargeId: true } } } },
+          estimate: { select: {
+            order: { select: { id: true } }, paymentPlanSnapshot: true,
+            payments: { select: { status: true, stripeSessionId: true, stripePaymentIntentId: true } },
+          } },
+        },
+      });
+      const deposit = current?.payments.find(p => p.type === PaymentType.INSTALLATION_DEPOSIT && p.status === PaymentStatus.PAID);
+      if (!current || current.status !== job.status || !deposit ||
+          (current.estimate.paymentPlanSnapshot && current.estimate.order) ||
+          current.payments.some(p => p.type === PaymentType.INSTALLATION && p.status === PaymentStatus.PAID)) {
+        throw new BadRequestException('Installation or its payments changed. Reload the estimate before canceling installation.');
+      }
+      if (current.estimate.payments.some(p => (p.status === PaymentStatus.PENDING && p.stripeSessionId) ||
+          (p.stripePaymentIntentId && !p.stripeSessionId))) {
+        throw new BadRequestException('Cancel the open checkout before canceling installation.');
+      }
+      if (current.estimate.paymentPlanSnapshot) await assertNoPendingMaterialRevision(tx, job.estimateId);
       await tx.installationAppointment.updateMany({
         where: {
           jobId,
@@ -2714,6 +2739,11 @@ export class InstallationWorkflowService {
           cancellationReason: dto.reason?.trim() || null,
         },
       });
+      if (!current.estimate.order && deposit.receipts?.some(r => r.stripeChargeId)) {
+        await refreshMaterialProcessingCost(tx, job.estimateId);
+        await reconcileCompanyProfit(tx, job.estimateId);
+      }
+      return current.estimate.paymentPlanSnapshot;
     }, { installmentNotices: { notifications: this.notifications } });
 
     await this.logs.log({
@@ -2722,7 +2752,7 @@ export class InstallationWorkflowService {
       entityId: jobId,
       userId: user.id,
       message: `Installation canceled for Estimate #${job.estimate.number}; the paid deposit remains non-refundable.`,
-      before: { status: job.status },
+      before: { status: job.status, ...(previousPlan && { paymentPlanSnapshot: previousPlan }) },
       after: {
         status: InstallationJobStatus.CANCELED,
         cancellationReason: dto.reason?.trim() || null,

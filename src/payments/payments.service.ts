@@ -3,7 +3,7 @@ import { networkSnapshot, billingAccountId, billingEstimate } from '@/dealer-net
 import { estimateNewBusinessBlocked } from '@/dealer-network/network-access';
 import { assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
 import { CANCELED_ESTIMATE, assertNoEstimatePaymentHistory } from '@/estimates/estimate-lifecycle-policy';
-import { cents, hasRefundHistory, paidPrincipal, paymentIsCovered, remainingRefundBalance } from './payment-accounting';
+import { canCollectInstallmentBalance, cents, hasRefundHistory, paidPrincipal, paymentIsCovered, remainingRefundBalance } from './payment-accounting';
 import { reconcileChargeRefunds, recordManualReceipt, recordStripeReceipt, refreshPaymentAccounting } from './payment-ledger';
 import { stripePaymentMethod } from './stripe-payment-method';
 import { reconcileStripeProcessingCost } from './processing-costs';
@@ -14,8 +14,8 @@ import { allocateCustomPayment, installmentObligation, partialProcessingComponen
 import { ReviewRefundDto } from './dto/review-refund.dto';
 import Decimal from 'decimal.js';
 import { randomUUID } from 'node:crypto';
-import { PENDING_ORDER_REVIEW } from '@/payment-plans/payment-plan';
-import { getPaymentSchedule, refreshScheduledInstallation, scheduleInclude } from '@/payment-plans/payment-schedule';
+import { hasRetainedInstallationDeposit, PENDING_ORDER_REVIEW, planSnapshot } from '@/payment-plans/payment-plan';
+import { getPaymentSchedule, refreshScheduledInstallation, scheduleInclude, synchronizeScheduleChanges } from '@/payment-plans/payment-schedule';
 import { calculateEstimateDiscount, estimateDiscountConfig } from '@/estimates/discounts/estimate-discount';
 import { checkoutPromotionExpiry, promotionExpired, promotionTerms } from '@/promotions/promotion-pricing';
 import { getAgreementPaymentRequirement, requireSignedAgreementForPayment } from '@/contracts/agreement-payment';
@@ -162,6 +162,9 @@ export class PaymentsService {
       if (!schedule || schedule.initialSequence !== payment.sequence) return false;
       const initial = schedule.rows.find(row => row.sequence === payment.sequence);
       if (!initial || Number(initial.balance) > 0 || initial.status === 'REVIEW') return false;
+      // Una cancelación anterior a este ajuste pudo llegar a revisión sin otro checkout.
+      if (!estimate.order && schedule.installationCanceled && !planSnapshot(estimate.paymentPlanSnapshot)?.installationCanceled)
+        await synchronizeScheduleChanges(tx, payment.idEst);
     }
 
     if (estimate.order) {
@@ -1077,6 +1080,7 @@ export class PaymentsService {
     };
     const depositDue = estimate.installationJob?.status === 'DEPOSIT_PAYMENT_PENDING';
     for (const payment of estimate.payments) {
+      if (payment.type === PaymentType.INSTALLATION_DEPOSIT && estimate.installationJob?.status === 'CANCELED') continue;
       if (payment.type !== PaymentType.INSTALLMENT && hasRefundHistory(payment) &&
           remainingRefundBalance(payment).gt(0) &&
           (!schedule || [PaymentType.DELIVERY, PaymentType.EXTRA].includes(payment.type as any))) {
@@ -1532,7 +1536,7 @@ export class PaymentsService {
         if (existing?.refundReviewPending) throw new ConflictException('Review this refund before collecting another payment.');
         if (existing && [PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(existing.status as any) && !hasRefundHistory(existing) &&
           !(selected.type === PaymentType.INSTALLMENT && selected.installmentBalance?.gt(0) &&
-            existing.status === PaymentStatus.PAID && existing.netPaidBaseAmount != null && existing.originalBaseAmount != null)) {
+            canCollectInstallmentBalance(existing, hasRetainedInstallationDeposit(selected.estimate)))) {
           throw new ConflictException(`${type} payment is already paid or requires administrative reconciliation.`);
         }
         existingPayments.push(existing);
@@ -2073,8 +2077,7 @@ export class PaymentsService {
         // A confirmed partial receipt is immutable history, not an open Stripe
         // checkout. Its next installment balance is revalidated under lock below.
         if (params.type === PaymentType.INSTALLMENT && preview.installmentBalance?.gt(0) &&
-          !existingPayment.refundReviewPending && existingPayment.status === PaymentStatus.PAID &&
-          existingPayment.netPaidBaseAmount != null && existingPayment.originalBaseAmount != null) continue;
+          canCollectInstallmentBalance(existingPayment, hasRetainedInstallationDeposit(preview.estimate))) continue;
         await this.closeStripeCheckoutBeforePaymentChange(existingPayment, false, hasRefundHistory(existingPayment) && !existingPayment.refundReviewPending);
         if (existingPayment.stripeSessionId) await this.closeUnpaidCheckoutSession(
           existingPayment.stripeSessionId, PaymentStatus.CANCELED,
@@ -2094,7 +2097,7 @@ export class PaymentsService {
           idEst: params.estimateId, type: params.type, sequence: context.paymentSequence,
         } } });
         const confirmedInstallment = params.type === PaymentType.INSTALLMENT && context.installmentBalance?.gt(0) &&
-          current?.status === PaymentStatus.PAID && current.netPaidBaseAmount != null && current.originalBaseAmount != null;
+          current && canCollectInstallmentBalance(current, hasRetainedInstallationDeposit(context.estimate));
         if (current?.refundReviewPending || (current && [PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(current.status as any) && !hasRefundHistory(current) && !confirmedInstallment)) throw new ConflictException('This charge is already paid or requires refund review.');
         if (current?.stripeSessionId && !confirmedInstallment) throw new ConflictException('A new checkout was opened. Close it before recording a manual payment.');
         priorPayments.set(context.paymentSequence, current);

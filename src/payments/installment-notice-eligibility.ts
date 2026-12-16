@@ -12,7 +12,7 @@ import { hasStartedInstallationPayment } from '@/installation/installation-flow-
 import { buildPaymentSchedule, scheduleInclude, withCurrentPaymentPlan } from '@/payment-plans/payment-schedule';
 import { checkoutPromotionExpiry } from '@/promotions/promotion-pricing';
 import { publicPaymentTitle, resolveNextPaymentRequest } from './legacy-payment-option';
-import { hasRefundHistory, paymentIsCovered, remainingRefundBalance } from './payment-accounting';
+import { canCollectInstallmentBalance, hasRefundHistory, paymentIsCovered, remainingRefundBalance } from './payment-accounting';
 
 const include = {
   ...checkoutEstimateInclude,
@@ -227,8 +227,8 @@ export async function readInstallmentNoticeEligibility(
       if (payment?.status === 'PENDING' && !completing.some(p => p.type === type && p.sequence === sequence)) continue;
       if (payment && (payment.status === 'PAID' || payment.status === 'REFUNDED')) {
         if (type !== 'INSTALLMENT' && paymentIsCovered(payment)) continue;
-        if (!hasRefundHistory(payment) && !(type === 'INSTALLMENT' && payment.status === 'PAID' &&
-            payment.netPaidBaseAmount != null && payment.originalBaseAmount != null)) continue;
+        if (!hasRefundHistory(payment) && !(type === 'INSTALLMENT' &&
+            canCollectInstallmentBalance(payment, Boolean(schedule?.installationCanceled)))) continue;
       }
       const key = `${type.toLowerCase()}:${sequence}`;
       if (result.installments.some(row => row.key === key)) continue;

@@ -76,6 +76,34 @@ function estimate(definition = project): any {
 }
 
 describe('Configurable payment plans', () => {
+  it('applies only the excess from a prepaid release installment to the shortfall at order after cancellation', () => {
+    const est = estimate();
+    const original = { ...amounts, material: '1000.00', installation: '500.00' };
+    est.totalPayable = original.material;
+    est.paymentPlanSnapshot.locked = { amounts: original, rows: planRows(est.paymentPlanSnapshot, original, true), at: '2026-01-01' };
+    est.installationJob.status = 'CANCELED';
+    est.payments = [paid('INSTALLATION_DEPOSIT', '250.00'), paid('INSTALLMENT', '250.00'), paid('INSTALLMENT', '600.00', 2)];
+    const history = JSON.stringify(est);
+    expect(buildPaymentSchedule(est)).toMatchObject({
+      paid: '850.00', balance: '150.00', next: { sequence: 1, balance: '150.00' },
+      fullBalance: { amount: '150.00', sequences: [1] },
+      rows: [{ paid: '250.00', credit: '100.00', balance: '150.00' }, { paid: '500.00', balance: '0.00' }],
+    });
+    expect(JSON.stringify(est)).toBe(history);
+  });
+
+  it('preserves confirmation of the initial installment when the only prepayment was on a removed step', () => {
+    const est = estimate(split);
+    est.paymentPlanSnapshot.locked = { amounts, rows: planRows(est.paymentPlanSnapshot, amounts, true), at: '2026-01-01' };
+    est.totalPayable = '1800.00';
+    est.installationJob.status = 'CANCELED';
+    est.payments = [paid('INSTALLATION_DEPOSIT', '250.00'), paid('INSTALLMENT', '1000.00', 3)];
+    expect(buildPaymentSchedule(est)).toMatchObject({
+      paid: '1000.00', balance: '800.00', next: { sequence: 1, balance: '0.00' },
+      fullBalance: { amount: '800.00', sequences: [1, 2] },
+    });
+  });
+
   it('does not create a negative final installment from rounding tiny amounts', () => {
     const definition: PlanDefinition = {
       ...project,

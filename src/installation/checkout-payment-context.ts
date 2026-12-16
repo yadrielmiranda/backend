@@ -114,6 +114,8 @@ export async function getCheckoutPaymentContext(
   let extraCharge: Prisma.OrderExtraChargeGetPayload<{}> | null = null;
   let delivery: Prisma.OrderDeliveryGetPayload<{}> | null = null;
 
+  if (type === PaymentType.INSTALLATION_DEPOSIT && estimate.installationJob?.status === InstallationJobStatus.CANCELED)
+    throw new ConflictException('The installation deposit is not available for payment.');
   const refundedPayment = estimate.payments.find(p => p.type === type && p.sequence === (sequence ?? 1));
   if (refundedPayment?.refundReviewPending && type !== PaymentType.INSTALLMENT) {
     throw new ConflictException('This refund is under administrative review. No replacement payment is available yet.');

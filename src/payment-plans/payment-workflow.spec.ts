@@ -1,16 +1,17 @@
-import { reconcileChargeRefunds, recordStripeReceipt, refreshPaymentAccounting } from '@/payments/payment-ledger';
+import { reconcileChargeRefunds, recordManualReceipt, recordStripeReceipt, refreshPaymentAccounting } from '@/payments/payment-ledger';
 import { attachLedgerStore } from '@/payments/testing/ledger-store';
 import { ConfigService } from '@nestjs/config';
 import { GlobalParameterKey, PaymentMethod, PaymentType, Prisma } from '@prisma/client';
 import Stripe from 'stripe';
 import { PaymentsService } from '@/payments/payments.service';
-import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
+import { InstallationWorkflowService, SCHEDULE_DEPOSIT_TERMS } from '@/installation/installation-workflow.service';
 import {
+  assertScheduleMilestone,
   buildPaymentSchedule,
   refreshScheduledInstallation,
   synchronizeScheduleChanges,
 } from './payment-schedule';
-import { planRows, PlanDefinition } from './payment-plan';
+import { defaultPlan, planRows, PlanDefinition } from './payment-plan';
 import { ValidationPipe } from '@nestjs/common';
 import { RegisterUserDto } from '@/auth/dto/register-user.dto';
 import { UpdateProfileDto } from '@/auth/dto/update-profile.dto';
@@ -884,6 +885,273 @@ describe('Release payment notifications through the payment controller', () => {
     expect(f.tx.eventLog.createMany).toHaveBeenCalledTimes(1);
     expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(method === 'repair' ? 0 : 1);
     if (method !== 'repair') expect(f.notifications.createAndSendToRoles.mock.calls[0][1].message).toMatch(/confirmed/);
+  });
+});
+
+describe('Canceled installation after a paid remeasurement deposit', () => {
+  const admin = { id: 1, role: { name: 'admin' } } as const;
+  const split: PlanDefinition = {
+    ...plan,
+    withInstallation: [...plan.withoutInstallation, { milestone: 'INSTALL', basis: 'INSTALLATION', percent: 100 }],
+  };
+
+  async function paidDeposit(definition = split, material = 1000, method: PaymentMethod = PaymentMethod.CASH, threshold = 0) {
+    const f = fixture({ material, installation: 500, deposit: 250, mode: 'INTERNAL', threshold });
+    const { estimate, tx } = f;
+    const job = estimate.installationJob;
+    estimate.paymentPlanSnapshot.definition = definition;
+    estimate.fulfillment = { choice: 'INSTALLATION', revision: '087f3ff8-282f-4f94-ba19-c6b0d680aa50' };
+    Object.assign(job, { measurements: [], revisions: [], depositTermsSnapshot: SCHEDULE_DEPOSIT_TERMS,
+      depositAmountSnapshot: decimal(250), depositTermsAcceptedAt: new Date(0) });
+    Object.assign(job.quotes[0], { id: 7, version: 1, lines: [] });
+    const deposit = estimate.payments[0];
+    Object.assign(deposit, { installationJobId: job.id, paidAt: new Date(0), surchargeAmount: decimal(0),
+      paymentMethod: method, currency: 'usd' });
+    if (method === PaymentMethod.CARD) {
+      Object.assign(deposit, { stripeSessionId: 'cs_deposit', stripePaymentIntentId: 'pi_cs_deposit',
+        amount: decimal(257.50), surchargeAmount: decimal(7.50) });
+      const intent = await f.stripe.paymentIntents.retrieve(deposit.stripePaymentIntentId);
+      await recordStripeReceipt(tx, deposit, intent.latest_charge as Stripe.Charge, deposit.stripeSessionId);
+      await refreshPaymentAccounting(tx, deposit.id);
+    } else {
+      await recordManualReceipt(tx, deposit, 'manual:deposit');
+    }
+    tx.$queryRaw.mockImplementation(async () => [{ id: estimate.id, paymentPlanSnapshot: estimate.paymentPlanSnapshot }]);
+    tx.estimateAgreement.findMany = jest.fn().mockResolvedValue([]);
+    tx.installationAppointment = { updateMany: jest.fn().mockResolvedValue({ count: 0 }) };
+    tx.installationJob.findUnique = jest.fn(async () => ({
+      ...job, estimate, payments: estimate.payments.filter(p => p.installationJobId === job.id)
+        .map(p => ({ ...p, receipts: f.ledger.receipts.filter(receipt => receipt.paymentId === p.id) })),
+    }));
+    Object.assign(f.workflow, { logs: { log: jest.fn() }, notifications: f.notifications });
+    const cancel = () => f.workflow.cancelInstallation(job.id, { reason: 'Materials only' }, admin);
+    return { ...f, cancel };
+  }
+
+  it.each([
+    { name: 'split', definition: split, opened: false, initial: '500.00' },
+    { name: 'split', definition: split, opened: true, initial: '500.00' },
+    { name: 'upfront', definition: defaultPlan, opened: true, initial: '1000.00' },
+    { name: 'project', definition: plan, opened: true, initial: '500.00' },
+  ])('keeps the deposit separate from the $name plan (checkout opened: $opened)', async ({ definition, opened, initial }) => {
+    const f = await paidDeposit(definition);
+    const controller = new PaymentsController(f.service);
+    if (opened) {
+      const request = { type: PaymentType.INSTALLMENT, sequence: 1 };
+      jest.spyOn(f.stripe.checkout.sessions, 'retrieve').mockResolvedValue({ status: 'open', payment_status: 'unpaid' } as any);
+      jest.spyOn(f.stripe.checkout.sessions, 'expire').mockResolvedValue({ status: 'expired' } as any);
+      await controller.createPublicCheckoutSession('customer-link', request);
+      await expect(f.cancel()).rejects.toThrow('checkout');
+      await controller.cancelPublicCheckoutSession('customer-link', request);
+    }
+    const receipt = JSON.stringify(f.ledger.receipts[0]);
+    await f.cancel();
+    expect(f.estimate.installationJob).toMatchObject({ status: 'CANCELED', depositTermsSnapshot: SCHEDULE_DEPOSIT_TERMS });
+    const context = await controller.getPublicPaymentContext('customer-link');
+    expect(context).toMatchObject({
+      payment: { type: 'INSTALLMENT', baseAmount: initial },
+      schedule: { total: '1000.00', paid: '0.00', balance: '1000.00', creditBalance: '0.00' },
+      fullBalance: { amount: '1000.00' },
+    });
+    expect(context.schedule?.rows.some(row => ['INSTALL', 'COMPLETE'].includes(row.milestone) && Number(row.balance) > 0)).toBe(false);
+    await f.manual(1);
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({
+      paid: initial, balance: initial === '500.00' ? '500.00' : '0.00', canRelease: initial === '1000.00',
+    });
+    expect(JSON.stringify(f.ledger.receipts[0])).toBe(receipt);
+    expect(f.ledger.refunds).toHaveLength(0);
+  });
+
+  it.each([
+    { material: 800, initial: '800.00', remaining: '0.00' },
+    { material: 1000, initial: '1000.00', remaining: '0.00' },
+    { material: 1000.01, initial: '500.01', remaining: '500.00' },
+  ])('applies the current material-only threshold to $material after canceling a deposit-only installation', async ({ material, initial, remaining }) => {
+    const f = await paidDeposit(split, material, PaymentMethod.CASH, 1000);
+    const controller = new PaymentsController(f.service);
+    await f.cancel();
+    const total = material.toFixed(2);
+    const context = await controller.getPublicPaymentContext('customer-link');
+    expect(context).toMatchObject({
+      payment: { type: 'INSTALLMENT', baseAmount: initial }, fullBalance: { amount: total },
+      schedule: { total, paid: '0.00', balance: total, depositPaid: '0.00', next: { milestone: 'ORDER', balance: initial } },
+    });
+    expect(f.estimate.order).toBeNull();
+    await f.manual(context.payment!.sequence);
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({
+      total, paid: initial, balance: remaining, canRelease: remaining === '0.00',
+    });
+  });
+
+  it('requires all remaining material after a partial payment below the threshold', async () => {
+    const f = await paidDeposit(split, 800, PaymentMethod.CASH, 1000);
+    await f.cancel();
+    await f.service.recordManualPayment({
+      estimateId: 1, type: PaymentType.INSTALLMENT, customAmount: 300, expectedBalance: 800,
+      method: PaymentMethod.CASH, fundsVerified: true, reference: 'partial-upfront', actor: admin,
+    });
+    expect(f.estimate.order).toBeNull();
+    const controller = new PaymentsController(f.service);
+    const context = await controller.getPublicPaymentContext('customer-link');
+    expect(context).toMatchObject({
+      payment: { baseAmount: '500.00' }, fullBalance: { amount: '500.00' },
+      schedule: { total: '800.00', paid: '300.00', balance: '500.00', next: { milestone: 'ORDER', balance: '500.00' } },
+    });
+    await f.manual(context.payment!.sequence);
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({
+      total: '800.00', paid: '800.00', balance: '0.00', creditBalance: '0.00', canRelease: true,
+    });
+  });
+
+  it('requires the entire material amount below the threshold if the first installment was confirmed for zero', async () => {
+    const f = await paidDeposit(split, 400, PaymentMethod.CASH, 1000);
+    await f.manual(1);
+    expect(f.estimate.status.name).toBe('Pending order review');
+    expect(f.estimate.payments.find(p => p.type === 'INSTALLMENT').baseAmount.toFixed(2)).toBe('0.00');
+    await f.cancel();
+    await expect(f.approve()).rejects.toThrow('outstanding');
+    const controller = new PaymentsController(f.service);
+    const context = await controller.getPublicPaymentContext('customer-link');
+    expect(context).toMatchObject({
+      payment: { type: 'INSTALLMENT', baseAmount: '400.00' }, fullBalance: { amount: '400.00' },
+      schedule: { total: '400.00', paid: '0.00', balance: '400.00', depositPaid: '0.00' },
+    });
+    await f.manual(context.payment!.sequence);
+    expect(f.estimate.order).toBeNull();
+    await f.approve();
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({
+      total: '400.00', paid: '400.00', balance: '0.00', creditBalance: '0.00', canRelease: true,
+    });
+  });
+
+  it('keeps a partial material payment without carrying the deposit over to materials', async () => {
+    const f = await paidDeposit();
+    await f.service.recordManualPayment({
+      estimateId: 1, type: PaymentType.INSTALLMENT, customAmount: 100, expectedBalance: 1250,
+      method: PaymentMethod.CASH, fundsVerified: true, reference: 'partial-material', actor: admin,
+    });
+    expect(f.estimate.order).toBeNull();
+    const receipts = JSON.stringify(f.ledger.receipts);
+    await f.cancel();
+    const schedule = buildPaymentSchedule(f.estimate)!;
+    expect(schedule).toMatchObject({
+      paid: '100.00', total: '1000.00', balance: '900.00', next: { milestone: 'ORDER', balance: '400.00' },
+    });
+    expect(JSON.stringify(f.ledger.receipts)).toBe(receipts);
+    await f.manual(schedule.next!.sequence);
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '500.00', balance: '500.00', canRelease: false });
+  });
+
+  it('keeps only the real prepaid installments when the entire project was paid in advance', async () => {
+    const f = await paidDeposit();
+    await f.service.recordManualPayment({
+      estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true, expectedBalance: 1250,
+      method: PaymentMethod.CHECK, fundsVerified: true, reference: 'prepaid-project', actor: admin,
+    });
+    expect(f.estimate.status.name).toBe('Pending order review');
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '1500.00', balance: '0.00' });
+    const receipts = JSON.stringify(f.ledger.receipts);
+    await f.cancel();
+    expect(f.estimate.order).toBeNull();
+    const material = {
+      total: '1000.00', paid: '1250.00', creditBalance: '250.00', depositPaid: '0.00',
+      balance: '0.00', fullBalance: null, next: null,
+    };
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ ...material, canRelease: false });
+    await f.approve();
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ ...material, canRelease: true });
+    expect(JSON.stringify(f.ledger.receipts)).toBe(receipts);
+    expect(f.ledger.refunds).toHaveLength(0);
+  });
+
+  it('does not bill a canceled deposit again or credit materials after reviewing a refund', async () => {
+    const f = await paidDeposit(split, 1000, PaymentMethod.CARD);
+    const controller = new PaymentsController(f.service);
+    await f.cancel();
+    const charge = (await f.stripe.paymentIntents.retrieve('pi_cs_deposit')).latest_charge as Stripe.Charge;
+    const refund = { id: 're_deposit', charge: charge.id, amount: 10300, currency: 'usd',
+      status: 'succeeded', created: 1700000100 } as Stripe.Refund;
+    await reconcileChargeRefunds(f.tx, charge, [refund]);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ refundReviewPending: true, fullBalance: null });
+    await f.service.reviewRefund(1, refund.id, {
+      note: 'Reviewed remeasurement refund', allocations: [{ id: f.ledger.allocations[0].id, creditAmount: 0 }],
+    }, admin);
+    const context = await controller.getPublicPaymentContext('customer-link');
+    expect(context).toMatchObject({
+      payment: { type: 'INSTALLMENT', baseAmount: '500.00' }, fullBalance: { amount: '1000.00' },
+      schedule: { total: '1000.00', balance: '1000.00', paid: '0.00', depositPaid: '0.00', refundReviewPending: false },
+    });
+    expect(context.payments?.some(item => item.type === PaymentType.INSTALLATION_DEPOSIT)).toBe(false);
+    await expect(controller.createPublicCheckoutSession('customer-link', {
+      type: PaymentType.INSTALLATION_DEPOSIT, sequence: 1, installationDepositTermsAccepted: true,
+    })).rejects.toThrow(/not available|not due/);
+    expect(f.createSession).not.toHaveBeenCalled();
+    await f.manual(1);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '500.00', balance: '500.00' });
+    expect(f.ledger.refunds).toHaveLength(1);
+  });
+
+  it('collects a real installment after the deposit covered a zero-dollar public checkout', async () => {
+    const f = await paidDeposit(split, 400);
+    const controller = new PaymentsController(f.service);
+    const items = [{ type: PaymentType.INSTALLMENT, sequence: 1 }];
+    await controller.createPublicCheckoutSession('customer-link', { items, expectedBalance: 0 });
+    const event = jest.spyOn(f.stripe.webhooks, 'constructEvent');
+    const confirm = async (id: string, amount: number, intent: string | null) => {
+      event.mockReturnValueOnce({ type: 'checkout.session.completed', data: { object: {
+        id, status: 'complete', payment_status: intent ? 'paid' : 'no_payment_required',
+        amount_total: amount, currency: 'usd', payment_intent: intent,
+      } } } as Stripe.Event);
+      await f.service.handleStripeWebhook(Buffer.from('simulated'), 'signed-test');
+    };
+    await confirm('cs_simulated', 0, null);
+    expect(f.intent).not.toHaveBeenCalled();
+    expect(f.estimate.status.name).toBe('Pending order review');
+    await f.cancel();
+    await expect(f.approve()).rejects.toThrow('outstanding');
+    await expect(controller.getPublicPaymentContext('customer-link')).resolves.toMatchObject({
+      payment: { baseAmount: '200.00' }, fullBalance: { amount: '400.00' },
+      schedule: { total: '400.00', paid: '0.00', balance: '400.00' },
+    });
+    f.createSession.mockResolvedValueOnce({ id: 'cs_material', url: 'https://checkout.stripe.com/simulated' } as any);
+    await controller.createPublicCheckoutSession('customer-link', { items, expectedBalance: 200 });
+    await confirm('cs_material', 20600, 'pi_cs_material');
+    expect(f.estimate.order).toBeNull();
+    await f.approve();
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '200.00', balance: '200.00', canRelease: false });
+  });
+
+  it('requires the material shortfall before admin approval and the remaining installment before release', async () => {
+    const f = await paidDeposit();
+    await f.manual(1);
+    expect(f.estimate.status.name).toBe('Pending order review');
+    const receipts = JSON.stringify(f.ledger.receipts);
+    await f.cancel();
+    const schedule = buildPaymentSchedule(f.estimate)!;
+    expect(schedule).toMatchObject({
+      paid: '250.00', total: '1000.00', balance: '750.00', next: { milestone: 'ORDER', balance: '250.00' },
+    });
+    expect(JSON.stringify(f.ledger.receipts)).toBe(receipts);
+    await expect(f.approve()).rejects.toThrow('outstanding');
+    await f.manual(schedule.next!.sequence);
+    expect(f.estimate.order).toBeNull();
+    await f.approve();
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    f.estimate.order.status.name = 'Ready to pick up';
+    await expect(assertScheduleMilestone(f.tx, 1, 'RELEASE')).rejects.toThrow('release');
+    const release = buildPaymentSchedule(f.estimate)!.next!;
+    expect(release).toMatchObject({ milestone: 'RELEASE', balance: '500.00' });
+    await f.manual(release.sequence);
+    await expect(assertScheduleMilestone(f.tx, 1, 'RELEASE')).resolves.toMatchObject({
+      paid: '1000.00', balance: '0.00', creditBalance: '0.00', canRelease: true,
+    });
   });
 });
 

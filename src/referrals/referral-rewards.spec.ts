@@ -100,6 +100,23 @@ describe('Referral reward pricing', () => {
 });
 
 describe('Referral material payment eligibility', () => {
+  it('does not unlock a reward with a retained deposit or a credit from its refund', () => {
+    const estimate = fixture(defaultPlan);
+    estimate.installationJob.status = 'CANCELED';
+    estimate.paymentPlanSnapshot.installationCanceled = true;
+    const material = { ...amounts, installation: '0.00' };
+    estimate.paymentPlanSnapshot.locked = { amounts: material, rows: planRows(estimate.paymentPlanSnapshot, material, false) };
+    estimate.payments = [
+      { ...estimate.payments[0], baseAmount: '1355.00' },
+      { id: 7, type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250.00',
+        netPaidBaseAmount: '200.00', refundedAmount: '50.00', refundCreditAmount: '50.00' },
+    ];
+    expect(referralMaterialSettlement(estimate).balance.toFixed(2)).toBe('250.00');
+    expect(calculateReferralReward(estimate, custom).reason).toBe('PENDING_PAYMENT');
+    estimate.payments[0].baseAmount = '1605.00';
+    expect(calculateReferralReward(estimate, custom).reason).toBe('AVAILABLE');
+  });
+
   it.each([false, true])('excludes internal custom charges from material and refund credits (scheduled=%s)', scheduled => {
     const estimate = fixture();
     estimate.user = { role: { name: 'dealer' }, dealerMode: 'INTERNAL' };

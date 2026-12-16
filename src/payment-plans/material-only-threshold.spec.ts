@@ -161,6 +161,38 @@ describe('Current material-only threshold for estimates without actual payments'
 });
 
 describe('Actual payment history protects agreed conditions', () => {
+  it('keeps an existing order with a canceled installation on its unmarked agreed plan', async () => {
+    const est = estimate('800.00');
+    savedLock(est);
+    est.status.name = 'Ordered';
+    est.order = { id: 9, status: { name: 'Pending' } };
+    est.installationJob = { status: 'CANCELED' };
+    est.payments = [{ ...payment('250.00'), type: 'INSTALLATION_DEPOSIT' }, payment('150.00')];
+    const db = dbFor(est, '1000.00');
+    const before = JSON.stringify(est);
+    await synchronizeScheduleChanges(db, est.id);
+    expect(await getPaymentSchedule(db, est.id)).toMatchObject({ depositPaid: '250.00', balance: '400.00' });
+    expect(db.globalParameter.findUnique).not.toHaveBeenCalled();
+    expect(JSON.stringify(est)).toBe(before);
+  });
+
+  it('retains a real installment made before cancellation and protects its plan from threshold changes', async () => {
+    const est = estimate('800.00');
+    est.installationJob = { status: 'CANCELED' };
+    const original = { material: '800.00', installation: '500.00', permit: '0.00', city: '0.00' };
+    est.paymentPlanSnapshot.locked = { amounts: original, rows: planRows(est.paymentPlanSnapshot, original, true), at: '2026-01-01' };
+    est.payments = [{ ...payment('250.00'), type: 'INSTALLATION_DEPOSIT' }, payment('100.00')];
+    const db = dbFor(est, '1000.00');
+    await synchronizeScheduleChanges(db, est.id);
+    await synchronizeScheduleChanges(db, est.id);
+    expect(await getPaymentSchedule(db, est.id)).toMatchObject({
+      total: '800.00', paid: '100.00', balance: '700.00', depositPaid: '0.00',
+      rows: [{ balance: '300.00' }, { balance: '400.00' }],
+    });
+    expect(db.globalParameter.findUnique).not.toHaveBeenCalled();
+    expect(db.estimate.update).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     { kind: 'partial installment', record: payment('10.00') },
     { kind: 'zero paid confirmation', record: payment('0.00') },

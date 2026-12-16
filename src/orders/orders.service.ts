@@ -150,7 +150,10 @@ async function withOrderListSummary(db: Prisma.TransactionClient, order: Prisma.
     (activeInstallation && order.extraCharges.some(unpaid));
   let paymentAnchor: 'estimate-payment' | 'order-additional-payments' | null = null;
   if (!['Canceled', 'Cancelled'].includes(order.status.name)) {
-    if (schedule?.next?.status === 'DUE' || order.estimate.payments.some(p => p.type !== PaymentType.INSTALLMENT && !p.refundReviewPending && hasRefundHistory(p) && remainingRefundBalance(p).gt(0) && (!schedule || [PaymentType.DELIVERY, PaymentType.EXTRA].includes(p.type as any)))) {
+    if (schedule?.next?.status === 'DUE' || order.estimate.payments.some(p =>
+      !(job?.status === 'CANCELED' && p.type === PaymentType.INSTALLATION_DEPOSIT) &&
+      p.type !== PaymentType.INSTALLMENT && !p.refundReviewPending && hasRefundHistory(p) &&
+      remainingRefundBalance(p).gt(0) && (!schedule || [PaymentType.DELIVERY, PaymentType.EXTRA].includes(p.type as any)))) {
       paymentAnchor = 'estimate-payment';
     } else if (additionalPaymentDue) {
       paymentAnchor = 'order-additional-payments';

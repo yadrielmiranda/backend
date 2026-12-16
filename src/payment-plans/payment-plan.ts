@@ -146,6 +146,8 @@ export type PlanSnapshot = {
   planId: number | null;
   name: string;
   definition: PlanDefinition;
+  // Se conserva al convertir el estimado en orden. Los planes de órdenes anteriores no se reinterpretan.
+  installationCanceled?: true;
   // Regla vigente al calcular las cuotas; el primer pago conserva su resultado en locked.
   materialOnlyUpfront?: { version: 1; threshold: string };
   locked?: {
@@ -162,6 +164,17 @@ export type PlanSnapshot = {
 export function planSnapshot(value: unknown): PlanSnapshot | null {
   const snapshot = value as PlanSnapshot;
   return snapshot?.version === 1 && snapshot.definition ? snapshot : null;
+}
+
+export function hasRetainedInstallationDeposit(estimate: {
+  installationJob?: { status: string } | null;
+  status?: { name: string } | null;
+  order?: unknown;
+  paymentPlanSnapshot?: unknown;
+}): boolean {
+  return planSnapshot(estimate.paymentPlanSnapshot)?.installationCanceled === true ||
+    (estimate.installationJob?.status === 'CANCELED' &&
+      ((!estimate.order && estimate.status?.name !== 'Ordered') || !estimate.paymentPlanSnapshot));
 }
 export const money = (value: Decimal.Value) =>
   new Decimal(value).toDecimalPlaces(2, Decimal.ROUND_HALF_UP).toFixed(2);
@@ -267,6 +280,7 @@ export function planRows(
 
 export type SchedulePayment = AccountedPayment & {
   id?: number;
+  carriedFromSequence?: number;
   type: string;
   status: string;
   sequence: number;
@@ -278,6 +292,16 @@ export type SchedulePayment = AccountedPayment & {
 // Los recibos anteriores conservan su identidad y tipo en la base de datos.
 // Esta proyección permite descontarlos de la revisión sin cobrar material dos veces.
 export function paymentsForSchedule(snapshot: PlanSnapshot, payments: SchedulePayment[]): SchedulePayment[] {
+  if (snapshot.installationCanceled) {
+    // La remedición conserva su recibo y sus devoluciones fuera del saldo de materiales.
+    payments = payments.filter(payment => payment.type !== 'INSTALLATION_DEPOSIT');
+    if (snapshot.locked) {
+      const sequences = new Set([...snapshot.locked.rows, ...(snapshot.adjustments ?? [])].map(row => row.sequence));
+      // Un abono a una cuota del proyecto que desapareció se aplica una sola vez, en orden.
+      payments = payments.map(payment => payment.type === 'INSTALLMENT' && !sequences.has(payment.sequence)
+        ? { ...payment, carriedFromSequence: payment.sequence, sequence: 1 } : payment);
+    }
+  }
   if (!snapshot.legacyPaymentCredits?.length) return payments;
   const credits = new Map(snapshot.legacyPaymentCredits.map(credit => [credit.paymentId, credit]));
   return payments.map(payment => {
@@ -294,6 +318,7 @@ export function allocateSchedule(
   allPayments: SchedulePayment[],
   available: Milestone[],
   hasOrder: boolean,
+  installationCanceled = false,
 ) {
   // Los pagos históricos vinculados ya llegan como cuotas. Delivery y extras
   // mantienen sus propios saldos y reembolsos incluso en un pago combinado.
@@ -316,6 +341,17 @@ export function allocateSchedule(
   let advanceReview = payments.filter(p => ['INSTALLATION_DEPOSIT', 'PERMIT'].includes(p.type) && p.refundReviewPending)
     .reduce((sum, p) => sum.add(decimalAmount(p.refundReviewBaseAmount)), new Decimal(0));
   let credit = deposit.add(permit).add(reductions).add(advanceCredits);
+  // Una cuota adelantada puede ser mayor que su nuevo importe de materiales.
+  // Aplicar solo el excedente desde la primera cuota evita cobrarlo dos veces.
+  if (installationCanceled) {
+    for (const row of rows) {
+      const amount = new Decimal(row.amount);
+      if (amount.lt(0)) continue;
+      const covered = payments.filter(p => p.type === 'INSTALLMENT' && p.sequence === row.sequence)
+        .reduce((sum, p) => sum.add(paidPrincipal(p)).add(decimalAmount(p.refundCreditAmount)), new Decimal(0));
+      credit = credit.add(Decimal.max(0, covered.minus(amount)));
+    }
+  }
   const ordered = [...rows].sort(
     (a, b) =>
       milestones.indexOf(a.milestone) - milestones.indexOf(b.milestone) ||
@@ -337,9 +373,10 @@ export function allocateSchedule(
     const direct = paid
       .filter((p) => p.type === 'INSTALLMENT' && p.sequence === row.sequence)
       .reduce((sum, p) => sum.add(paidPrincipal(p)), new Decimal(0));
-    credit = credit.add(Decimal.max(0, approvedCredit.minus(Decimal.max(0, originalAmount))));
+    if (!installationCanceled) credit = credit.add(Decimal.max(0, approvedCredit.minus(Decimal.max(0, originalAmount))));
     const applied = Decimal.min(credit, Decimal.max(0, amount.minus(direct)));
-    credit = credit.minus(applied).add(Decimal.max(0, direct.minus(amount)));
+    credit = credit.minus(applied);
+    if (!installationCanceled) credit = credit.add(Decimal.max(0, direct.minus(amount)));
     const balance = Decimal.max(0, amount.minus(direct).minus(applied));
     const directReview = matching.some(p => p.refundReviewPending && decimalAmount(p.refundReviewBaseAmount).gt(0));
     const affectedByAdvanceRefund = advanceReview.gt(0) && balance.gt(0);
@@ -352,7 +389,7 @@ export function allocateSchedule(
       amount: money(amount),
       originalAmount: row.amount,
       approvedCredit: money(approvedCredit),
-      paid: money(direct),
+      paid: money(installationCanceled ? Decimal.min(direct, amount) : direct),
       credit: money(applied),
       balance: money(balance),
       status: review ? ('REVIEW' as const) : balance.eq(0) && !cityFeeUnconfirmed
@@ -368,7 +405,7 @@ export function allocateSchedule(
     !hasOrder &&
     first &&
     !paid.some(
-      (p) => p.type === 'INSTALLMENT' && p.sequence === first.sequence && (p.status === 'PAID' || p.paidAt || p.netPaidBaseAmount != null),
+      (p) => p.type === 'INSTALLMENT' && !p.carriedFromSequence && p.sequence === first.sequence && (p.status === 'PAID' || p.paidAt || p.netPaidBaseAmount != null),
     );
   const next = initialUnconfirmed
     ? available.includes('ORDER') && first.status !== 'REVIEW'

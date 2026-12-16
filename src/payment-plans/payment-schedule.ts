@@ -1,7 +1,7 @@
 import { billingEstimate } from '@/dealer-network/dealer-network';
 import { changeOrderInstallments } from './change-order-installments';
 import { CANCELED_ESTIMATE, assertEstimateNotCanceled, hasEstimatePaymentHistory } from '@/estimates/estimate-lifecycle-policy';
-import { hasRefundHistory, paymentIsCovered } from '@/payments/payment-accounting';
+import { hasRefundHistory, isZeroConfirmation, paymentIsCovered } from '@/payments/payment-accounting';
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { GlobalParameterKey, Prisma } from '@prisma/client';
 import { calculateEstimateDiscount } from '@/estimates/discounts/estimate-discount';
@@ -11,6 +11,7 @@ import {
   paymentsForSchedule,
   defaultPlan,
   effectivePlanDefinition,
+  hasRetainedInstallationDeposit,
   materialOnlyUpfrontStatus,
   Milestone,
   money,
@@ -59,29 +60,45 @@ export async function resolveNewPlan(
   };
 }
 
+type PlanPayment = Parameters<typeof hasEstimatePaymentHistory>[0][number] & {
+  type?: string;
+  stripeSessionId?: string | null;
+  stripePaymentIntentId?: string | null;
+};
+
+// Solo para elegir las cuotas de materiales. El historial completo sigue
+// protegiendo la edición, los permisos y los recibos del estimado.
+function hasPlanPaymentHistory(payments: PlanPayment[], installationCanceled: boolean) {
+  if (!installationCanceled) return hasEstimatePaymentHistory(payments);
+  return hasEstimatePaymentHistory(payments.filter(payment =>
+    payment.type !== 'INSTALLATION_DEPOSIT' &&
+    !(payment.type === 'INSTALLMENT' && isZeroConfirmation(payment))));
+}
+
+function hasOpenCheckout(payments: PlanPayment[]) {
+  return payments.some(payment => (payment.status === 'PENDING' && payment.stripeSessionId) ||
+    (payment.stripePaymentIntentId && !payment.stripeSessionId));
+}
+
 // Los estimados sin pagos usan la configuración vigente, sin depender de su fecha.
 // La lectura no escribe registros; el checkout guarda las condiciones al cobrar.
 export async function withCurrentPaymentPlan<T extends {
   paymentPlanSnapshot?: unknown;
-  payments?: Array<Parameters<typeof hasEstimatePaymentHistory>[0][number] & {
-    stripeSessionId?: string | null;
-    stripePaymentIntentId?: string | null;
-  }>;
+  payments?: PlanPayment[];
   installationJob?: { status: string } | null;
+  order?: unknown;
 }>(db: Prisma.TransactionClient, estimate: T): Promise<T> {
-  const snapshot = planSnapshot(estimate.paymentPlanSnapshot);
+  const snapshot = paymentPlanForEstimate(estimate);
   if (!snapshot) return estimate;
-  if (hasEstimatePaymentHistory(estimate.payments ?? [])) {
+  if (snapshot !== estimate.paymentPlanSnapshot) estimate = { ...estimate, paymentPlanSnapshot: snapshot };
+  if (hasPlanPaymentHistory(estimate.payments ?? [], Boolean(snapshot.installationCanceled && !estimate.order))) {
     if (snapshot.locked || !snapshot.materialOnlyUpfront) return estimate;
     const preserved = { ...snapshot };
     delete preserved.materialOnlyUpfront;
     return { ...estimate, paymentPlanSnapshot: preserved };
   }
   if (estimate.installationJob && estimate.installationJob.status !== 'CANCELED') return estimate;
-  if (estimate.payments?.some(payment =>
-    (payment.status === 'PENDING' && payment.stripeSessionId) ||
-    (payment.stripePaymentIntentId && !payment.stripeSessionId),
-  )) return estimate;
+  if (hasOpenCheckout(estimate.payments ?? [])) return estimate;
   const parameter = await db.globalParameter.findUnique({
     where: { key: GlobalParameterKey.MATERIAL_ONLY_UPFRONT_THRESHOLD },
   });
@@ -120,8 +137,28 @@ export function scheduleAmounts(estimate: any): ScheduleAmounts {
   };
 }
 
-export function buildPaymentSchedule(estimate: any) {
+// El anticipo cubre la remedición si se cancela antes de crear la orden.
+// Conservamos el plan contratado y sus abonos, pero cambian las cuotas aplicables.
+export function paymentPlanForEstimate(estimate: any): PlanSnapshot | null {
   const snapshot = planSnapshot(estimate?.paymentPlanSnapshot);
+  if (!snapshot || snapshot.installationCanceled || !hasRetainedInstallationDeposit(estimate) ||
+      !hasEstimatePaymentHistory((estimate.payments ?? []).filter((p: any) => p.type === 'INSTALLATION_DEPOSIT')))
+    return snapshot;
+  const materialPlan: PlanSnapshot = { ...snapshot, installationCanceled: true };
+  delete materialPlan.materialOnlyUpfront;
+  delete materialPlan.locked;
+  delete materialPlan.adjustments;
+  if (snapshot.locked && hasPlanPaymentHistory(estimate.payments, true)) {
+    const amounts = scheduleAmounts(estimate);
+    materialPlan.locked = {
+      amounts, rows: planRows(materialPlan, amounts, false), withInstallation: false, at: snapshot.locked.at,
+    };
+  }
+  return materialPlan;
+}
+
+export function buildPaymentSchedule(estimate: any) {
+  const snapshot = paymentPlanForEstimate(estimate);
   if (!snapshot) return null;
   const job =
     estimate.installationJob?.status === 'CANCELED'
@@ -191,7 +228,11 @@ export function buildPaymentSchedule(estimate: any) {
     paymentsForSchedule(snapshot, estimate.payments ?? []),
     available,
     Boolean(estimate.order),
+    snapshot.installationCanceled,
   );
+  // Una devolución pendiente sigue bloqueando el pago completo, aun fuera del plan.
+  if (snapshot.installationCanceled && estimate.payments?.some((p: any) => p.refundReviewPending))
+    allocation.refundReviewPending = true;
   // La cuota inicial puede volver a tener saldo después de una devolución.
   // Solo cambia su presentación; la orden y los importes permanecen intactos.
   const initialInstallment = allocation.rows.find(
@@ -249,6 +290,7 @@ export function buildPaymentSchedule(estimate: any) {
   const estimateCanceled = estimate.status?.name === CANCELED_ESTIMATE;
   return {
     ...allocation,
+    ...(snapshot.installationCanceled && { installationCanceled: true }),
     ...((materialRevisionPending || estimateCanceled) ? { next: null } : {}),
     estimateCanceled,
     materialRevisionPending,
@@ -291,10 +333,11 @@ export async function installmentContext(
   preview = false,
   allowAdvance = false,
 ) {
-  const estimate = await withCurrentPaymentPlan(db, await db.estimate.findUniqueOrThrow({
+  const persisted = await db.estimate.findUniqueOrThrow({
     where: { id: estimateId },
     include: scheduleInclude,
-  }));
+  });
+  const estimate = await withCurrentPaymentPlan(db, persisted);
   assertEstimateNotCanceled(estimate);
   const snapshot = planSnapshot(estimate.paymentPlanSnapshot);
   if (!snapshot)
@@ -313,6 +356,7 @@ export async function installmentContext(
     throw new ConflictException(
       'This installment is not available for payment. Refresh the payment schedule.',
     );
+  const savePlan = !preview && (!snapshot.locked || snapshot !== persisted.paymentPlanSnapshot);
   if (!preview && !snapshot.locked) {
     const amounts = scheduleAmounts(estimate);
     const withInstallation = Boolean(estimate.installationJob && estimate.installationJob.status !== 'CANCELED');
@@ -326,6 +370,8 @@ export async function installmentContext(
       } : {}),
       at: new Date().toISOString(),
     };
+  }
+  if (savePlan) {
     await db.estimate.update({
       where: { id: estimateId },
       data: {
@@ -346,8 +392,19 @@ export async function synchronizeScheduleChanges(
     where: { id: estimateId },
     include: scheduleInclude,
   });
-  const snapshot = planSnapshot(estimate?.paymentPlanSnapshot);
-  if (!estimate || !snapshot?.locked) return;
+  const snapshot = paymentPlanForEstimate(estimate);
+  if (!estimate || !snapshot) return;
+  if (snapshot !== estimate.paymentPlanSnapshot) {
+    if (hasOpenCheckout(estimate.payments))
+      throw new ConflictException('Cancel the open checkout before changing the payment schedule.');
+    const current = await withCurrentPaymentPlan(db, { ...estimate, paymentPlanSnapshot: snapshot });
+    await db.estimate.update({
+      where: { id: estimateId },
+      data: { paymentPlanSnapshot: current.paymentPlanSnapshot as unknown as Prisma.InputJsonValue },
+    });
+    return;
+  }
+  if (!snapshot.locked) return;
   const job =
     estimate.installationJob?.status === 'CANCELED'
       ? null
@@ -356,7 +413,7 @@ export async function synchronizeScheduleChanges(
     ? !estimate.order && !estimate.payments.some(
       payment => payment.type === 'INSTALLMENT' && (payment.status === 'PAID' || payment.netPaidBaseAmount != null),
     )
-    : !hasEstimatePaymentHistory(estimate.payments);
+    : !hasPlanPaymentHistory(estimate.payments, Boolean(snapshot.installationCanceled && !estimate.order));
   const scopeChanged = snapshot.locked.withInstallation !== undefined &&
     snapshot.locked.withInstallation !== Boolean(job);
   // Una instalación recién solicitada tiene cotización preliminar. Sin pagos,
@@ -374,12 +431,7 @@ export async function synchronizeScheduleChanges(
     )
   )
     return;
-  if (
-    estimate.payments.some((p) =>
-      (p.status === 'PENDING' && p.stripeSessionId) ||
-      (p.stripePaymentIntentId && !p.stripeSessionId),
-    )
-  )
+  if (hasOpenCheckout(estimate.payments))
     throw new ConflictException(
       'Cancel the open checkout before changing the payment schedule.',
     );
@@ -401,7 +453,9 @@ export async function synchronizeScheduleChanges(
   const cityDelta = new Prisma.Decimal(current.city).minus(previous.city);
   const withoutCityChange = { ...current, city: previous.city };
   const adjustments = [...(snapshot.adjustments ?? [])];
-  const nextSequence = () => Math.max(100, ...adjustments.map(row => row.sequence)) + 1;
+  const previousSequences = snapshot.installationCanceled
+    ? estimate.payments.filter(p => p.type === 'INSTALLMENT').map(p => p.sequence) : [];
+  const nextSequence = () => Math.max(100, ...previousSequences, ...adjustments.map(row => row.sequence)) + 1;
   const changedBases = (['material', 'installation', 'permit'] as const)
     .some(key => current[key] !== previous[key]);
   if (changedBases) {

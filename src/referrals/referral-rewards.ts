@@ -3,8 +3,8 @@ import Decimal from 'decimal.js';
 import { calculateDealerEarnings } from '@/common/dealer-earnings';
 import { calculateMaterialProfitBases } from '@/common/material-profit-bases';
 import type { EarningsPlanSnapshot } from '@/earnings-plans/earnings-plan';
-import { buildPaymentSchedule, scheduleAmounts, scheduleInclude } from '@/payment-plans/payment-schedule';
-import { paymentsForSchedule, planSnapshot } from '@/payment-plans/payment-plan';
+import { buildPaymentSchedule, paymentPlanForEstimate, scheduleAmounts, scheduleInclude } from '@/payment-plans/payment-schedule';
+import { paymentsForSchedule } from '@/payment-plans/payment-plan';
 import { decimalAmount, paidPrincipal } from '@/payments/payment-accounting';
 import { installmentProcessingComponents, refundedProcessingComponents } from '@/payments/processing-cost-snapshot';
 import { internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
@@ -65,7 +65,7 @@ export function referralMaterialSettlement(estimate: any): MaterialSettlement {
   const withInstallation = Boolean(estimate.installationJob && estimate.installationJob.status !== 'CANCELED');
   const customMaterial = new Decimal(withInstallation ? 0 : internalCustomerChargeAdditionsForEstimate(estimate).custom);
   const gross = new Decimal(amounts.material).minus(customMaterial);
-  const snapshot = planSnapshot(estimate.paymentPlanSnapshot);
+  const snapshot = paymentPlanForEstimate(estimate);
   const payments = estimate.payments ?? [];
   if (!snapshot) {
     const material = payments.filter((payment: any) => payment.type === 'MATERIAL');
