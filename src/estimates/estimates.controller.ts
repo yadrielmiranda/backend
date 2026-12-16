@@ -64,8 +64,15 @@ export class EstimatesController {
   @Get(':id/discount')
   @PrivateProfitDetail()
   async getDiscount(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
-    const estimate = presentApiResponse(await this.estimatesService.findOneForUser(id, req.user as AuthUser), req.user as AuthUser, true);
+    const user = req.user as AuthUser;
+    const estimate = presentApiResponse(await this.estimatesService.findOneForUser(id, user), user, true);
+    const job = estimate.installationJob;
     return {
+      ...(user.role?.name === 'operator' && user.id !== estimate.idUser && {
+        installationJob: job ? { id: job.id, status: job.status } : null,
+        installationSummary: estimate.installationSummary,
+        installationAllowsMaterialEdit: estimate.installationAllowsMaterialEdit,
+      }),
       ...(estimate.dealerNetwork ? { dealerNetwork: estimate.dealerNetwork, subdealerEarnings: estimate.subdealerEarnings } : {}),
       config: estimate.manualDiscount ?? null,
       summary: estimate.manualDiscountSummary ?? null,

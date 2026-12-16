@@ -5825,12 +5825,12 @@ export class InstallationWorkflowService {
     }
   }
 
-  async assertEstimateEditAllowed(
+  // This is only the installation lock. Estimate access, payment history,
+  // status and pending material revisions are checked separately.
+  async installationAllowsMaterialEdit(
     estimateId: number,
-    user: AuthUser,
-    customerDetailsOnly = false,
     tx: PrismaTransactionClient = this.prisma,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const job = await tx.installationJob.findUnique({
       where: { estimateId },
       select: {
@@ -5848,18 +5848,22 @@ export class InstallationWorkflowService {
         },
       },
     });
-    if (!job) return;
-    if (canEditUnpaidWaivedInstallation(job)) {
-      return;
-    }
+    if (!job || canEditUnpaidWaivedInstallation(job)) return true;
     const depositCheckoutStarted = job.payments.some(
       (payment) =>
         payment.status === PaymentStatus.PAID ||
         Boolean(payment.stripeSessionId),
     );
-    if (canOwnerEditInstallationEstimate(job.status, depositCheckoutStarted)) {
-      return;
-    }
+    return canOwnerEditInstallationEstimate(job.status, depositCheckoutStarted);
+  }
+
+  async assertEstimateEditAllowed(
+    estimateId: number,
+    user: AuthUser,
+    customerDetailsOnly = false,
+    tx: PrismaTransactionClient = this.prisma,
+  ): Promise<void> {
+    if (await this.installationAllowsMaterialEdit(estimateId, tx)) return;
     throw new BadRequestException(
       'This estimate is locked after payment starts or while an installation revision is in progress. Material changes must use the Estimate revision workflow.',
     );

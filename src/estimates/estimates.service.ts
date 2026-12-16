@@ -167,6 +167,7 @@ type PieceWithRelations = Piece & {
 export type EstimateWithRelations = Estimate & {
   fulfillmentSummary?: ReturnType<typeof reportFulfillmentSummary>;
   materialPaymentLocked?: boolean;
+  installationAllowsMaterialEdit?: boolean;
   networkProfitBreakdown?: NetworkProfitBreakdown | null;
   dealerEarnings?: DealerEarningsSummary | null;
   materialProfits?: ReferralMaterialProfitsSummary | null;
@@ -1029,10 +1030,17 @@ export class EstimatesService {
     const { customerCharges: _customerCharges, fulfillment: _fulfillment, ...estimateResult } = estimate;
     const fulfillmentSummary = viewer && ['admin', 'dealer', 'client'].includes(viewer.role?.name ?? '') &&
       canViewEstimateFulfillment(estimate, viewer) ? reportFulfillmentSummary(estimate) : null;
+    // A non-owner operator cannot fetch the installation. Its report quote
+    // excludes rejected revisions, so use the same lock as a material update.
+    const operatorView = viewer?.role?.name === 'operator' && viewer.id !== estimate.idUser;
 
     return {
       ...(estimateResult as any),
       ...(fulfillmentSummary && { fulfillmentSummary }),
+      ...(operatorView && {
+        installationAllowsMaterialEdit: !installationJob ||
+          await this.installationWorkflow.installationAllowsMaterialEdit(estimate.id),
+      }),
       ...estimatePaymentState(estimate.payments),
       ...await buildDetailProfitReport(this.prisma, estimate),
       dealerNetwork: networkPresentation(estimate),

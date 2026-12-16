@@ -105,6 +105,13 @@ const orderListInclude = {
   },
 } satisfies Prisma.OrderInclude;
 
+// Keep the complete job for pricing and payment checks. The operator's order
+// view only needs its identity and stage alongside the commercial summary.
+function operatorEstimate<T extends { installationJob: { id: number; status: InstallationJobStatus } | null }>(estimate: T) {
+  const { installationJob: job, ...summary } = estimate;
+  return { ...summary, installationJob: job ? { id: job.id, status: job.status } : null };
+}
+
 function withOrderEstimateSummary(estimate: Prisma.OrderGetPayload<{ include: typeof orderDetailsInclude }>['estimate']) {
   const installationSummary = buildEstimateInstallationSummary(estimate.installationJob);
   const { customerCharges, ...result } = estimate;
@@ -760,7 +767,10 @@ export class OrdersService {
     const roleName = getRoleName(user);
 
     if (roleName === 'admin' || roleName === 'operator') {
-      return this.findAll();
+      const orders = await this.findAll();
+      return roleName === 'operator'
+        ? orders.map(order => ({ ...order, estimate: operatorEstimate(order.estimate) }))
+        : orders;
     }
 
     const orders = await this.prisma.order.findMany({
@@ -780,6 +790,11 @@ export class OrdersService {
   async findOneForUser(id: number, user: AuthUser) {
     const roleName = getRoleName(user);
 
+    if (roleName === 'admin' || roleName === 'operator') {
+      const order = await this.findOne(id);
+      return roleName === 'operator' ? { ...order, estimate: operatorEstimate(order.estimate) } : order;
+    }
+
     const order = await this.prisma.order.findUnique({
       where: { id },
       include: orderDetailsInclude,
@@ -790,8 +805,6 @@ export class OrdersService {
     const paymentSchedule = await getPaymentSchedule(this.prisma, order.idEst);
     const estimate = withOrderEstimateSummary(order.estimate);
     const earnings = await buildDetailProfitReport(this.prisma, { ...order.estimate, order });
-    if (roleName === 'admin' || roleName === 'operator') return { ...order, estimateFulfillment: orderFulfillmentPresentation(order.estimateFulfillment), ...earnings, estimate, paymentSchedule };
-
     if (!await canAccessOwner(this.prisma, order.userId, user)) {
       throw new NotFoundException(`Order with ID #${id} not found.`);
     }

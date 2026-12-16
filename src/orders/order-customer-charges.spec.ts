@@ -1,4 +1,6 @@
 import { OrdersService } from './orders.service';
+import { OrdersController } from './orders.controller';
+import { presentApiResponse } from '@/common/response-privacy.interceptor';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
 
 function fixture(estimateFulfillment?: any) {
@@ -24,6 +26,7 @@ function fixture(estimateFulfillment?: any) {
   const order = { id: 1, idEst: 9, userId: 7, status: { name: 'Pending' }, estimate, estimateFulfillment, deliveries: [], extraCharges: [] };
   const selectedOrder = (query: any) => {
     const selection = query.include.estimate.include.installationJob.include.quotes;
+    if (!estimate.installationJob) return order;
     let quotes = [...estimate.installationJob.quotes].sort((left, right) => right.version - left.version);
     if (selection.where?.status?.not) quotes = quotes.filter(quote => quote.status !== selection.where.status.not);
     if (selection.take) quotes = quotes.slice(0, selection.take);
@@ -39,6 +42,46 @@ function fixture(estimateFulfillment?: any) {
 }
 
 describe('Order customer installation prices', () => {
+  it.each(['CANCELED', null])('preserves %s installation state without reporting obsolete charges', async status => {
+    const { service, estimate } = fixture();
+    if (status) estimate.installationJob.status = status;
+    else estimate.installationJob = null;
+    const operator = { id: 2, role: { name: 'operator' } } as const;
+    for (const order of [await service.findOneForUser(1, operator), ...await service.findAllForUser(operator)]) {
+      expect(order.estimate.installationJob).toEqual(status ? { id: 3, status } : null);
+      expect(order.estimate.installationSummary).toBeNull();
+    }
+  });
+
+  it.each([2, 7])('limits installation details for operator %s without changing order pricing', async id => {
+    const { service, estimate } = fixture();
+    const controller = new OrdersController(service);
+    const user = { id, role: { name: 'operator' } } as const;
+    const req = { user } as any;
+    const job = estimate.installationJob;
+    Object.assign(job, { internalNotes: 'private notes', permit: { permitFeeSnapshot: '50', cityFee: null, number: 'private permit' } });
+    Object.assign(job.quotes[0], { status: 'APPROVED', providerCostSnapshot: '410' });
+    Object.assign(job.quotes[0].lines[0], { rate: '75', rateAdjustmentSnapshot: 'private rate' });
+    job.quotes.unshift({ ...job.quotes[0], version: 2, status: 'REJECTED', total: '900' });
+    const before = JSON.stringify(estimate);
+    const listed = (await controller.findAll(req))[0];
+    const detail = await controller.findOne(1, req);
+    const admin = await controller.findOne(1, { user: { id: 1, role: { name: 'admin' } } } as any);
+    for (const order of [listed, detail]) {
+      expect(order.estimate.installationJob).toEqual({ id: 3, status: 'REQUESTED' });
+      const view = presentApiResponse(order, user, true);
+      expect(view.estimate.installationSummary).toMatchObject({
+        quoteStatus: 'APPROVED', installationTotal: '525.00', permitIncluded: true, permitFee: '50.00',
+      });
+      expect(view.estimate.rateT).toBe(estimate.rateT);
+      expect(view.estimate.customerChargesSummary).toEqual(admin.estimate.customerChargesSummary);
+      expect(view.dealerEarnings).toEqual(admin.dealerEarnings);
+      expect(JSON.stringify(view)).not.toContain('private ');
+    }
+    expect(admin.estimate.installationJob).toHaveProperty('quotes.0.lines.0.rate', '75');
+    expect(JSON.stringify(estimate)).toBe(before);
+  });
+
   it('keeps the saved destination private from an external ancestor without billing rights', async () => {
     const { service, db } = fixture({ choice: 'DELIVERY', quote: { destination: { street: 'Private' } } });
     const ancestor = { id: 8, role: { name: 'dealer' } } as const;
