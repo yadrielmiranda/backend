@@ -5,6 +5,7 @@ import {
   InstallationQuoteStatus,
 } from "@prisma/client";
 import Decimal from "decimal.js";
+import { isMaterialPaymentLocked } from "@/estimates/estimate-lifecycle-policy";
 
 export function canViewAllInstallations(
   roleName: string | null | undefined,
@@ -220,8 +221,8 @@ export function canOwnerEditInstallationEstimate(
 }
 
 export function hasStartedInstallationPayment(payments: Array<{
-  status: string;
-  paidAt?: Date | null;
+  status?: string;
+  paidAt?: Date | string | null;
   stripeSessionId?: string | null;
 }>): boolean {
   return payments.some((payment) =>
@@ -229,16 +230,20 @@ export function hasStartedInstallationPayment(payments: Array<{
     payment.paidAt != null || Boolean(payment.stripeSessionId));
 }
 
+export function isInstallationRequestLocked(payments: Parameters<typeof isMaterialPaymentLocked>[0]): boolean {
+  return isMaterialPaymentLocked(payments) || hasStartedInstallationPayment(payments);
+}
+
 export function canEditUnpaidWaivedInstallation(job: {
   status: InstallationJobStatus;
   dealerMeasurementsAcceptedAt: Date | null;
-  estimate: { status: { name: string }; order?: unknown; payments: Parameters<typeof hasStartedInstallationPayment>[0] };
+  estimate: { status: { name: string }; order?: unknown; payments: Parameters<typeof isInstallationRequestLocked>[0] };
   quotes: Array<{ status: InstallationQuoteStatus; approvalReason: InstallationQuoteReason; submittedAt?: Date | null }>;
 }): boolean {
   const quote = job.quotes[0];
   return Boolean(job.dealerMeasurementsAcceptedAt &&
     job.estimate.status.name === 'Active' && !job.estimate.order &&
-    !hasStartedInstallationPayment(job.estimate.payments) &&
+    !isInstallationRequestLocked(job.estimate.payments) &&
     (job.status === InstallationJobStatus.MATERIAL_PAYMENT_PENDING ||
       job.status === InstallationJobStatus.PERMIT_PAYMENT_PENDING) &&
     quote?.status === InstallationQuoteStatus.APPROVED &&

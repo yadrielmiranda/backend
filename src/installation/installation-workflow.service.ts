@@ -8,7 +8,7 @@ import { networkSnapshot, networkPieceTotals, billingAccountId, canAccessOwner, 
 import { assertNetworkEstimateCanProceed } from '@/dealer-network/network-access';
 import { fulfillmentChanged } from '@/deliveries/estimate-fulfillment-policy';
 import { assertNoOpenMaterialCheckout, assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
-import { CANCELED_ESTIMATE, assertEstimateNotCanceled, hasEstimatePaymentHistory } from '@/estimates/estimate-lifecycle-policy';
+import { CANCELED_ESTIMATE, assertEstimateNotCanceled, estimatePaymentLockSelect, hasEstimatePaymentHistory, isMaterialPaymentLocked } from '@/estimates/estimate-lifecycle-policy';
 import { randomUUID } from 'crypto';
 import { PromotionsService } from '@/promotions/promotions.service';
 import { installationAddress } from './installation-address';
@@ -82,7 +82,7 @@ import {
   calculateInstallationBalance,
   canOwnerEditInstallationEstimate,
   canEditUnpaidWaivedInstallation,
-  hasStartedInstallationPayment,
+  isInstallationRequestLocked,
   createEstimateRevisionPieceFingerprint,
   didInstallationMeasurementPricingInputChange,
   canViewAllInstallations,
@@ -1961,7 +1961,7 @@ export class InstallationWorkflowService {
       include: {
         status: true,
         order: true,
-        payments: { include: { receipts: { select: { id: true }, take: 1 } } },
+        payments: { select: estimatePaymentLockSelect },
         fulfillment: { select: { choice: true } },
         installationJob: true,
         user: { include: { role: true } },
@@ -1992,12 +1992,13 @@ export class InstallationWorkflowService {
       );
     }
     // A draft opened before another session confirmed pickup or delivery cannot replace it.
-    if (!hasEstimatePaymentHistory(estimate.payments) &&
+    const hasPaymentHistory = hasEstimatePaymentHistory(estimate.payments);
+    if (!hasPaymentHistory &&
         (estimate.fulfillment?.choice === 'DELIVERY' || estimate.fulfillment?.choice === 'PICKUP')) {
       throw fulfillmentChanged();
     }
     if (
-      estimate.payments.some(
+      isMaterialPaymentLocked(estimate.payments) || estimate.payments.some(
         (payment) =>
           payment.status === PaymentStatus.PAID || payment.stripeSessionId,
       )
@@ -2096,7 +2097,7 @@ export class InstallationWorkflowService {
       include: { quotes: true, measurements: true },
     });
 
-    if (!hasEstimatePaymentHistory(estimate.payments)) {
+    if (!hasPaymentHistory) {
       const selection = { choice: 'INSTALLATION' as const, quote: Prisma.DbNull,
         revision: randomUUID(), acceptedAt: new Date(), acceptedById: user.id };
       await tx.estimateFulfillment.upsert({ where: { estimateId },
@@ -2370,7 +2371,7 @@ export class InstallationWorkflowService {
     user: AuthUser,
   ) {
     const currentJob = await this.findJob(jobId, user);
-    if (hasStartedInstallationPayment(currentJob.estimate.payments ?? []) || currentJob.estimate.order) {
+    if (isInstallationRequestLocked(currentJob.estimate.payments ?? []) || currentJob.estimate.order) {
       throw new BadRequestException('Installation details can only be changed before payment starts.');
     }
     if (dto.installationAddressConfirmed !== true) throw new BadRequestException('Confirm the installation address.');
@@ -2408,7 +2409,7 @@ export class InstallationWorkflowService {
             include: {
               status: true,
               order: true,
-              payments: true,
+              payments: { select: estimatePaymentLockSelect },
               user: { include: { role: true } },
             },
           },
@@ -2441,7 +2442,7 @@ export class InstallationWorkflowService {
       const editableWaiver = canEditUnpaidWaivedInstallation(job);
       if (
         (!editableWaiver && job.status !== InstallationJobStatus.DEPOSIT_PAYMENT_PENDING) ||
-        hasStartedInstallationPayment(job.estimate.payments)
+        isInstallationRequestLocked(job.estimate.payments)
       ) {
         throw new BadRequestException(
           'Installation details can only be changed before payment starts.',
@@ -2629,7 +2630,7 @@ export class InstallationWorkflowService {
           where: { id: jobId },
           include: {
             payments: true,
-            estimate: { include: { status: true, order: true, payments: true } },
+            estimate: { include: { status: true, order: true, payments: { select: estimatePaymentLockSelect } } },
             quotes: { orderBy: { version: 'desc' }, take: 1 },
           },
         });
@@ -2645,7 +2646,7 @@ export class InstallationWorkflowService {
           throw new BadRequestException('Installation can only be removed before payment starts and before later revisions.');
         }
         if (current.status === InstallationJobStatus.DEPOSIT_PAYMENT_PENDING &&
-          hasStartedInstallationPayment(current.estimate.payments)) {
+          isInstallationRequestLocked(current.estimate.payments)) {
           throw new BadRequestException('Installation can only be removed before payment starts.');
         }
         const estimate = await tx.estimate.findUnique({
@@ -5807,7 +5808,7 @@ export class InstallationWorkflowService {
         dealerMeasurementsAcceptedAt: true,
         estimate: { select: {
           status: { select: { name: true } }, order: { select: { id: true } },
-          payments: { select: { status: true, paidAt: true, stripeSessionId: true } },
+          payments: { select: estimatePaymentLockSelect },
         } },
         quotes: { orderBy: { version: 'desc' }, take: 1,
           select: { status: true, approvalReason: true, submittedAt: true } },

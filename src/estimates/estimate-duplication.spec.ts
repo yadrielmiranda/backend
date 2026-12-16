@@ -60,7 +60,11 @@ function fixture() {
     product: { findUnique: jest.fn(async () => ({ kind: 'GLAZED_UNIT' })) },
     energyRating: { findMany: jest.fn(async () => []) },
     estimate: {
-      findUnique: jest.fn(async ({ where }) => where.id === 1 ? json(source) : created.find(e => e.id === where.id)),
+      findUnique: jest.fn(async ({ where, include }) => {
+        if (where.id === 1) return json(source);
+        const estimate = created.find(e => e.id === where.id);
+        return estimate && include?.payments ? { ...estimate, payments: [] } : estimate;
+      }),
       create: jest.fn(async ({ data }) => {
         const copy = { ...data, id: 100 + created.length };
         created.push(copy); return copy;

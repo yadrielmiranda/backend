@@ -757,6 +757,18 @@ describe('Editing and removing an unpaid installation after waiving its deposit'
     },
   );
 
+  it('keeps a waived installation locked after a partial payment and canceled retry', async () => {
+    const f = fixture();
+    await f.workflow.acceptDealerMeasurements(f.job.id, dealer);
+    f.estimate.payments.push({ type: 'INSTALLMENT', status: 'CANCELED', stripeSessionId: null,
+      paidAt: null, netPaidBaseAmount: new Prisma.Decimal(100) });
+    await expect(f.workflow.assertEstimateEditAllowed(f.estimate.id, dealer, false, f.tx)).rejects.toThrow('locked');
+    await expect(f.workflow.updateInstallationRequest(f.job.id, { ...confirmedAddress, permitRequested: false }, dealer))
+      .rejects.toThrow('before payment starts');
+    await expect(f.workflow.cancelInstallation(f.job.id, {}, dealer)).rejects.toThrow('before payment starts');
+    expect(f.tx.installationJob.delete).not.toHaveBeenCalled();
+  });
+
   it.each(['PAID', 'REFUNDED'])(
     'does not remove a waived installation with a %s project payment', async (status) => {
       const f = fixture();

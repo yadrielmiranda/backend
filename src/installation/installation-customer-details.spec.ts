@@ -164,6 +164,28 @@ function fixture(role: 'dealer' | 'client' = 'dealer') {
 }
 
 describe('Customer details at installation commitment', () => {
+  it.each([
+    { choice: 'PICKUP', status: 'CANCELED', netPaidBaseAmount: '100.00' },
+    { choice: 'DELIVERY', status: 'EXPIRED', _count: { receipts: 1 } },
+    { choice: 'PICKUP', status: 'FAILED', refundedAmount: '100.00' },
+  ])('cannot create an installation over $choice after a paid installment retry is $status', async ({ choice, ...payment }) => {
+    const f = fixture();
+    f.estimate.fulfillment = { choice };
+    f.estimate.payments.push({ type: 'INSTALLMENT', stripeSessionId: null, paidAt: null, ...payment });
+    await expect(f.workflow.requestInstallation(1, { ...confirmedAddress, permitRequested: false }, f.actor))
+      .rejects.toThrow('after checkout has started');
+    expect(f.tx.installationJob.create).not.toHaveBeenCalled();
+    expect(f.tx.estimateFulfillment.upsert).not.toHaveBeenCalled();
+  });
+
+  it('allows an installation after a canceled first attempt with no payment or selected method', async () => {
+    const f = fixture();
+    f.estimate.payments.push({ type: 'INSTALLMENT', status: 'CANCELED', originalBaseAmount: '500.00', _count: { receipts: 0 } });
+    await expect(f.workflow.requestInstallation(1, { ...confirmedAddress, permitRequested: false }, f.actor))
+      .resolves.toHaveProperty('id', 3);
+    expect(f.tx.estimateFulfillment.upsert).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['DELIVERY', 'PICKUP'])('does not overwrite %s selected while the installation request was open', async choice => {
     const f = fixture();
     f.tx.$queryRaw.mockImplementationOnce(() => {

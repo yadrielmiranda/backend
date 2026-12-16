@@ -168,6 +168,61 @@ function fixture() {
   };
 }
 
+describe('Payment protection across installment retries', () => {
+  it.each([
+    { netPaidBaseAmount: '0.01' },
+    { receipts: [{ id: 10 }] },
+    { netPaidBaseAmount: '0', refundedAmount: '100' },
+    { refundCreditAmount: '25' },
+    { refundReviewPending: true },
+    { paidAt: new Date('2026-01-01') },
+    { status: 'REFUNDED' },
+  ])('protects active and previously expired estimates with history %j', async history => {
+    const f = fixture();
+    f.estimate().payments = [
+      { type: 'INSTALLMENT', status: 'CANCELED', originalBaseAmount: '500' },
+      { type: 'INSTALLMENT', status: 'EXPIRED', stripeSessionId: null, ...history },
+    ];
+    for (const status of ['Active', 'Expired']) {
+      f.estimate().status.name = status;
+      await expect(f.service.recalculateEstimate(1, dealer)).rejects.toThrow('payment process');
+    }
+    expect(f.calculate).not.toHaveBeenCalled();
+    expect(f.tx.estimate.update).not.toHaveBeenCalled();
+  });
+
+  it('keeps cancellation of a first unfunded checkout reversible', async () => {
+    const f = fixture();
+    f.estimate().payments = [{
+      type: 'INSTALLMENT', status: 'CANCELED', stripeSessionId: null,
+      originalBaseAmount: '500', baseAmount: '100', netPaidBaseAmount: '0', receipts: [],
+    }];
+    const result = await f.service.recalculateEstimate(1, dealer);
+    expect(result.materialPaymentLocked).toBe(false);
+    expect(f.calculate).toHaveBeenCalledTimes(1);
+  });
+
+  it('excludes funded retries in the same update that expires unpaid estimates', async () => {
+    const f = fixture();
+    f.tx.estimate.updateMany = jest.fn();
+    await f.service.expireOldActiveEstimatesJob();
+    const { where } = f.tx.estimate.updateMany.mock.calls[0][0];
+    expect(where).toMatchObject({ order: null, expiresAt: { lt: expect.any(Date) } });
+    expect(where.payments.none.OR).toEqual([
+      { status: 'PAID' },
+      { stripeSessionId: { not: null } },
+      {
+        type: { in: ['MATERIAL', 'INSTALLMENT'] },
+        OR: expect.arrayContaining([
+          { status: 'REFUNDED' }, { paidAt: { not: null } }, { receipts: { some: {} } },
+          { netPaidBaseAmount: { gt: 0 } }, { refundedAmount: { gt: 0 } },
+          { refundCreditAmount: { gt: 0 } }, { refundReviewPending: true },
+        ]),
+      },
+    ]);
+  });
+});
+
 describe('Recalculation dimension errors', () => {
   it.each([[' W-03 ', 'W-03'], ['   ', 'ID #3']])('identifies the failing piece using mark %p', async (mark, label) => {
     const f = fixture();

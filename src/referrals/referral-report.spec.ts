@@ -160,7 +160,8 @@ describe('Order and estimate referral financial report paths', () => {
   it('reports liability in the estimate list and fetches material bases', async () => {
     const { estimates, prisma } = services(); expectCost((await estimates.estimates({}))[0]);
     expect(prisma.estimate.findMany.mock.calls[0][0].include).toMatchObject({
-      order: { include: { referralReward: { select: { terms: true } } } }, pieces: { select: { rate: true, qty: true } }, payments: true,
+      order: { include: { referralReward: { select: { terms: true } } } }, pieces: { select: { rate: true, qty: true } },
+      payments: { include: { _count: { select: { receipts: true } } } },
     });
   });
 

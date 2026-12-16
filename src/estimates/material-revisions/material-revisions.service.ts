@@ -25,14 +25,15 @@ import { refreshScheduledInstallation, synchronizeScheduleChanges } from '@/paym
 import { calculateEstimateDiscount } from '@/estimates/discounts/estimate-discount';
 import { calculateMaterialFinancials } from '@/orders/order-material-financials';
 import type { CreatePieceDto } from '@/pieces/dto/create-piece.dto';
-import { assertBeforeFactory, assertNoOpenMaterialCheckout, isBeforeFactory, ownerCanAddBeforeRemeasurement, requiresMaterialRevision, MATERIAL_REVISION_EDITABLE_MESSAGE } from './material-revision-policy';
+import { paymentReceiptCount } from '../estimate-lifecycle-policy';
+import { assertBeforeFactory, assertNoOpenMaterialCheckout, isBeforeFactory, materialRevisionPaymentBlock, ownerCanAddBeforeRemeasurement, requiresMaterialRevision, MATERIAL_REVISION_EDITABLE_MESSAGE } from './material-revision-policy';
 import { materialRevisionBaseHash, preserveAgreedPiecePrices, projectMaterialRevision, revisionCustomer, revisionCustomerData, revisionCustomerFields, revisionJson, revisionProjectSummary,
   type MaterialRevisionCustomer, type MaterialRevisionItemSnapshot, type MaterialRevisionProposal } from './material-revision-snapshot';
 import { BeginMaterialRevisionDto, MaterialRevisionCustomerDto, MaterialRevisionDecisionDto, MaterialRevisionPieceDto } from './material-revision.dto';
 
 const include = {
   ...agreementEstimateInclude,
-  order: { include: { status: true } }, payments: true,
+  order: { include: { status: true } }, payments: { include: paymentReceiptCount },
   pieces: { orderBy: { id: 'asc' as const }, include: { ...revisionPieceInclude, factoryUnits: { select: { lineNumber: true } } } },
   installationJob: { include: {
     measurements: { orderBy: { id: 'asc' as const } }, permit: true,
@@ -180,6 +181,7 @@ export class MaterialRevisionsService {
     const stageAllowed = ['Active', 'Ordered', 'Pending order review'].includes(estimate.status.name) && isBeforeFactory(estimate);
     const revisionRequired = requiresMaterialRevision(estimate);
     const ownerAdd = ownerCanAddBeforeRemeasurement(estimate, actor.id);
+    const paymentBlock = materialRevisionPaymentBlock(estimate);
     // En remedición, el personal continúa la misma revisión. Se conserva la
     // restricción existente: operator no recibe acceso a instalaciones ajenas.
     const installationRevisionId = !active && !estimate.order && isPrivileged(actor) &&
@@ -193,7 +195,7 @@ export class MaterialRevisionsService {
         ? estimate.installationJob?.id ?? null : null,
       installationRevisionId,
       isOwner: estimate.idUser === actor.id,
-      canBegin: stageAllowed && revisionRequired && !active && !remeasurementPending && (isPrivileged(actor) || ownerAdd),
+      canBegin: stageAllowed && revisionRequired && !active && !remeasurementPending && !paymentBlock && (isPrivileged(actor) || ownerAdd),
       canReviseExisting: stageAllowed && isPrivileged(actor) && (revisionRequired || Boolean(active)),
       canEditCustomer: stageAllowed && isPrivileged(actor) && (revisionRequired || Boolean(active)),
       canRemovePieces: stageAllowed && isPrivileged(actor) && (revisionRequired || Boolean(active)),
@@ -205,7 +207,7 @@ export class MaterialRevisionsService {
       canRequestSignature: estimate.idUser === actor.id && actor.role?.name === 'dealer',
       unavailableReason: remeasurementPending ? 'Measurement changes and additional pieces are prepared together in the existing Installation revision.' : !stageAllowed ? 'Material revisions are available only before the order is sent to the manufacturer.'
         : !revisionRequired && !active ? MATERIAL_REVISION_EDITABLE_MESSAGE
-        : !isPrivileged(actor) && !ownerAdd && !active ? 'The owner can add units after the installation deposit is paid and before remeasurement begins. Contact the company for other material changes.' : null,
+        : !isPrivileged(actor) && !ownerAdd && !active ? 'The owner can add units after the installation deposit is paid and before remeasurement begins. Contact the company for other material changes.' : paymentBlock,
       pieces: estimate.pieces.map((piece: RevisionPieceRecord) => ({
         id: piece.id, label: label(piece), input: {
           ...this.installation.materialRevisionPieceInput(piece),

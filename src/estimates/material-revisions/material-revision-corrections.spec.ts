@@ -110,6 +110,25 @@ function fixture() {
 beforeEach(() => jest.clearAllMocks());
 
 describe('Protected pre-order corrections use the existing revision', () => {
+  it('applies an approved admin correction without reopening or losing the partially paid installment', async () => {
+    const f = fixture();
+    f.estimate.status.name = 'Active';
+    f.estimate.payments = [{
+      id: 20, type: 'INSTALLMENT', sequence: 1, status: 'CANCELED', stripeSessionId: null,
+      paidAt: null, netPaidBaseAmount: '100.00', originalBaseAmount: '187.50', baseAmount: '87.50',
+    }];
+    const original = revisionJson(f.estimate);
+    await f.begin();
+    await f.service.savePiece(35, 1, { originalPieceId: 1, piece: { ...original.pieces[0], qty: 3 } }, admin);
+    expect(revisionJson(f.estimate)).toEqual(original);
+    await f.approve();
+    expect(f.rows[0]).toMatchObject({ status: 'APPLIED', revisedSummary: { paid: '100.00', balance: '400.00' } });
+    expect(f.estimate.pieces[0].qty).toBe(3);
+    expect(f.estimate.payments).toEqual(original.payments);
+    expect(f.estimate.order).toBeNull();
+    expect((await f.service.get(35, admin)).canBegin).toBe(true);
+  });
+
   it.each([1, 3])('proposes quantity %s, preserves every historical unit field and applies only after approval', async qty => {
     const f = fixture(); f.estimate.pieces[0].regularPrice = new Prisma.Decimal(0);
     f.estimate.pieces[0].regularCustomerPrice = new Prisma.Decimal(0);
@@ -156,7 +175,7 @@ describe('Protected pre-order corrections use the existing revision', () => {
 
   it('submits and applies customer-only corrections with no financial, installation or payment-plan writes', async () => {
     const f = fixture(); f.estimate.status.name = 'Ordered';
-    f.estimate.order = { id: 8, number: 'O8', status: { name: 'Pending' }, poNumber: null, rateReal: null, amount: '375' };
+    f.estimate.order = { id: 8, number: 'O8', status: { name: 'Pending' }, poNumber: null, rateReal: null, amount: '375', deliveries: [], extraCharges: [] };
     await f.begin(); const before = revisionJson(f.estimate);
     const result = await f.service.saveCustomer(35, 1, { name: 'Corrected project', firstName: 'Anna', addressLine2: '' }, admin);
     expect(revisionJson(f.estimate)).toEqual(before);

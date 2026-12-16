@@ -311,7 +311,7 @@ describe('Removing installation and its additional discount', () => {
       estimateId: 1,
       status: 'DEPOSIT_PAYMENT_PENDING',
       payments: [],
-      estimate: { id: 1, idUser: 7, number: '190001' },
+      estimate: { id: 1, idUser: 7, number: '190001', payments: [] },
     };
     const config = { scope, type: 'AMOUNT', value: '20', lockedAt };
     const tx: any = {

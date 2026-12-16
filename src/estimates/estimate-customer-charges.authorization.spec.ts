@@ -124,6 +124,16 @@ describe('customer charge editing permissions and internal rules', () => {
     expect(f.db.estimateCustomerCharge.create).not.toHaveBeenCalled();
   });
 
+  it.each([admin, dealer])('blocks internal charges for $role.name after a funded retry closes', async actor => {
+    const f = fixture();
+    f.estimate.payments = [{
+      type: 'INSTALLMENT', status: 'CANCELED', paidAt: null, stripeSessionId: null, _count: { receipts: 1 },
+    }];
+    await expect(f.service.createDealerCharge(f.estimate.id, { description: 'Fee', amount: 10 }, actor))
+      .rejects.toThrow('cannot change after payment');
+    expect(f.db.estimateCustomerCharge.create).not.toHaveBeenCalled();
+  });
+
   it('uses saved internal subdealer terms despite a changed current account mode', async () => {
     const f = fixture('EXTERNAL');
     f.estimate.dealerNetworkSnapshot = {

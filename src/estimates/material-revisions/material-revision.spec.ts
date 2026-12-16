@@ -115,6 +115,41 @@ describe('Material revisions require a protected estimate', () => {
     );
   }
 
+  it.each(['CANCELED', 'EXPIRED', 'FAILED'])('distinguishes unpaid and partially paid installments after a %s attempt', async status => {
+    const f = serviceFixture(editableEstimate());
+    const payment = { type: 'INSTALLMENT', sequence: 1, status, stripeSessionId: null, paidAt: null,
+      originalBaseAmount: '500.00', baseAmount: '400.00', netPaidBaseAmount: null as string | null };
+    f.e.payments = [payment];
+    const change = { reason: 'Correct window dimensions' };
+    assert.equal((await f.service.get(35, admin)).canBegin, false);
+    await assert.rejects(() => f.service.begin(35, change, admin), /edit/i);
+
+    payment.netPaidBaseAmount = '100.00';
+    f.setSigned(true);
+    assert.equal((await f.service.get(35, dealer)).canBegin, false);
+    await assert.rejects(() => f.service.begin(35, change, dealer), /only after the deposit/i);
+    const view = await f.service.get(35, admin);
+    assert.equal(view.canBegin, true);
+    assert.equal(view.canReviseExisting, true);
+    const begun = await f.service.begin(35, change, admin);
+    assert.equal(begun.current?.requiresSignature, true);
+    expect(begun.current?.original).toMatchObject({ paid: '100.00' });
+    assert.equal(begun.current?.canEdit, true);
+  });
+
+  it.each([
+    { status: 'PENDING', stripeSessionId: 'cs_open', reason: /checkout/ },
+    { status: 'CANCELED', refundReviewPending: true, reason: /refund review/ },
+  ])('blocks both the action and the request while a payment needs attention ($status)', async ({ reason, ...payment }) => {
+    const f = serviceFixture(editableEstimate());
+    f.e.payments = [{ type: 'INSTALLMENT', sequence: 1, netPaidBaseAmount: '100', ...payment }];
+    const view = await f.service.get(35, admin);
+    assert.equal(view.canBegin, false);
+    assert.match(view.unavailableReason ?? '', reason);
+    await assert.rejects(() => f.service.begin(35, { reason: 'Correct window dimensions' }, admin), reason);
+    assert.equal(f.rows.length, 0);
+  });
+
   it.each(['CANCELED', 'DEPOSIT_PAYMENT_PENDING', 'MATERIAL_PAYMENT_PENDING', 'PERMIT_PAYMENT_PENDING'])(
     'keeps normal editing for the unpaid %s installation case',
     async status => {
@@ -137,6 +172,7 @@ describe('Material revisions require a protected estimate', () => {
   for (const [label, protect] of [
     ['paid material', (e: any) => { e.payments = [{ id: 22, type: 'MATERIAL', status: 'PAID', baseAmount: '100' }]; }],
     ['paid installment', (e: any) => { e.payments = [{ id: 22, type: 'INSTALLMENT', sequence: 1, status: 'PAID', baseAmount: '100' }]; }],
+    ['receipt after a canceled attempt', (e: any) => { e.payments = [{ type: 'INSTALLMENT', status: 'CANCELED', _count: { receipts: 1 } }]; }],
     ['refunded material payment', (e: any) => { e.payments = [{ id: 22, type: 'MATERIAL', status: 'REFUNDED', baseAmount: '100', refundedAmount: '100' }]; }],
     ['reopened installment with payment history', (e: any) => { e.payments = [{ id: 22, type: 'INSTALLMENT', sequence: 1, status: 'PENDING', paidAt: new Date('2026-10-01T12:00:00Z'), baseAmount: '100' }]; }],
     ['paid promotion', (e: any) => { e.promotionLockedAt = new Date('2026-10-01T12:00:00Z'); }],

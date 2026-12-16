@@ -3,6 +3,7 @@ import { BadRequestException, ConflictException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { paidPrincipal, paymentIsCovered } from '@/payments/payment-accounting';
 import { canEditUnpaidWaivedInstallation, canOwnerEditInstallationEstimate, hasStartedInstallationPayment } from '@/installation/installation-flow-policy';
+import { isMaterialPaymentLocked } from '../estimate-lifecycle-policy';
 import { estimateDiscountConfig } from '../discounts/estimate-discount';
 
 export const OPEN_MATERIAL_REVISION_STATUSES = ['DRAFT', 'PENDING_APPROVAL', 'AWAITING_SIGNATURE'] as const;
@@ -16,8 +17,7 @@ export function requiresMaterialRevision(estimate: any): boolean {
       estimate.promotionLockedAt || estimateDiscountConfig(estimate.manualDiscount)?.lockedAt) return true;
 
   const payments = estimate.payments ?? [];
-  if (hasStartedInstallationPayment(payments.filter((payment: any) =>
-    payment.type === 'MATERIAL' || payment.type === 'INSTALLMENT'))) return true;
+  if (isMaterialPaymentLocked(payments)) return true;
 
   const job = estimate.installationJob;
   if (!job || job.status === 'CANCELED') return false;
@@ -59,11 +59,17 @@ export function ownerCanAddBeforeRemeasurement(estimate: any, actorId: number): 
     deposits.some((payment: any) => paymentIsCovered(payment) && paidPrincipal(payment).gt(0));
 }
 
-export function assertNoOpenMaterialCheckout(estimate: any) {
+export function materialRevisionPaymentBlock(estimate: any) {
   if ((estimate.payments ?? []).some((payment: any) => payment.status === 'PENDING' && payment.stripeSessionId))
-    throw new ConflictException('Cancel the open checkout before preparing or approving a material revision.');
+    return 'Cancel the open checkout before preparing or approving a material revision.';
   if ((estimate.payments ?? []).some((payment: any) => payment.refundReviewPending))
-    throw new ConflictException('Complete the pending refund review before changing the material agreement.');
+    return 'Complete the pending refund review before changing the material agreement.';
+  return null;
+}
+
+export function assertNoOpenMaterialCheckout(estimate: any) {
+  const reason = materialRevisionPaymentBlock(estimate);
+  if (reason) throw new ConflictException(reason);
 }
 
 export async function assertNoPendingMaterialRevision(db: Prisma.TransactionClient, estimateId: number) {

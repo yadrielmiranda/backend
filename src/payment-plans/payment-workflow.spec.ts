@@ -20,6 +20,8 @@ import { CreatePublicCheckoutSessionDto } from '@/payments/dto/create-public-che
 import { CreateCheckoutSessionDto } from '@/payments/dto/create-checkout-session.dto';
 import { RecordManualPaymentDto } from '@/payments/dto/record-manual-payment.dto';
 import { DeliveriesService } from '@/deliveries/deliveries.service';
+import { EstimatesService } from '@/estimates/estimates.service';
+import { MaterialRevisionsService } from '@/estimates/material-revisions/material-revisions.service';
 
 const plan: PlanDefinition = {
   withInstallation: [
@@ -2017,6 +2019,74 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     };
     return { ...f, sessions, retrieve, expire, checkout, confirm };
   }
+
+  function materialAccess(f: ReturnType<typeof cardFixture>) {
+    f.estimate.pieces = [{ id: 11, mark: 'A', qty: 2, dealerMarkup: decimal(0) }];
+    if (f.estimate.dealerModeSnapshot === 'INTERNAL') {
+      f.estimate.dealerEarningsPlanSnapshot = {
+        version: 2, planId: null, revision: null, name: 'No earnings plan assigned', basis: 'DEALER_MARKUP', percent: '0',
+      };
+    }
+    f.tx.user = { findUnique: async () => f.estimate.user };
+    f.tx.installationJob.findUnique = async () => null;
+    f.tx.piece = { update: jest.fn() };
+    f.tx.materialRevision = { findMany: async () => [] };
+    f.tx.estimateRevision = { findFirst: async () => null };
+    const estimates = new EstimatesService(f.tx, { log: jest.fn() } as any, null, null, null, null, f.workflow, null, null, f.service);
+    const revisions = new MaterialRevisionsService(f.tx, null, f.workflow, null, f.notifications as any);
+    return {
+      edit: () => estimates.updatePieceMarkInEstimate(1, 11, { mark: 'B' }, f.actor.id),
+      adminReview: () => revisions.get(1, admin),
+    };
+  }
+
+  it('allows direct edits again after canceling the first checkout without a receipt', async () => {
+    const f = cardFixture(false, 1000);
+    const access = materialAccess(f);
+    await f.checkout(100, 1000);
+    await expect(access.edit()).rejects.toThrow(/payment/i);
+    await f.service.cancelCheckoutSessionForEstimate({ estimateId: 1, user: f.actor, type: PaymentType.INSTALLMENT, sequence: 1 });
+    await access.edit();
+    expect(f.tx.piece.update).toHaveBeenCalledTimes(1);
+    expect(f.ledger.receipts).toHaveLength(0);
+    await expect(access.adminReview()).resolves.toMatchObject({ canBegin: false });
+  });
+
+  it.each([
+    ['CANCELED', false], ['CANCELED', true], ['EXPIRED', false], ['FAILED', false],
+  ] as const)('preserves the first contribution and material lock after a %s retry (public=%s)', async (status, internal) => {
+    const f = cardFixture(internal, 1000);
+    const access = materialAccess(f);
+    await f.checkout(100, 1000);
+    await f.confirm('cs_custom_1');
+    await f.checkout(400, 900);
+    const retry = f.sessions.get('cs_custom_2');
+    if (status === 'CANCELED') {
+      const attempt = { type: PaymentType.INSTALLMENT, sequence: 1, checkoutRef: retry.metadata.checkoutRef };
+      if (internal) await f.service.cancelCheckoutSessionForPublicToken({ ...attempt, token: 'customer-link' });
+      else await f.service.cancelCheckoutSessionForEstimate({ ...attempt, estimateId: 1, user: f.actor });
+    } else if (status === 'EXPIRED') {
+      retry.status = 'expired';
+      f.tx.stripeProcessingCost.findMany.mockResolvedValueOnce([]);
+      await f.service.reconcilePendingCheckoutSessions();
+    } else {
+      retry.status = 'complete';
+      jest.spyOn(f.stripe.webhooks, 'constructEvent').mockReturnValue({ type: 'checkout.session.async_payment_failed', data: { object: retry } } as any);
+      await f.service.handleStripeWebhook(Buffer.from('simulated'), 'signed-test');
+    }
+
+    expect(f.estimate.payments).toMatchObject([{ status, paidAt: null, stripeSessionId: null }]);
+    expect(f.estimate.order).toBeNull();
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '100.00', balance: '900.00', next: { sequence: 1, balance: '400.00' } });
+    await expect(access.edit()).rejects.toThrow(/payment/i);
+    expect(f.tx.piece.update).not.toHaveBeenCalled();
+    await expect(access.adminReview()).resolves.toMatchObject({ canBegin: true, canReviseExisting: true });
+    await f.checkout(400, 900);
+    await f.confirm('cs_custom_3');
+    expect(f.ledger.receipts.map(receipt => receipt.baseAmount.toFixed(2))).toEqual(['100.00', '400.00']);
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe('500.00');
+  });
 
   it('sends one manual receipt for $3,500 across two $2,000 installments, then distinct receipts for the reused row', async () => {
     const f = fixture({ material: 4000, installation: 0, deposit: 0, mode: 'INTERNAL' });

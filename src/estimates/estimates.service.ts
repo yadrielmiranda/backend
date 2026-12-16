@@ -5,7 +5,11 @@ import { DuplicateEstimateDto } from './dto/duplicate-estimate.dto';
 import { assertEstimateDuplicationAccess, estimateDuplicationInclude } from './estimate-duplication';
 import { resolveNewPlan, getPaymentSchedule } from '@/payment-plans/payment-schedule';
 import { PaymentsService } from '@/payments/payments.service';
-import { CANCELED_ESTIMATE, assertEstimateLifecycleAccess, assertEstimateNotCanceled, assertNoEstimatePaymentHistory, hasEstimatePaymentHistory } from './estimate-lifecycle-policy';
+import {
+  CANCELED_ESTIMATE, assertEstimateLifecycleAccess, assertEstimateNotCanceled,
+  assertNoEstimatePaymentHistory, hasEstimatePaymentHistory, isMaterialPaymentLocked,
+  estimatePaymentLockSelect, paymentBlockingEstimateExpiry, paymentReceiptCount,
+} from './estimate-lifecycle-policy';
 import { canDeleteEstimateInstallation } from './estimate-deletion-policy';
 import { fulfillmentState } from '@/deliveries/estimate-fulfillment-policy';
 import { isUUID } from 'class-validator';
@@ -45,7 +49,6 @@ import {
   Branding,
   InstallationJobStatus,
   PaymentStatus,
-  PaymentType,
   DealerMode,
 } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -120,6 +123,15 @@ const estimateInstallationLifecycleSelect = {
   },
 } satisfies Prisma.InstallationJobSelect;
 
+// Resolve the lock before filtering payment fields for the viewer. Receipt counts
+// are only needed on the server, including when the last attempt was canceled.
+function estimatePaymentState(payments: Prisma.PaymentGetPayload<{ include: typeof paymentReceiptCount }>[]) {
+  return {
+    materialPaymentLocked: isMaterialPaymentLocked(payments),
+    payments: payments.map(({ _count, ...payment }) => payment),
+  };
+}
+
 // --- Tipos con Relaciones (para salida final) ---
 type PieceWithRelations = Piece & {
   prod: Prisma.ProductGetPayload<{}>;
@@ -153,6 +165,7 @@ type PieceWithRelations = Piece & {
 
 // incluyo order para que el front sepa si ya fue ordenado
 export type EstimateWithRelations = Estimate & {
+  materialPaymentLocked?: boolean;
   networkProfitBreakdown?: NetworkProfitBreakdown | null;
   dealerEarnings?: DealerEarningsSummary | null;
   materialProfits?: ReferralMaterialProfitsSummary | null;
@@ -382,7 +395,7 @@ export class EstimatesService {
         status: true,
         order: { include: referralReportOrderInclude },
         materialRevisions: referralReportMaterialRelations.materialRevisions,
-        payments: true,
+        payments: { include: paymentReceiptCount },
         customerCharges: true,
         installationJob: { select: estimateInstallationLifecycleSelect },
         pieces: {
@@ -425,6 +438,7 @@ export class EstimatesService {
     const { customerCharges: _customerCharges, ...estimateResult } = estimate;
     return {
       ...estimateResult,
+      ...estimatePaymentState(estimate.payments),
       ...await buildDetailProfitReport(tx, estimate),
       dealerNetwork: networkPresentation(estimate),
       installationJob: estimate.installationJob
@@ -452,11 +466,8 @@ export class EstimatesService {
       order?: {
         id: number;
       } | null;
-      payments?: Array<{
-        type: PaymentType;
-        status: PaymentStatus;
-        stripeSessionId: string | null;
-      }>;
+      materialPaymentLocked?: boolean;
+      payments?: Parameters<typeof isMaterialPaymentLocked>[0];
     } | null,
     estimateId: number,
     userId: number,
@@ -498,14 +509,7 @@ export class EstimatesService {
       );
     }
 
-    if (
-      estimate.payments?.some(
-        (payment) =>
-          (payment.type === PaymentType.MATERIAL || payment.type === PaymentType.INSTALLMENT) &&
-          (payment.status === PaymentStatus.PAID ||
-            Boolean(payment.stripeSessionId)),
-      )
-    ) {
+    if (estimate.materialPaymentLocked ?? isMaterialPaymentLocked(estimate.payments ?? [])) {
       throw new BadRequestException(
         `Estimate #${estimate.number} cannot be edited because its payment process has already started.`,
       );
@@ -765,14 +769,7 @@ export class EstimatesService {
       where: {
         statusId: activeStatus.id,
         order: null,
-        payments: {
-          none: {
-            OR: [
-              { status: PaymentStatus.PAID },
-              { stripeSessionId: { not: null } },
-            ],
-          },
-        },
+        payments: { none: paymentBlockingEstimateExpiry },
         expiresAt: {
           lt: new Date(),
         },
@@ -810,7 +807,7 @@ export class EstimatesService {
     if (estimateId) {
       const estimate = await this.prisma.estimate.findUnique({
         where: { id: estimateId },
-        include: { status: true, order: true, payments: true },
+        include: { status: true, order: true, payments: { select: estimatePaymentLockSelect } },
       });
       await this.assertEstimateCanBeEdited(
         estimate,
@@ -954,7 +951,7 @@ export class EstimatesService {
         status: true,
         order: { include: referralReportOrderInclude },
         materialRevisions: referralReportMaterialRelations.materialRevisions,
-        payments: true,
+        payments: { include: paymentReceiptCount },
         customerCharges: {
           orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
         },
@@ -1030,6 +1027,7 @@ export class EstimatesService {
 
     return {
       ...(estimateResult as any),
+      ...estimatePaymentState(estimate.payments),
       ...await buildDetailProfitReport(this.prisma, estimate),
       dealerNetwork: networkPresentation(estimate),
       paymentSchedule: await getPaymentSchedule(this.prisma, estimate.id),
@@ -1060,7 +1058,7 @@ export class EstimatesService {
         status: true,
         order: { include: referralReportOrderInclude },
         ...referralReportMaterialRelations,
-        payments: paymentLinkViewer ? { include: { _count: { select: { receipts: true } } } } : true,
+        payments: { include: paymentReceiptCount },
         ...(paymentLinkViewer ? { fulfillment: { select: { choice: true, revision: true, quote: true } } } : {}),
         installationJob: { select: estimateInstallationLifecycleSelect },
       },
@@ -1070,22 +1068,15 @@ export class EstimatesService {
     return estimates.map((estimate) => {
       // These relations only inform the list action. Never publish quote/address or receipt data.
       const { fulfillment: _fulfillment, ...result } = estimate;
-      const listPayments: Array<(typeof estimate.payments)[number] & { _count?: { receipts: number } }> = estimate.payments;
-      const payments = paymentLinkViewer
-        ? listPayments.map(({ _count, ...payment }) => payment) : estimate.payments;
       let paymentLinkReadiness: { paymentLinkFulfillmentReady?: boolean } = {};
       if (paymentLinkViewer?.id === estimate.idUser && estimate.dealerModeSnapshot === DealerMode.INTERNAL &&
           estimate.status?.name === 'Active' && !estimate.order) {
         let ready = false;
         try {
-          // A receipt is payment history even when the payment was reopened or fully refunded.
-          ready = listPayments.some(payment => (payment._count?.receipts ?? 0) > 0);
-          if (!ready) {
-            const state = fulfillmentState(estimate);
-            ready = !state.eligible || (state.locked && !state.choice) ||
-              (state.choice === 'INSTALLATION' && Object.values(InstallationJobStatus).includes(estimate.installationJob?.status)) ||
-              ((state.choice === 'PICKUP' || state.choice === 'DELIVERY') && isUUID(state.revision ?? ''));
-          }
+          const state = fulfillmentState(estimate);
+          ready = !state.eligible || (state.locked && !state.choice) ||
+            (state.choice === 'INSTALLATION' && Object.values(InstallationJobStatus).includes(estimate.installationJob?.status)) ||
+            ((state.choice === 'PICKUP' || state.choice === 'DELIVERY') && isUUID(state.revision ?? ''));
         } catch {
           // An incomplete saved choice must not fail the whole list or enable the action.
         }
@@ -1093,7 +1084,7 @@ export class EstimatesService {
       }
       return {
         ...result,
-        payments,
+        ...estimatePaymentState(estimate.payments),
         ...paymentLinkReadiness,
         ...buildMaterialEarningsReportForRead(estimate),
         dealerNetwork: networkPresentation(estimate),
@@ -2521,13 +2512,8 @@ export class EstimatesService {
           true,
         );
       } else if (statusName === 'Expired') {
-        if (
-          beforeEstimate.payments.some(
-            (payment) =>
-              payment.status === PaymentStatus.PAID ||
-              Boolean(payment.stripeSessionId),
-          )
-        ) {
+        if (isMaterialPaymentLocked(beforeEstimate.payments) ||
+            beforeEstimate.payments.some(payment => payment.status === PaymentStatus.PAID || payment.stripeSessionId)) {
           throw new BadRequestException(
             `Estimate #${beforeEstimate.number} cannot be recalculated because its payment process has already started.`,
           );
@@ -2932,7 +2918,7 @@ export class EstimatesService {
         meta: { source: reactivating ? 'EstimatesService.reactivateEstimate' : 'EstimatesService.recalculateEstimate' },
       }, tx);
 
-      return refreshedEstimate;
+      return { ...refreshedEstimate, materialPaymentLocked: isMaterialPaymentLocked(beforeEstimate.payments) };
     }, { allowCanceled: reactivating, timeout: 30_000 });
 
     return result as EstimateWithRelations;

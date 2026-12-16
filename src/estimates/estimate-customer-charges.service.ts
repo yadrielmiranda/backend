@@ -1,5 +1,6 @@
 import { canAccessOwner } from '@/dealer-network/dealer-network';
 import { withAgreementTransaction } from '@/contracts/agreement-content';
+import { estimatePaymentLockSelect, isMaterialPaymentLocked } from './estimate-lifecycle-policy';
 import {
   BadRequestException,
   Injectable,
@@ -50,7 +51,7 @@ export class EstimateCustomerChargesService {
         dealerNetworkSnapshot: true,
         status: { select: { name: true } },
         order: { select: { id: true } },
-        payments: { select: { status: true, paidAt: true, refundReviewPending: true } },
+        payments: { select: estimatePaymentLockSelect },
         user: {
           select: {
             dealerMode: true,
@@ -120,8 +121,11 @@ export class EstimateCustomerChargesService {
       );
     }
 
-    if (dealerMode === DealerMode.INTERNAL && estimate.payments.some(payment =>
-      ['PENDING', 'PAID', 'REFUNDED'].includes(payment.status) || payment.paidAt != null || payment.refundReviewPending,
+    if (dealerMode === DealerMode.INTERNAL && (
+      isMaterialPaymentLocked(estimate.payments) ||
+      estimate.payments.some(payment =>
+        ['PENDING', 'PAID', 'REFUNDED'].includes(payment.status) || payment.paidAt != null || payment.refundReviewPending,
+      )
     )) {
       throw new BadRequestException(
         'Customer charges cannot change after payment or while checkout is pending. Cancel the unpaid checkout first.',

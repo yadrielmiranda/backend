@@ -110,8 +110,25 @@ describe('Estimate list payment-link fulfillment readiness', () => {
     const [result] = await f.list({ ...dealer, role: { name: role } });
     expect(result).not.toHaveProperty('paymentLinkFulfillmentReady');
     const query = f.prisma.estimate.findMany.mock.calls[0][0];
-    expect(query.include.payments).toBe(true);
+    expect(query.include.payments).toEqual({ include: { _count: { select: { receipts: true } } } });
     expect(query.include).not.toHaveProperty('fulfillment');
+  });
+
+  it('keeps the lock visible to a non-paying dealer without exposing payment details', async () => {
+    const f = fixture([row({
+      dealerModeSnapshot: 'EXTERNAL',
+      dealerNetworkSnapshot: {
+        version: 1, rootMode: 'EXTERNAL', payerType: 'ACCOUNT_OWNER', billingIndex: 0, billingAccountId: 1, billingTaxRate: '.07',
+        nodes: [{ id: 1, mode: 'EXTERNAL', level: 'DEALER' }, { id: 7, mode: 'EXTERNAL', level: 'SUBDEALER' }],
+      },
+      payments: [payment({ type: 'INSTALLMENT', status: 'CANCELED', netPaidBaseAmount: '100' })],
+    })]);
+    const [result] = presentApiResponse(await f.list(), dealer);
+    expect(result.materialPaymentLocked).toBe(true);
+    expect(result.dealerNetwork.canPay).toBe(false);
+    expect(result.payments[0]).not.toHaveProperty('netPaidBaseAmount');
+    expect(result.payments[0]).not.toHaveProperty('_count');
+    expect(result.paymentSchedule).toBeNull();
   });
 
   it.each([
@@ -133,14 +150,15 @@ describe('Estimate list payment-link fulfillment readiness', () => {
   });
 
   it('does not introduce the projection into generic list callers', async () => {
-    const { _count, ...storedPayment } = payment();
-    const stored = row({ payments: [storedPayment] });
+    const stored = row({ payments: [payment({ status: 'EXPIRED', _count: { receipts: 1 } })] });
     const f = fixture([stored]);
     const [result] = await f.service.estimates({});
     expect(result).not.toHaveProperty('paymentLinkFulfillmentReady');
     expect(f.prisma.estimate.findMany.mock.calls[0][0].include).not.toHaveProperty('fulfillment');
-    expect(result.payments).toBe(stored.payments);
-    expect(result.payments[0]).toBe(storedPayment);
+    expect(result.materialPaymentLocked).toBe(true);
+    const { _count, ...storedPayment } = stored.payments[0];
+    expect(result.payments).toEqual([storedPayment]);
+    expect(stored.payments[0]._count.receipts).toBe(1);
   });
 
   it('keeps the list available for corrupt choices and preserves all existing response fields', async () => {
@@ -148,10 +166,6 @@ describe('Estimate list payment-link fulfillment readiness', () => {
       row({ id: 2, fulfillment: selection(), payments: [payment()] })];
     const before = JSON.stringify(rows);
     const f = fixture(rows);
-    // The generic query does not fetch the receipt count.
-    f.prisma.estimate.findMany.mockResolvedValueOnce(rows.map(item => ({ ...item,
-      payments: item.payments.map(({ _count, ...storedPayment }) => storedPayment),
-    })));
     const baseline = await f.service.estimates({});
     const actual = await f.list();
     expect(actual.map(item => item.paymentLinkFulfillmentReady)).toEqual([false, true]);
