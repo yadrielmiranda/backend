@@ -70,6 +70,7 @@ import type { AuthUser } from '@/auth/types/auth-user.type';
 import { isPrivileged } from '@/auth/utils/is-privileged';
 import { resolvePieceComponents } from '@/pricing/piece-component-resolver';
 import { installationQuoteContent } from './installation-quote-comparison';
+import { installationQuoteReviewToken } from './installation-quote-review';
 import { InstallationPricingService } from './installation-pricing.service';
 import type { InstallationProfileSnapshot } from './installation-pricing.service';
 import {
@@ -389,6 +390,8 @@ const jobInclude = {
   },
 } satisfies Prisma.InstallationJobInclude;
 
+export type InstallationReviewJob = Prisma.InstallationJobGetPayload<{ include: typeof jobInclude }>;
+
 @Injectable()
 export class InstallationWorkflowService {
   @Inject(PromotionsService)
@@ -532,15 +535,18 @@ export class InstallationWorkflowService {
     return this.presentJob(job, user);
   }
 
-  private async presentJob(job: Prisma.InstallationJobGetPayload<{ include: typeof jobInclude }>, user: AuthUser) {
+  private async presentJob(job: InstallationReviewJob, user: AuthUser) {
     const installationProcessingSummary = user.role?.name === 'admin' && job.quotes[0]?.providerCostSnapshot != null
       ? aggregateInstallationProcessingCosts(await this.prisma.stripeProcessingCost.findMany({
           where: { estimateId: job.estimateId }, select: { status: true, allocationSnapshot: true },
         }))
       : null;
     const paymentSchedule = await getPaymentSchedule(this.prisma, job.estimateId);
+    const revisionComparison = buildInstallationRevisionComparison(job);
+    const manualDiscountSummary = calculateEstimateDiscount(job.estimate, job);
     return {
       ...job,
+      quoteReviewToken: installationQuoteReviewToken(job, user, { revisionComparison, manualDiscountSummary }),
       canChangePermitResponsibility: user.role?.name === 'admin' &&
         await this.permitChangeAvailable(job, this.prisma),
       ...paidInstallationCancellationAccess(
@@ -555,8 +561,8 @@ export class InstallationWorkflowService {
         charges: job.estimate.customerCharges ?? [],
       }),
       paymentSchedule,
-      manualDiscountSummary: calculateEstimateDiscount(job.estimate, job),
-      revisionComparison: buildInstallationRevisionComparison(job),
+      manualDiscountSummary,
+      revisionComparison,
     };
   }
 
@@ -1491,6 +1497,14 @@ export class InstallationWorkflowService {
         action: EstimateRevisionItemAction.ADD, revision: { quoteId: latest.id },
       }, select: { id: true } });
       if (submittedAddition) throw new ConflictException('This combined material revision has been submitted. Return it for changes before editing.');
+      await tx.estimateRevision.updateMany({
+        where: {
+          installationJobId: jobId,
+          quoteId: latest.id,
+          status: { in: [EstimateRevisionStatus.PENDING_ADMIN_APPROVAL, EstimateRevisionStatus.PENDING_CUSTOMER_APPROVAL] },
+        },
+        data: { status: EstimateRevisionStatus.SUPERSEDED },
+      });
     }
 
     if (
@@ -3996,6 +4010,26 @@ export class InstallationWorkflowService {
     return result;
   }
 
+  // Releer la propuesta bajo el bloqueo del estimado antes de registrar cualquier decisión.
+  private async reviewedQuote(
+    jobId: number,
+    reviewToken: string | undefined,
+    user: AuthUser,
+    stage: 'PENDING_ADMIN_APPROVAL' | 'PENDING_CUSTOMER_APPROVAL',
+    tx: PrismaTransactionClient,
+  ) {
+    await this.assertQuoteWritable(jobId, tx);
+    const job = await this.getJobRecord(jobId, tx);
+    if (!job) throw new NotFoundException('Installation job not found.');
+    const quote = job.quotes[0];
+    if (!reviewToken || quote?.status !== stage || installationQuoteReviewToken(job, user) !== reviewToken) {
+      throw new ConflictException(
+        'This quote has been updated since you opened it. Please review the latest version before approving or rejecting it.',
+      );
+    }
+    return { quote, revision: job.revisions.find(item => item.quoteId === quote.id) };
+  }
+
   async adminDecision(
     jobId: number,
     dto: InstallationApprovalDto,
@@ -4008,20 +4042,10 @@ export class InstallationWorkflowService {
     }
     await this.findJob(jobId, user);
 
-    await this.withAgreementJobTransaction(jobId, async (tx) => {
-      await this.assertQuoteWritable(jobId, tx);
-      const quote = await tx.installationQuote.findFirst({
-        where: { jobId },
-        orderBy: { version: 'desc' },
-      });
-      if (
-        !quote ||
-        quote.status !== InstallationQuoteStatus.PENDING_ADMIN_APPROVAL
-      ) {
-        throw new BadRequestException(
-          'This quote is not pending admin approval.',
-        );
-      }
+    const decidedQuoteId = await this.withAgreementJobTransaction(jobId, async (tx) => {
+      const { quote } = await this.reviewedQuote(
+        jobId, dto.reviewToken, user, InstallationQuoteStatus.PENDING_ADMIN_APPROVAL, tx,
+      );
 
       await tx.installationQuoteApproval.create({
         data: {
@@ -4062,10 +4086,10 @@ export class InstallationWorkflowService {
             : InstallationJobStatus.QUOTE_DRAFT,
         },
       });
+      return quote.id;
     });
     const result = await this.findJob(jobId, user);
-    if (isInstallationCanceled(result)) return result;
-    const decidedQuote = result.quotes[0];
+    if (isInstallationCanceled(result) || result.quotes[0]?.id !== decidedQuoteId) return result;
     const approved = dto.decision === InstallationApprovalDecision.APPROVED;
     await this.notifyInstallationOwner({
       ownerId: result.estimate.idUser,
@@ -4075,7 +4099,7 @@ export class InstallationWorkflowService {
         ? `Installation quote for Estimate #${result.estimate.number} was approved by admin and needs your response.`
         : `Installation quote for Estimate #${result.estimate.number} was returned for revision by admin.`,
       actionLabel: approved ? 'Review and respond' : 'View revision',
-      dedupeKey: `installation:${jobId}:quote:${decidedQuote?.id ?? 'latest'}:admin:${dto.decision}:owner`,
+      dedupeKey: `installation:${jobId}:quote:${decidedQuoteId}:admin:${dto.decision}:owner`,
     });
     return result;
   }
@@ -4521,21 +4545,10 @@ export class InstallationWorkflowService {
       );
     }
 
-    await this.withAgreementJobTransaction(jobId, async (tx) => {
-      await this.assertQuoteWritable(jobId, tx);
-      const quote = await tx.installationQuote.findFirst({
-        where: { jobId },
-        orderBy: { version: 'desc' },
-        include: { lines: true },
-      });
-      if (
-        !quote ||
-        quote.status !== InstallationQuoteStatus.PENDING_CUSTOMER_APPROVAL
-      ) {
-        throw new BadRequestException(
-          'This quote is not pending customer approval.',
-        );
-      }
+    const decidedQuoteId = await this.withAgreementJobTransaction(jobId, async (tx) => {
+      const { quote, revision: materialRevision } = await this.reviewedQuote(
+        jobId, dto.reviewToken, user, InstallationQuoteStatus.PENDING_CUSTOMER_APPROVAL, tx,
+      );
 
       await tx.installationQuoteApproval.create({
         data: {
@@ -4548,19 +4561,7 @@ export class InstallationWorkflowService {
       });
 
       const approved = dto.decision === InstallationApprovalDecision.APPROVED;
-      const materialRevision = await tx.estimateRevision.findUnique({
-        where: { quoteId: quote.id },
-        select: { id: true, status: true },
-      });
       if (materialRevision) {
-        if (
-          materialRevision.status !==
-          EstimateRevisionStatus.PENDING_CUSTOMER_APPROVAL
-        ) {
-          throw new BadRequestException(
-            'The material revision is not awaiting customer approval.',
-          );
-        }
         if (approved) {
           await this.applyEstimateRevision(materialRevision.id, user.id, tx);
         } else {
@@ -4685,15 +4686,15 @@ export class InstallationWorkflowService {
         where: { id: jobId },
         data: { status: nextStatus },
       });
+      return quote.id;
     }, { installmentNotices: { notifications: this.notifications } });
     const result = await this.findJob(jobId, user);
-    if (isInstallationCanceled(result)) return result;
-    const decidedQuote = result.quotes[0];
+    if (isInstallationCanceled(result) || result.quotes[0]?.id !== decidedQuoteId) return result;
     await this.notifyInstallationAdmins({
       jobId,
       message: `The project owner ${dto.decision === InstallationApprovalDecision.APPROVED ? 'approved' : 'rejected'} the installation quote for Estimate #${result.estimate.number}.`,
       actionLabel: 'Review project',
-      dedupeKey: `installation:${jobId}:quote:${decidedQuote?.id ?? 'latest'}:customer:${dto.decision}:admin`,
+      dedupeKey: `installation:${jobId}:quote:${decidedQuoteId}:customer:${dto.decision}:admin`,
       actorId: user.id,
     });
     return result;

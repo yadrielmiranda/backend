@@ -323,10 +323,11 @@ describe('Accepting dealer measurements without deposit or site visit', () => {
       await expect(
         f.workflow.adminDecision(
           f.job.id,
-          { decision: InstallationApprovalDecision.APPROVED },
+          { decision: InstallationApprovalDecision.APPROVED, reviewToken: 'previously-opened-quote' },
           admin,
         ),
-      ).rejects.toThrow('not pending admin');
+      ).rejects.toMatchObject({ status: 409 });
+      expect(f.tx.installationQuoteApproval.create).not.toHaveBeenCalled();
     },
   );
 

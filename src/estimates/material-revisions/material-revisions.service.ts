@@ -13,7 +13,7 @@ import type { AuthUser } from '@/auth/types/auth-user.type';
 import { isPrivileged } from '@/auth/utils/is-privileged';
 import { NotificationsService } from '@/notifications/notifications.service';
 import { PromotionsService } from '@/promotions/promotions.service';
-import { createEstimateRevisionPieceFingerprint, isInstallationCanceled } from '@/installation/installation-flow-policy';
+import { createEstimateRevisionPieceFingerprint, isInstallationCanceled, isOpenRemeasurementRevision } from '@/installation/installation-flow-policy';
 import { legacyMaterialRevisionPlan } from './material-revision-payments';
 import { savedPromotions } from '@/promotions/promotion-pricing';
 import { EstimatePieceCalculatorService, type CalculatedPieceCombined } from '@/estimates/calculation/estimate-piece-calculator.service';
@@ -154,16 +154,20 @@ export class MaterialRevisionsService {
     this.assertCurrent(estimate, revision);
   }
 
-  private async pendingRemeasurementProposal(db: Prisma.TransactionClient, estimate: RemeasurementEstimate) {
+  private async hasPendingRemeasurementProposal(db: Prisma.TransactionClient, estimate: RemeasurementEstimate) {
     // La única instalación del estimado puede conservar propuestas abiertas de una cancelación antigua.
-    if (estimate.installationJob?.status === 'CANCELED') return null;
-    return db.estimateRevision.findFirst({ where: {
+    if (estimate.installationJob?.status === 'CANCELED') return false;
+    const proposals = await db.estimateRevision.findMany({ where: {
       estimateId: estimate.id, status: { in: ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] },
-    }, select: { id: true } });
+    }, select: {
+      status: true, installationJobId: true, quoteId: true,
+      quote: { select: { id: true, jobId: true, status: true } },
+    } });
+    return proposals.some(r => isOpenRemeasurementRevision(estimate.installationJob?.id, r, r.quote));
   }
 
   private async assertNoRemeasurementProposal(db: Prisma.TransactionClient, estimate: RemeasurementEstimate) {
-    if (await this.pendingRemeasurementProposal(db, estimate))
+    if (await this.hasPendingRemeasurementProposal(db, estimate))
       throw new ConflictException('Continue the existing remeasurement revision in Installation. Add Piece and measurement changes belong in that same revision.');
   }
 
@@ -204,7 +208,7 @@ export class MaterialRevisionsService {
     const estimate = await this.load(this.prisma, estimateId, actor);
     const revisions = await this.prisma.materialRevision.findMany({ where: { estimateId }, orderBy: { version: 'desc' }, take: 30 });
     const active = revisions.find(revision => revision.activeSlot === 1);
-    const remeasurementPending = await this.pendingRemeasurementProposal(this.prisma, estimate);
+    const remeasurementPending = await this.hasPendingRemeasurementProposal(this.prisma, estimate);
     const stageAllowed = ['Active', 'Ordered', 'Pending order review'].includes(estimate.status.name) && isBeforeFactory(estimate);
     const revisionRequired = requiresMaterialRevision(estimate);
     const ownerAdd = ownerCanAddBeforeRemeasurement(estimate, actor.id);

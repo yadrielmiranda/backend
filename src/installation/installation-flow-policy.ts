@@ -1,8 +1,9 @@
 import {
-  type EstimateRevisionStatus,
+  type EstimateRevision,
   type InstallationJob,
   type InstallationMeasurementStatus,
   type InstallationPermit,
+  type InstallationQuote,
   InstallationJobStatus,
   InstallationPermitStatus,
   InstallationQuoteReason,
@@ -249,6 +250,22 @@ export function isInstallationCanceled(job: Pick<InstallationJob, "status" | "ca
   return job?.status === InstallationJobStatus.CANCELED || job?.canceledAt != null;
 }
 
+type RemeasurementRevision = Pick<EstimateRevision, 'installationJobId' | 'quoteId' | 'status'>;
+type RemeasurementQuote = Pick<InstallationQuote, 'id' | 'jobId' | 'status'>;
+
+// En instalaciones antiguas la revisión podía quedar pendiente al sustituir su cotización.
+export function isOpenRemeasurementRevision(
+  jobId: number | undefined,
+  revision: RemeasurementRevision,
+  quote: RemeasurementQuote | null | undefined,
+) {
+  if (revision.status === 'DRAFT') return true;
+  if (revision.status !== 'PENDING_ADMIN_APPROVAL' && revision.status !== 'PENDING_CUSTOMER_APPROVAL') return false;
+  if (!jobId || revision.installationJobId !== jobId || !quote || quote.jobId !== jobId) return true;
+  if (!revision.quoteId || quote.id !== revision.quoteId) return true;
+  return quote.status !== InstallationQuoteStatus.SUPERSEDED;
+}
+
 // Una vez aceptada la remedición, solo se puede cambiar quién tramita el
 // permiso. La solicitud, la cotización aprobada y el depósito siguen bloqueados.
 export function canChangePermitResponsibility(job: Pick<InstallationJob,
@@ -257,8 +274,8 @@ export function canChangePermitResponsibility(job: Pick<InstallationJob,
     status: { name: string }; order: unknown; paymentPlanSnapshot: unknown;
     payments: Payment[];
   };
-  quotes: { status: InstallationQuoteStatus; needsRecalculation: boolean }[];
-  revisions: { status: EstimateRevisionStatus }[];
+  quotes: (RemeasurementQuote & { needsRecalculation: boolean })[];
+  revisions: RemeasurementRevision[];
   measurements: { status: InstallationMeasurementStatus }[];
   permit: InstallationPermit | null;
 }) {
@@ -270,8 +287,9 @@ export function canChangePermitResponsibility(job: Pick<InstallationJob,
       job.status !== resolveApprovedPreOrderStage(permit, Boolean(estimate.paymentPlanSnapshot))) return false;
   if (permit && (permit.status !== InstallationPermitStatus.PAYMENT_PENDING ||
       permit.paidAt || permit.submittedAt || permit.approvedAt || permit.cityFee != null)) return false;
+  const quotesById = new Map(job.quotes.map(q => [q.id, q]));
   if (job.measurements.some(m => m.status === 'PENDING') ||
-      job.revisions.some(r => ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'].includes(r.status))) return false;
+      job.revisions.some(r => isOpenRemeasurementRevision(job.id, r, quotesById.get(r.quoteId)))) return false;
 
   const payments = estimate.payments;
   if (payments.some(p => p.refundReviewPending || (p.status === PaymentStatus.PENDING && p.stripeSessionId) ||

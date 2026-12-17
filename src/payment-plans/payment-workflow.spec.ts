@@ -2858,7 +2858,7 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     f.tx.installationJob.findUnique = async () => null;
     f.tx.piece = { update: jest.fn() };
     f.tx.materialRevision = { findMany: async () => [] };
-    f.tx.estimateRevision = { findFirst: async () => null };
+    f.tx.estimateRevision = { findMany: async () => [] };
     const estimates = new EstimatesService(f.tx, { log: jest.fn() } as any, null, null, null, null, f.workflow, null, null, f.service);
     const revisions = new MaterialRevisionsService(f.tx, null, f.workflow, null, f.notifications as any);
     return {

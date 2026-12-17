@@ -67,7 +67,7 @@ function fixture(qty: number, unitPrice: number) {
       return estimate.pieces[0];
     } },
     installationJob: { findUnique: async () => null },
-    estimateRevision: { findFirst: async () => null },
+    estimateRevision: { findMany: async () => [] },
     materialRevision: {
       findFirst: async ({ where }: any) => matching(revisions, where)[0] ?? null,
       findMany: async () => revisions,

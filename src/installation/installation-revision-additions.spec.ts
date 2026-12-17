@@ -1,6 +1,8 @@
 import { strict as assert } from 'node:assert';
 import Decimal from 'decimal.js';
 import { InstallationWorkflowService } from './installation-workflow.service';
+import { InstallationWorkflowController } from './installation-workflow.controller';
+import { defaultPlan } from '@/payment-plans/payment-plan';
 import { EstimatePieceCalculatorService } from '@/estimates/calculation/estimate-piece-calculator.service';
 import { MaterialRevisionsService } from '@/estimates/material-revisions/material-revisions.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
@@ -8,6 +10,7 @@ import type { CreatePieceDto } from '@/pieces/dto/create-piece.dto';
 import { resolvePieceDesign } from '@/pieces/piece-design';
 
 const admin: AuthUser = { id: 1, role: { name: 'admin' } };
+const owner: AuthUser = { id: 7, role: { name: 'dealer' } };
 const d = (value: any) => new Decimal(String(value ?? 0));
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value));
 const newPiece = (overrides: Partial<CreatePieceDto> = {}): CreatePieceDto => ({
@@ -82,7 +85,7 @@ function fixture() {
   const job = () => ({ ...state.job, estimate: estimate(), measurements: state.measurements,
     quotes: [...state.quotes].sort((a: any, b: any) => b.version - a.version).map(quote),
     revisions: [...state.revisions].sort((a: any, b: any) => b.version - a.version).map(revision),
-    payments: state.payments, appointments: state.appointments, permit: null });
+    payments: state.payments, appointments: state.appointments, permit: state.job.permit ?? null });
   const collection = (key: string, present: (row: any) => any = (row) => row) => ({
     findMany: async ({ where } = {} as any) => state[key].filter((row: any) => matches(row, where)).map(present),
     findFirst: async ({ where, orderBy } = {} as any) => {
@@ -130,6 +133,7 @@ function fixture() {
     count: async ({ where } = {} as any) => state[key].filter((row: any) => matches(row, where)).length,
   });
   const db: any = {
+    stripeProcessingCost: { findMany: async () => [] },
     energyRating: { findMany: jest.fn(async () => []) },
     estimate: { findUnique: async () => estimate(), findUniqueOrThrow: async () => estimate(), findFirst: async () => estimate(),
       update: async ({ data }: any) => Object.assign(state.estimate, copy(data)) },
@@ -146,7 +150,10 @@ function fixture() {
     installationQuoteLine: collection('lines'), installationQuoteApproval: collection('approvals'),
     installationAppointment: collection('appointments'), payment: collection('payments'), eventLog: collection('logs'),
     materialRevision: collection('materialRevisions'),
-    installationPermit: { findUnique: async () => null },
+    installationPermit: {
+      findUnique: async () => state.job.permit ?? null,
+      update: async ({ data }: any) => Object.assign(state.job.permit, copy(data), { updatedAt: new Date() }),
+    },
     estimateAgreement: { findMany: async () => [], findFirst: async () => null, updateMany: async () => ({ count: 0 }) },
     product: { findUnique: async ({ where }: any) => ({ id: where.id, name: 'Window', kind: where.id === 2 ? 'LINEAR_MATERIAL' : 'GLAZED_UNIT' }) },
     brand: { findUnique: async () => ({ name: 'Brand' }) }, system: { findUnique: async () => ({ name: 'System' }) },
@@ -188,14 +195,10 @@ function fixture() {
     await db.installationQuote.update({ where: { id }, data: { total: total.toFixed(2) } });
   };
   engine.rebuildManualLines = async () => {};
-  // Los helpers de acuerdos y pagos son externos a la operación que se está probando.
-  engine.findJob = async (id: number, user: AuthUser) => {
-    const found = await engine.getJobRecord(id, db);
-    if (!found) throw new Error('Installation job not found.'); await engine.assertAccess(found, user); return found;
-  };
   engine.withAgreementJobTransaction = async (_id: number, work: any) => db.$transaction(work);
   Object.assign(state.estimate, calculator.calculateEstimateTotalsFromPersistedPieces(state.pieces, d('.07') as never, d('.07') as never));
-  return { state, db, workflow, engine, calls, calculator, job, estimate, notifications };
+  const controller = new InstallationWorkflowController(workflow);
+  return { state, db, workflow, engine, calls, calculator, job, estimate, notifications, controller };
 }
 
 async function add(f: ReturnType<typeof fixture>, qty = 1, actor = admin) {
@@ -207,9 +210,156 @@ async function confirmAll(f: ReturnType<typeof fixture>) {
   }
 }
 
+type Fixture = ReturnType<typeof fixture>;
+type Decision = 'APPROVED' | 'REJECTED';
+const staleQuote = 'This quote has been updated since you opened it. Please review the latest version before approving or rejecting it.';
+
+async function openReview(f: Fixture, user: AuthUser) {
+  const job = await f.controller.findOne(40, { user } as never);
+  assert.ok(job.quoteReviewToken);
+  return { job, reviewToken: job.quoteReviewToken };
+}
+
+function respond(f: Fixture, user: AuthUser, decision: Decision, reviewToken?: string) {
+  const request = { user } as never;
+  return user.role.name === 'admin'
+    ? f.controller.adminDecision(40, { decision, reviewToken }, request)
+    : f.controller.customerDecision(40, { decision, reviewToken }, request);
+}
+
+async function decideCurrent(f: Fixture, user: AuthUser, decision: Decision) {
+  const { reviewToken } = await openReview(f, user);
+  return respond(f, user, decision, reviewToken);
+}
+
+async function expectConflict(f: Fixture, action: () => Promise<unknown>, message = staleQuote) {
+  const before = copy(f.state);
+  const ownerNotice = jest.spyOn(f.notifications, 'createAndSend').mockClear();
+  const adminNotice = jest.spyOn(f.notifications, 'createAndSendToRoles').mockClear();
+  const approval = jest.spyOn(f.db.installationQuoteApproval, 'create').mockClear();
+  await expect(action()).rejects.toMatchObject({ status: 409, message });
+  expect(approval).not.toHaveBeenCalled();
+  expect(ownerNotice).not.toHaveBeenCalled();
+  expect(adminNotice).not.toHaveBeenCalled();
+  assert.deepEqual(copy(f.state), before);
+}
+
+describe('Installation quote decisions refer to the proposal that was reviewed', () => {
+  async function submit(f: Fixture, user: AuthUser, notes?: string) {
+    await f.workflow.submitQuote(40, { notes }, admin);
+    if (user === owner) await decideCurrent(f, admin, 'APPROVED');
+    return openReview(f, user);
+  }
+
+  async function pending(user: AuthUser) {
+    const f = fixture();
+    await f.workflow.updateMeasurement(40, 20, { widthIn: 42 }, admin);
+    await confirmAll(f);
+    const opened = await submit(f, user);
+    return { f, opened };
+  }
+
+  it('prevents the owner from acting as admin or reusing the admin review at the next stage', async () => {
+    const { f, opened } = await pending(admin);
+    const { reviewToken } = opened;
+    const request = { user: owner } as never;
+    await expect(f.controller.adminDecision(40, { decision: 'APPROVED', reviewToken }, request))
+      .rejects.toThrow('Admin approval is required at this stage.');
+    expect(f.state.approvals).toHaveLength(0);
+    await respond(f, admin, 'APPROVED', reviewToken);
+    const next = await openReview(f, owner);
+    expect(next.job.quotes[0].id).toBe(opened.job.quotes[0].id);
+    await expectConflict(f, () => f.controller.customerDecision(40, { decision: 'APPROVED', reviewToken }, request));
+    await respond(f, owner, 'APPROVED', next.reviewToken);
+    expect(f.state.approvals.map((row: any) => row.stage)).toEqual(['ADMIN', 'CUSTOMER']);
+  });
+
+  for (const [stage, user] of [['ADMIN', admin], ['CUSTOMER', owner]] as const) {
+    it(`requires a review token for a pending ${stage} decision`, async () => {
+      const { f } = await pending(user);
+      await expectConflict(f, () => respond(f, user, 'APPROVED'));
+    });
+
+    for (const decision of ['APPROVED', 'REJECTED'] as const) {
+      it(`only records ${stage} ${decision} after reviewing the replacement from 42 to 52 inches`, async () => {
+        const { f, opened } = await pending(user);
+        const oldRevision = copy(f.state.revisions[0]);
+        const oldItems = copy(f.state.items);
+        const payments = copy(f.state.payments);
+        expect(oldItems[0].proposedPieceInput.width).toBe('42');
+
+        await f.workflow.updateMeasurement(40, 20, { widthIn: 52 }, admin);
+        expect(f.state.quotes[0].status).toBe('SUPERSEDED');
+        expect(copy(f.state.revisions[0])).toEqual({ ...oldRevision, status: 'SUPERSEDED' });
+        const latest = await submit(f, user);
+        const quoteId = latest.job.quotes[0].id;
+        expect(quoteId).not.toBe(opened.job.quotes[0].id);
+        expect(latest.reviewToken).not.toBe(opened.reviewToken);
+        expect(f.job().revisions[0].items[0].proposedPieceInput.width).toBe('52');
+        const approvalCount = f.state.approvals.length;
+
+        // Simulate a competing edit after the initial access check and before acquiring the lock.
+        jest.spyOn(f.engine, 'findJob').mockResolvedValueOnce(opened.job);
+        await expectConflict(f, () => respond(f, user, decision, opened.reviewToken));
+        await respond(f, user, decision, latest.reviewToken);
+        expect(f.state.approvals).toHaveLength(approvalCount + 1);
+        expect(f.state.approvals[approvalCount]).toMatchObject({ quoteId, stage, decision, actorId: user.id });
+        const status = user === admin && decision === 'APPROVED' ? 'PENDING_CUSTOMER_APPROVAL' : decision;
+        expect(f.job().quotes[0].status).toBe(status);
+        expect(f.job().revisions[0].status).toBe(status);
+        expect(f.state.pieces[0].width).toBe(status === 'APPROVED' ? '52' : '40');
+        if (status === 'APPROVED') expect(String(f.state.estimate.totalPayable)).toBe('417.3');
+        expect(copy(f.state.items.filter((row: any) => row.revisionId === oldRevision.id))).toEqual(oldItems);
+        expect(f.state.payments).toEqual(payments);
+        expect(user === admin ? f.notifications.createAndSend : f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+        await expectConflict(f, () => respond(f, user, decision, latest.reviewToken));
+      });
+    }
+
+    it(`requires a fresh ${stage} review when the City Fee changes without a new quote version`, async () => {
+      const { f } = await pending(user);
+      f.state.job.permitRequested = true;
+      f.state.job.permit = { jobId: 40, id: 21, status: 'SUBMITTED', permitFeeSnapshot: '1500.00', cityFee: null };
+      f.state.estimate.paymentPlanSnapshot = { version: 1, planId: 1, name: 'Test', definition: defaultPlan };
+      const before = await openReview(f, user);
+      await f.workflow.updatePermit(40, { status: 'APPROVED', cityFee: 300 }, admin);
+      const after = await openReview(f, user);
+      expect(after.job.quotes[0]).toMatchObject({ id: before.job.quotes[0].id, version: before.job.quotes[0].version });
+      expect(before.job.revisionComparison?.revised).toMatchObject({ cityFee: null, projectTotal: '2004.05' });
+      expect(after.job.revisionComparison?.revised).toMatchObject({ cityFee: '300.00', projectTotal: '2304.05' });
+      expect(after.reviewToken).not.toBe(before.reviewToken);
+      await expectConflict(f, () => respond(f, user, 'APPROVED', before.reviewToken));
+      await respond(f, user, 'APPROVED', after.reviewToken);
+      expect(f.state.approvals.at(-1)).toMatchObject({ stage, decision: 'APPROVED' });
+    });
+  }
+
+  it('protects equal-price field changes on an order while preserving the applied material revision', async () => {
+    const { f, opened } = await pending(owner);
+    await respond(f, owner, 'APPROVED', opened.reviewToken);
+    const applied = copy(f.state.revisions[0]);
+    expect(applied.appliedAt).toBeTruthy();
+    f.state.estimate.order = { id: 9, number: 'SYNTHETIC', status: { name: 'Preparing for pickup' } };
+    f.state.estimate.status.name = 'Ordered';
+    const before = copy(f.state);
+
+    await f.workflow.rebuildQuote(40, admin);
+    const first = await submit(f, owner, 'First field change');
+    await f.workflow.rebuildQuote(40, admin);
+    const second = await submit(f, owner, 'Second field change');
+    expect(first.job.quotes[0].id).not.toBe(second.job.quotes[0].id);
+    expect(first.job.quotes[0].total).toEqual(second.job.quotes[0].total);
+    expect(f.state.quotes[0].status).toBe('APPROVED');
+    expect(f.state.quotes[1].status).toBe('SUPERSEDED');
+    expect(copy(f.state.revisions)).toEqual([applied]);
+    await expectConflict(f, () => respond(f, owner, 'APPROVED', first.reviewToken));
+    await respond(f, owner, 'APPROVED', second.reviewToken);
+    expect(f.state.quotes[2].status).toBe('APPROVED');
+    for (const key of ['estimate', 'pieces', 'payments', 'revisions']) expect(copy(f.state[key])).toEqual(before[key]);
+  });
+});
+
 describe('Remeasurement after installation cancellation', () => {
-  const owner: AuthUser = { id: 7, role: { name: 'dealer' } };
-  type Fixture = ReturnType<typeof fixture>;
   type Stage = 'DRAFT' | 'PENDING_ADMIN_APPROVAL' | 'PENDING_CUSTOMER_APPROVAL';
 
   async function proposal(stage: Stage) {
@@ -219,24 +369,14 @@ describe('Remeasurement after installation cancellation', () => {
     await add(f);
     await confirmAll(f);
     if (stage !== 'DRAFT') await f.workflow.submitQuote(40, {}, admin);
-    if (stage === 'PENDING_CUSTOMER_APPROVAL') await f.workflow.adminDecision(40, { decision: 'APPROVED' }, admin);
+    if (stage === 'PENDING_CUSTOMER_APPROVAL') await decideCurrent(f, admin, 'APPROVED');
     assert.equal(f.state.quotes[0].status, stage);
     assert.equal(f.state.revisions[0].status, stage);
     return f;
   }
 
   async function expectReadOnly(f: Fixture, action: () => Promise<unknown>) {
-    const before = copy(f.state);
-    const ownerNotice = jest.spyOn(f.notifications, 'createAndSend');
-    const adminNotice = jest.spyOn(f.notifications, 'createAndSendToRoles');
-    const approval = jest.spyOn(f.db.installationQuoteApproval, 'create');
-    await expect(action()).rejects.toMatchObject({
-      status: 409, message: 'This installation was canceled. Its quote and measurements are read-only.',
-    });
-    expect(approval).not.toHaveBeenCalled();
-    expect(ownerNotice).not.toHaveBeenCalled();
-    expect(adminNotice).not.toHaveBeenCalled();
-    assert.deepEqual(copy(f.state), before);
+    await expectConflict(f, action, 'This installation was canceled. Its quote and measurements are read-only.');
   }
 
   for (const stage of ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] as const) {
@@ -257,7 +397,7 @@ describe('Remeasurement after installation cancellation', () => {
   for (const decision of ['APPROVED', 'REJECTED'] as const) {
     it(`retains a previously ${decision} proposal and the corresponding materials and deposit`, async () => {
       const f = await proposal('PENDING_CUSTOMER_APPROVAL');
-      await f.workflow.customerDecision(40, { decision }, owner);
+      await decideCurrent(f, owner, decision);
       assert.equal(f.state.pieces.length, decision === 'APPROVED' ? 2 : 1);
       const before = copy(f.state);
       await f.workflow.cancelInstallation(40, {}, admin);
@@ -271,23 +411,23 @@ describe('Remeasurement after installation cancellation', () => {
       it(`blocks ${decision} for a legacy ${stage} proposal with either cancellation marker`, async () => {
         const f = await proposal(stage);
         const previousStatus = f.state.job.status;
-        const respond = () => stage === 'PENDING_ADMIN_APPROVAL'
-          ? f.workflow.adminDecision(40, { decision }, admin)
-          : f.workflow.customerDecision(40, { decision }, owner);
+        const user = stage === 'PENDING_ADMIN_APPROVAL' ? admin : owner;
+        const { reviewToken } = await openReview(f, user);
+        const attempt = () => respond(f, user, decision, reviewToken);
         f.state.job.status = 'CANCELED';
-        await expectReadOnly(f, respond);
+        await expectReadOnly(f, attempt);
         Object.assign(f.state.job, { status: previousStatus, canceledAt: new Date() });
-        await expectReadOnly(f, respond);
+        await expectReadOnly(f, attempt);
       });
     }
   }
 
   it('checks cancellation inside the transaction even after a successful initial read', async () => {
     const f = await proposal('PENDING_CUSTOMER_APPROVAL');
-    const openTab = await f.workflow.findJob(40, owner);
+    const { job, reviewToken } = await openReview(f, owner);
     await f.workflow.cancelInstallation(40, {}, admin);
-    jest.spyOn(f.engine, 'findJob').mockImplementationOnce(async () => openTab);
-    await expectReadOnly(f, () => f.workflow.customerDecision(40, { decision: 'APPROVED' }, owner));
+    jest.spyOn(f.engine, 'findJob').mockImplementationOnce(async () => job);
+    await expectReadOnly(f, () => respond(f, owner, 'APPROVED', reviewToken));
   });
 
   const edits: Record<string, (f: Fixture) => Promise<unknown>> = {
@@ -454,13 +594,13 @@ describe('Combined remeasurement and added pieces', () => {
     assert.equal(f.state.revisions[0].status, 'PENDING_ADMIN_APPROVAL');
     assert.equal(f.state.items.length, 3); assert.equal(f.state.quotes[0].status, 'PENDING_ADMIN_APPROVAL');
     assert.equal(f.state.pieces.length, 1);
-    await f.workflow.adminDecision(40, { decision: 'APPROVED' } as any, admin);
+    await decideCurrent(f, admin, 'APPROVED');
     assert.equal(f.state.revisions[0].status, 'PENDING_CUSTOMER_APPROVAL');
   });
   it('applies the combined approved revision once, grouping identical added units', async () => {
     const f = fixture(); const paid = copy(f.state.payments), earnings = copy(f.state.estimate.dealerEarningsPlanSnapshot);
     await f.workflow.updateMeasurement(40, 20, { widthIn: 42 }, admin); await add(f, 2); await confirmAll(f);
-    await f.workflow.submitQuote(40, {}, admin); await f.workflow.adminDecision(40, { decision: 'APPROVED' } as any, admin);
+    await f.workflow.submitQuote(40, {}, admin); await decideCurrent(f, admin, 'APPROVED');
     const id = f.state.revisions[0].id; const calls = f.calls.length;
     await f.engine.applyEstimateRevision(id, 7, f.db);
     assert.equal(f.calls.length, calls); assert.equal(f.state.estimate.id, 35);
@@ -488,7 +628,7 @@ describe('Combined remeasurement and added pieces', () => {
     } });
     await confirmAll(f);
     await f.workflow.submitQuote(40, {}, admin);
-    await f.workflow.adminDecision(40, { decision: 'APPROVED' } as any, admin);
+    await decideCurrent(f, admin, 'APPROVED');
     f.db.energyRating.findMany.mockClear();
     f.db.energyRating.findMany.mockRejectedValue(new Error('Current catalog must not be consulted at approval'));
     await f.engine.applyEstimateRevision(f.state.revisions[0].id, 7, f.db);
@@ -501,7 +641,7 @@ describe('Combined remeasurement and added pieces', () => {
   it('keeps differently measured added units separate at application', async () => {
     const f = fixture(); await add(f, 2); const item = f.state.items[0];
     await f.workflow.updateMeasurement(40, item.measurementId, { widthIn: 32 }, admin); await confirmAll(f);
-    await f.workflow.submitQuote(40, {}, admin); await f.workflow.adminDecision(40, { decision: 'APPROVED' } as any, admin);
+    await f.workflow.submitQuote(40, {}, admin); await decideCurrent(f, admin, 'APPROVED');
     await f.engine.applyEstimateRevision(f.state.revisions[0].id, 7, f.db);
     assert.equal(f.state.pieces.length, 3); assert.deepEqual(f.state.pieces.map((row: any) => row.qty), [1, 1, 1]);
   });
@@ -515,7 +655,7 @@ describe('Combined remeasurement and added pieces', () => {
   });
   it('retains rejected additions and measurement changes in the next editable revision', async () => {
     const f = fixture(); await f.workflow.updateMeasurement(40, 20, { widthIn: 42 }, admin); await add(f); await confirmAll(f);
-    await f.workflow.submitQuote(40, {}, admin); await f.workflow.adminDecision(40, { decision: 'REJECTED' } as any, admin);
+    await f.workflow.submitQuote(40, {}, admin); await decideCurrent(f, admin, 'REJECTED');
     const old = copy(f.state.items); await add(f);
     const latest = f.state.revisions[f.state.revisions.length - 1];
     assert.equal(f.state.revisions[0].status, 'REJECTED'); assert.equal(latest.status, 'DRAFT');
@@ -524,7 +664,7 @@ describe('Combined remeasurement and added pieces', () => {
   });
   it('retains historical references when withdrawing an addition after rejection', async () => {
     const f = fixture(); await add(f); await confirmAll(f); await f.workflow.submitQuote(40, {}, admin);
-    await f.workflow.adminDecision(40, { decision: 'REJECTED' } as any, admin);
+    await decideCurrent(f, admin, 'REJECTED');
     const removedId = f.state.items[0].measurementId; const originalRevisionId = f.state.revisions[0].id;
     await f.workflow.removeAddedPiece(40, removedId, admin);
     const visible = await f.workflow.findJob(40, admin);
@@ -585,21 +725,21 @@ describe('Combined remeasurement and added pieces', () => {
     const f = fixture(); const payments = copy(f.state.payments);
     await f.workflow.updateMeasurement(40, 20, { widthIn: 42 }, admin); await add(f); await confirmAll(f);
     await f.workflow.submitQuote(40, {}, admin);
-    await f.workflow.adminDecision(40, { decision: 'APPROVED' } as any, admin);
-    await assert.rejects(() => f.workflow.customerDecision(40, { decision: 'APPROVED' } as any, admin), /Only the estimate owner/);
-    await f.workflow.customerDecision(40, { decision: 'APPROVED' } as any, { id: 7, role: { name: 'dealer' } });
+    await decideCurrent(f, admin, 'APPROVED');
+    const { reviewToken } = await openReview(f, owner);
+    await assert.rejects(() => f.workflow.customerDecision(40, { decision: 'APPROVED', reviewToken }, admin), /Only the estimate owner/);
+    await respond(f, owner, 'APPROVED', reviewToken);
     assert.equal(f.state.pieces.length, 2); assert.equal(f.state.revisions[0].status, 'APPROVED');
     assert.equal(f.state.quotes[0].status, 'APPROVED'); assert.deepEqual(f.state.payments, payments);
     assert.equal(f.state.approvals.filter((approval: any) => approval.stage === 'CUSTOMER').length, 1);
-    await assert.rejects(() => f.workflow.customerDecision(40, { decision: 'APPROVED' } as any,
-      { id: 7, role: { name: 'dealer' } }), /not pending customer/);
+    await expectConflict(f, () => respond(f, owner, 'APPROVED', reviewToken));
     assert.equal(f.state.pieces.length, 2);
   });
   it('rejects the combined proposal without modifying the original pieces or deposit', async () => {
     const f = fixture(); const original = copy(f.state.pieces), payments = copy(f.state.payments);
     await add(f); await confirmAll(f); await f.workflow.submitQuote(40, {}, admin);
-    await f.workflow.adminDecision(40, { decision: 'APPROVED' } as any, admin);
-    await f.workflow.customerDecision(40, { decision: 'REJECTED' } as any, { id: 7, role: { name: 'dealer' } });
+    await decideCurrent(f, admin, 'APPROVED');
+    await decideCurrent(f, owner, 'REJECTED');
     assert.equal(f.state.revisions[0].status, 'REJECTED'); assert.deepEqual(f.state.pieces, original);
     assert.deepEqual(f.state.payments, payments); await add(f);
     assert.equal(f.state.items.filter((item: any) => item.revisionId === f.state.revisions[1].id && item.action === 'ADD').length, 2);

@@ -32,11 +32,11 @@ function fixture(company = true, planned = true) {
     } : null,
     measurements: [{ id: 6, pieceId: 10, status: 'COMPLETED', widthIn: '35.75', heightIn: '48.00', measuredAt: approvedAt }],
     quotes: [{
-      id: 12, version: 2, status: 'APPROVED', approvalReason: 'REMEASUREMENT', approvedAt, needsRecalculation: false,
+      id: 12, jobId: 3, version: 2, status: 'APPROVED', approvalReason: 'REMEASUREMENT', approvedAt, needsRecalculation: false,
       total: '2000.00', lines: [{ serviceId: 2, origin: 'AUTO', adjustedAmount: '2000.00' }],
       approvals: [{ stage: 'ADMIN', decision: 'APPROVED' }, { stage: 'CUSTOMER', decision: 'APPROVED' }],
     }],
-    revisions: [{ id: 4, quoteId: 12, status: 'APPROVED', items: [] }], appointments: [], payments: [deposit],
+    revisions: [{ id: 4, installationJobId: 3, quoteId: 12, status: 'APPROVED', items: [] }], appointments: [], payments: [deposit],
   };
   const estimate: any = {
     id: 7, number: 'TEST-7', idUser: owner.id, user: { ...owner, dealerMode: 'INTERNAL' },
@@ -280,6 +280,25 @@ describe('Permit responsibility after paid remeasurement', () => {
     },
   );
 
+  function addHistoricalProposal(f: ReturnType<typeof fixture>, status = 'PENDING_CUSTOMER_APPROVAL') {
+    const quote = { ...f.job.quotes[0], id: 11, version: 1, status: 'SUPERSEDED' };
+    const revision = { ...f.job.revisions[0], id: 3, quoteId: quote.id, status };
+    f.job.quotes.push(quote);
+    f.job.revisions.push(revision);
+    return { quote, revision };
+  }
+
+  it.each(['PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'])(
+    'allows a permit change with a historical %s revision tied to a superseded quote', async status => {
+      const f = fixture();
+      addHistoricalProposal(f, status);
+      const before = f.preserved();
+      expect((await f.workflow.findJob(3, admin)).canChangePermitResponsibility).toBe(true);
+      expect((await f.change(false)).permit).toBeNull();
+      expect(f.preserved()).toBe(before);
+    },
+  );
+
   const blocked: Array<[string, (state: ReturnType<typeof fixture>) => void]> = [
     ['an existing order', f => { f.estimate.order = { id: 15, status: { name: 'Pending' } }; }],
     ['a job that was canceled', f => { f.job.canceledAt = approvedAt; }],
@@ -287,6 +306,15 @@ describe('Permit responsibility after paid remeasurement', () => {
     ['a quote awaiting approval', f => { f.job.quotes[0].status = 'PENDING_CUSTOMER_APPROVAL'; }],
     ['a quote awaiting recalculation', f => { f.job.quotes[0].needsRecalculation = true; }],
     ['a pending installation revision', f => { f.job.revisions[0].status = 'DRAFT'; }],
+    ['a draft linked to a superseded quote', f => { addHistoricalProposal(f, 'DRAFT'); }],
+    ['a pending revision without its own quote', f => { addHistoricalProposal(f).revision.quoteId = 99; }],
+    ['a pending revision from another job', f => { addHistoricalProposal(f).revision.installationJobId = 99; }],
+    ['a superseded quote from another job', f => { addHistoricalProposal(f).quote.jobId = 99; }],
+    ['an older quote still awaiting approval', f => { addHistoricalProposal(f).quote.status = 'PENDING_CUSTOMER_APPROVAL'; }],
+    ['a current pending revision alongside a superseded quote', f => {
+      addHistoricalProposal(f);
+      f.job.revisions[0].status = 'PENDING_ADMIN_APPROVAL';
+    }],
     ['an unfinished remeasurement', f => { f.job.measurements[0].status = 'PENDING'; }],
     ['a material revision in progress', f => { f.estimate.materialRevisions = [{ id: 7, activeSlot: 1 }]; }],
     ['a submitted permit even if its status is stale', f => { f.job.permit.submittedAt = approvedAt; }],

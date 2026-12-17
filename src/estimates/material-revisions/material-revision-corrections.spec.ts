@@ -74,7 +74,7 @@ function fixture() {
       create: async ({ data }: any) => { const row = { id: 1, status: 'DRAFT', createdAt: new Date(), updatedAt: new Date(), ...data }; rows.push(row); return row; },
       update: async ({ where, data }: any) => Object.assign(rows.find(row => row.id === where.id), data),
     },
-    estimateRevision: { findFirst: async () => null },
+    estimateRevision: { findMany: async () => [] },
     estimateAgreement: {
       findFirst: async () => signed ? { id: 'signed', signedAt: new Date() } : null,
       updateMany: async () => ({ count: 0 }),
@@ -116,7 +116,7 @@ function fixture() {
 
 beforeEach(() => jest.clearAllMocks());
 
-describe('Remeasurement proposals after installation cancellation', () => {
+describe('Remeasurement proposal locks on material revisions', () => {
   function withProposal(status: string, proposal: string) {
     const f = fixture();
     f.estimate.status.name = 'Active';
@@ -124,10 +124,52 @@ describe('Remeasurement proposals after installation cancellation', () => {
       id: 40, status, measurements: [], quotes: [{ status: proposal, total: '500', lines: [] }],
     };
     f.estimate.payments = [{ id: 3, installationJobId: 40, type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250.00' }];
-    f.db.estimateRevision.findFirst = async ({ where }: any) =>
-      where.estimateId === 35 && where.status.in.includes(proposal) ? { id: 17 } : null;
-    return f;
+    const proposals = [{ installationJobId: 40, status: proposal, quoteId: 17,
+      quote: { id: 17, jobId: 40, status: proposal } }];
+    f.db.estimateRevision.findMany = async ({ where }: any) =>
+      proposals.filter(p => where.estimateId === 35 && where.status.in.includes(p.status));
+    return { ...f, proposals };
   }
+
+  it.each(['PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'])(
+    'ignores a historical %s revision only while its own quote is superseded', async status => {
+      const f = withProposal('MATERIAL_PAYMENT_PENDING', status);
+      f.estimate.installationJob.quotes[0].status = 'APPROVED';
+      f.proposals[0].quote.status = 'SUPERSEDED';
+      const before = materialRevisionBaseHash(f.estimate);
+      expect(await f.service.get(35, admin)).toMatchObject({ canBegin: true, unavailableReason: null });
+      await f.begin();
+      expect(f.rows[0].baseHash).toBe(before);
+      expect(f.proposals[0].status).toBe(status);
+    },
+  );
+
+  it.each(['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'])(
+    'keeps the lock if another %s revision is open alongside a superseded quote', async status => {
+      const f = withProposal('QUOTE_DRAFT', 'PENDING_ADMIN_APPROVAL');
+      f.proposals[0].quote.status = 'SUPERSEDED';
+      f.proposals.push({ installationJobId: 40, status, quoteId: 18, quote: { id: 18, jobId: 40, status } });
+      expect((await f.service.get(35, admin)).canBegin).toBe(false);
+      await expect(f.begin()).rejects.toThrow(/existing remeasurement revision/);
+      expect(f.rows).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ['a draft', { status: 'DRAFT' }],
+    ['a missing quote', { quote: null }],
+    ['a different quote', { quoteId: 18 }],
+    ['a revision from another installation', { installationJobId: 99 }],
+    ['a quote from another installation', { quote: { id: 17, jobId: 99, status: 'SUPERSEDED' } }],
+  ] as const)('keeps the material lock for %s', async (_, patch) => {
+    const f = withProposal('MATERIAL_PAYMENT_PENDING', 'PENDING_CUSTOMER_APPROVAL');
+    f.estimate.installationJob.quotes[0].status = 'APPROVED';
+    f.proposals[0].quote.status = 'SUPERSEDED';
+    Object.assign(f.proposals[0], patch);
+    expect((await f.service.get(35, admin)).canBegin).toBe(false);
+    await expect(f.begin()).rejects.toThrow(/existing remeasurement revision/);
+    expect(f.rows).toHaveLength(0);
+  });
 
   it.each(['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'])(
     'allows a separate material revision on a protected estimate after cancellation with a %s proposal', async proposal => {

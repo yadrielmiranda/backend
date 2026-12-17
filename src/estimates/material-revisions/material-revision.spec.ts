@@ -49,7 +49,7 @@ function serviceFixture(e = beforeMeasurement()) {
       findMany: async () => [...rows].sort((a, b) => b.version - a.version),
       create: async ({ data }: any) => { const row = { id: rows.length + 1, ...data, status: 'DRAFT', createdAt: new Date(), updatedAt: new Date() }; rows.push(row); return row; },
       update: async ({ where, data }: any) => { const row = rows.find(r => r.id === where.id); Object.assign(row, data); row.updatedAt = new Date(); return row; } },
-    estimateRevision: { findFirst: async () => null },
+    estimateRevision: { findMany: async () => [] },
     estimateAgreement: { findFirst: async () => signed ? { id: 'signed-original', signedAt: new Date() } : null, findMany: async () => [], updateMany: async () => ({ count: 0 }) },
     eventLog: { create: async () => ({}) },
     $queryRaw: async () => [{ id: e.id }],

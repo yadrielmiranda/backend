@@ -248,6 +248,13 @@ export class InstallationApprovalDto {
   @IsEnum(InstallationApprovalDecision)
   decision: InstallationApprovalDecision;
 
+  // Las pestañas anteriores a este cambio deben recibir el mismo 409 que una versión obsoleta.
+  @Transform(({ obj, key }) => obj[key])
+  @IsOptional()
+  @IsString()
+  @Matches(/^[a-f0-9]{64}$/)
+  reviewToken?: string;
+
   @IsOptional()
   @IsString()
   @MaxLength(1000)
