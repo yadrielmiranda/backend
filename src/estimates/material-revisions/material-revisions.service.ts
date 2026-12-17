@@ -13,7 +13,7 @@ import type { AuthUser } from '@/auth/types/auth-user.type';
 import { isPrivileged } from '@/auth/utils/is-privileged';
 import { NotificationsService } from '@/notifications/notifications.service';
 import { PromotionsService } from '@/promotions/promotions.service';
-import { createEstimateRevisionPieceFingerprint } from '@/installation/installation-flow-policy';
+import { createEstimateRevisionPieceFingerprint, isInstallationCanceled } from '@/installation/installation-flow-policy';
 import { legacyMaterialRevisionPlan } from './material-revision-payments';
 import { savedPromotions } from '@/promotions/promotion-pricing';
 import { EstimatePieceCalculatorService, type CalculatedPieceCombined } from '@/estimates/calculation/estimate-piece-calculator.service';
@@ -41,6 +41,8 @@ const include = {
     quotes: { orderBy: { version: 'desc' as const }, take: 1, include: { lines: true, coverageSnapshot: true } },
   } },
 } satisfies Prisma.EstimateInclude;
+type RemeasurementEstimate = Pick<Prisma.EstimateGetPayload<{ include: typeof include }>, 'id' | 'installationJob'>;
+
 // Señal interna: fuerza el rollback completo de una simulación en MySQL.
 // No se usan SAVEPOINT preparados, que no son portables a través de Prisma.
 class MaterialPreviewCompleted<T> extends Error {
@@ -152,11 +154,17 @@ export class MaterialRevisionsService {
     this.assertCurrent(estimate, revision);
   }
 
-  private async assertNoRemeasurementProposal(db: Prisma.TransactionClient, estimateId: number) {
-    const pending = await db.estimateRevision.findFirst({ where: {
-      estimateId, status: { in: ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] },
+  private async pendingRemeasurementProposal(db: Prisma.TransactionClient, estimate: RemeasurementEstimate) {
+    // La única instalación del estimado puede conservar propuestas abiertas de una cancelación antigua.
+    if (estimate.installationJob?.status === 'CANCELED') return null;
+    return db.estimateRevision.findFirst({ where: {
+      estimateId: estimate.id, status: { in: ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] },
     }, select: { id: true } });
-    if (pending) throw new ConflictException('Continue the existing remeasurement revision in Installation. Add Piece and measurement changes belong in that same revision.');
+  }
+
+  private async assertNoRemeasurementProposal(db: Prisma.TransactionClient, estimate: RemeasurementEstimate) {
+    if (await this.pendingRemeasurementProposal(db, estimate))
+      throw new ConflictException('Continue the existing remeasurement revision in Installation. Add Piece and measurement changes belong in that same revision.');
   }
 
   private present(estimate: any, revision: any, actor: AuthUser) {
@@ -196,7 +204,7 @@ export class MaterialRevisionsService {
     const estimate = await this.load(this.prisma, estimateId, actor);
     const revisions = await this.prisma.materialRevision.findMany({ where: { estimateId }, orderBy: { version: 'desc' }, take: 30 });
     const active = revisions.find(revision => revision.activeSlot === 1);
-    const remeasurementPending = await this.prisma.estimateRevision.findFirst({ where: { estimateId, status: { in: ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] } }, select: { id: true } });
+    const remeasurementPending = await this.pendingRemeasurementProposal(this.prisma, estimate);
     const stageAllowed = ['Active', 'Ordered', 'Pending order review'].includes(estimate.status.name) && isBeforeFactory(estimate);
     const revisionRequired = requiresMaterialRevision(estimate);
     const ownerAdd = ownerCanAddBeforeRemeasurement(estimate, actor.id);
@@ -205,7 +213,8 @@ export class MaterialRevisionsService {
     // restricción existente: operator no recibe acceso a instalaciones ajenas.
     const installationRevisionId = !active && !estimate.order && isPrivileged(actor) &&
       (actor.role?.name === 'admin' || estimate.idUser === actor.id) &&
-      estimate.installationJob && ['MEASUREMENT_SCHEDULED', 'MEASUREMENT_PENDING', 'QUOTE_DRAFT',
+      estimate.installationJob && !isInstallationCanceled(estimate.installationJob) &&
+      ['MEASUREMENT_SCHEDULED', 'MEASUREMENT_PENDING', 'QUOTE_DRAFT',
         'ADMIN_APPROVAL_PENDING', 'CUSTOMER_APPROVAL_PENDING'].includes(estimate.installationJob.status)
       ? estimate.installationJob.id as number : null;
     return {
@@ -249,7 +258,7 @@ export class MaterialRevisionsService {
         throw new ForbiddenException('The owner can add pieces only after the deposit is paid and before remeasurement starts.');
       if (estimate.order && dto.factoryNotSentConfirmed !== true)
         throw new BadRequestException('Confirm that this order has not been sent to the manufacturer.');
-      await this.assertNoRemeasurementProposal(db, estimateId);
+      await this.assertNoRemeasurementProposal(db, estimate);
       if (await db.materialRevision.findFirst({ where: { estimateId, activeSlot: 1 } }))
         throw new ConflictException('This project already has a pending material revision. Open it instead.');
       if (!requiresMaterialRevision(estimate))
@@ -517,7 +526,7 @@ export class MaterialRevisionsService {
       const estimate = await this.load(db, estimateId, actor);
       const revision = await this.findRevision(db, estimateId, revisionId);
       this.assertEditable(estimate, revision, actor);
-      await this.assertNoRemeasurementProposal(db, estimateId);
+      await this.assertNoRemeasurementProposal(db, estimate);
       if (this.revisionEditToken(revision) !== preview.editToken)
         throw new ConflictException('Another user changed this revision. Refresh it before saving again.');
       await db.materialRevision.update({ where: { id: revisionId }, data: {
@@ -556,7 +565,7 @@ export class MaterialRevisionsService {
       const estimate = await this.load(db, estimateId, actor);
       const revision = await this.findRevision(db, estimateId, revisionId);
       this.assertEditable(estimate, revision, actor);
-      await this.assertNoRemeasurementProposal(db, estimateId);
+      await this.assertNoRemeasurementProposal(db, estimate);
       if (this.revisionEditToken(revision) !== preview.editToken)
         throw new ConflictException('Another user changed this revision. Refresh it before saving again.');
       await db.materialRevision.update({ where: { id: revisionId }, data: {

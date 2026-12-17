@@ -1073,6 +1073,8 @@ describe('Canceled installation after a paid remeasurement deposit', () => {
     tx.$queryRaw.mockImplementation(async () => [{ id: estimate.id, paymentPlanSnapshot: estimate.paymentPlanSnapshot }]);
     tx.estimateAgreement.findMany = jest.fn().mockResolvedValue([]);
     tx.installationAppointment = { updateMany: jest.fn().mockResolvedValue({ count: 0 }) };
+    tx.installationQuote = { updateMany: jest.fn().mockResolvedValue({ count: 0 }) };
+    tx.estimateRevision = { updateMany: jest.fn().mockResolvedValue({ count: 0 }) };
     tx.installationJob.findUnique = jest.fn(async () => ({
       ...job, estimate, payments: estimate.payments.filter(p => p.installationJobId === job.id)
         .map(p => ({ ...p, receipts: f.ledger.receipts.filter(receipt => receipt.paymentId === p.id) })),

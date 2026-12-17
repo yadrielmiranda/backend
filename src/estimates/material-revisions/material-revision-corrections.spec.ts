@@ -116,6 +116,58 @@ function fixture() {
 
 beforeEach(() => jest.clearAllMocks());
 
+describe('Remeasurement proposals after installation cancellation', () => {
+  function withProposal(status: string, proposal: string) {
+    const f = fixture();
+    f.estimate.status.name = 'Active';
+    f.estimate.installationJob = {
+      id: 40, status, measurements: [], quotes: [{ status: proposal, total: '500', lines: [] }],
+    };
+    f.estimate.payments = [{ id: 3, installationJobId: 40, type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250.00' }];
+    f.db.estimateRevision.findFirst = async ({ where }: any) =>
+      where.estimateId === 35 && where.status.in.includes(proposal) ? { id: 17 } : null;
+    return f;
+  }
+
+  it.each(['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'])(
+    'allows a separate material revision on a protected estimate after cancellation with a %s proposal', async proposal => {
+      const f = withProposal('CANCELED', proposal);
+      f.estimate.promotionLockedAt = '2026-10-01T12:00:00Z';
+      const before = revisionJson(f.estimate);
+      expect(await f.service.get(35, admin)).toMatchObject({
+        canBegin: true, installationRevisionId: null, installationId: null,
+      });
+      await expect(f.service.begin(35, { reason: 'Add a unit' }, owner)).rejects.toMatchObject({ status: 403 });
+      await f.begin();
+      await f.service.savePiece(35, 1, { originalPieceId: 1, piece: { ...f.estimate.pieces[0], qty: 3 } }, admin);
+      const view = await f.service.saveCustomer(35, 1, { firstName: 'Anna' }, admin);
+      expect(view.current).toMatchObject({
+        status: 'DRAFT', revised: { installation: '0.00', paid: '0.00', provisionalInstallation: false },
+      });
+      await expect(f.begin()).rejects.toThrow(/already has a pending material revision/);
+      expect(f.rows).toHaveLength(1);
+      expect(f.estimate).toEqual(before);
+    },
+  );
+
+  it('keeps direct editing when only a retained deposit remains and materials are unlocked', async () => {
+    const f = withProposal('CANCELED', 'PENDING_CUSTOMER_APPROVAL');
+    expect(await f.service.get(35, admin)).toMatchObject({ canBegin: false, installationRevisionId: null });
+    await expect(f.begin()).rejects.toThrow(/still editable/);
+    expect(f.rows).toHaveLength(0);
+  });
+
+  it.each([false, true])('retains the existing proposal lock for active status (cancellation date: %s)', async canceled => {
+    const f = withProposal('CUSTOMER_APPROVAL_PENDING', 'PENDING_CUSTOMER_APPROVAL');
+    if (canceled) f.estimate.installationJob.canceledAt = new Date();
+    expect(await f.service.get(35, admin)).toMatchObject({
+      canBegin: false, installationRevisionId: canceled ? null : 40,
+    });
+    await expect(f.begin()).rejects.toThrow(/existing remeasurement revision/);
+    expect(f.rows).toHaveLength(0);
+  });
+});
+
 describe('Material revision acceptance is bound to the reviewed proposal', () => {
   const changed = { status: 409, response: { code: 'MATERIAL_REVISION_CHANGED' } };
 

@@ -207,6 +207,114 @@ async function confirmAll(f: ReturnType<typeof fixture>) {
   }
 }
 
+describe('Remeasurement after installation cancellation', () => {
+  const owner: AuthUser = { id: 7, role: { name: 'dealer' } };
+  type Fixture = ReturnType<typeof fixture>;
+  type Stage = 'DRAFT' | 'PENDING_ADMIN_APPROVAL' | 'PENDING_CUSTOMER_APPROVAL';
+
+  async function proposal(stage: Stage) {
+    const f = fixture();
+    f.engine.logs.log = jest.fn();
+    await f.workflow.updateMeasurement(40, 20, { widthIn: 42 }, admin);
+    await add(f);
+    await confirmAll(f);
+    if (stage !== 'DRAFT') await f.workflow.submitQuote(40, {}, admin);
+    if (stage === 'PENDING_CUSTOMER_APPROVAL') await f.workflow.adminDecision(40, { decision: 'APPROVED' }, admin);
+    assert.equal(f.state.quotes[0].status, stage);
+    assert.equal(f.state.revisions[0].status, stage);
+    return f;
+  }
+
+  async function expectReadOnly(f: Fixture, action: () => Promise<unknown>) {
+    const before = copy(f.state);
+    const ownerNotice = jest.spyOn(f.notifications, 'createAndSend');
+    const adminNotice = jest.spyOn(f.notifications, 'createAndSendToRoles');
+    const approval = jest.spyOn(f.db.installationQuoteApproval, 'create');
+    await expect(action()).rejects.toMatchObject({
+      status: 409, message: 'This installation was canceled. Its quote and measurements are read-only.',
+    });
+    expect(approval).not.toHaveBeenCalled();
+    expect(ownerNotice).not.toHaveBeenCalled();
+    expect(adminNotice).not.toHaveBeenCalled();
+    assert.deepEqual(copy(f.state), before);
+  }
+
+  for (const stage of ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] as const) {
+    it(`supersedes the ${stage} quote and revision without applying them or recording a rejection`, async () => {
+      const f = await proposal(stage);
+      const before = copy(f.state);
+      await f.workflow.cancelInstallation(40, { reason: 'Material only' }, admin);
+      assert.equal(f.state.job.status, 'CANCELED');
+      assert.ok(f.state.job.canceledAt);
+      assert.equal(f.state.quotes[0].status, 'SUPERSEDED');
+      assert.equal(f.state.revisions[0].status, 'SUPERSEDED');
+      for (const key of ['estimate', 'pieces', 'payments', 'measurements', 'items', 'approvals']) {
+        assert.deepEqual(copy(f.state[key]), before[key]);
+      }
+    });
+  }
+
+  for (const decision of ['APPROVED', 'REJECTED'] as const) {
+    it(`retains a previously ${decision} proposal and the corresponding materials and deposit`, async () => {
+      const f = await proposal('PENDING_CUSTOMER_APPROVAL');
+      await f.workflow.customerDecision(40, { decision }, owner);
+      assert.equal(f.state.pieces.length, decision === 'APPROVED' ? 2 : 1);
+      const before = copy(f.state);
+      await f.workflow.cancelInstallation(40, {}, admin);
+      assert.equal(f.state.job.status, 'CANCELED');
+      for (const key of ['quotes', 'revisions', 'approvals', 'pieces', 'estimate', 'payments']) {
+        assert.deepEqual(copy(f.state[key]), before[key]);
+      }
+    });
+
+    for (const stage of ['PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] as const) {
+      it(`blocks ${decision} for a legacy ${stage} proposal with either cancellation marker`, async () => {
+        const f = await proposal(stage);
+        const previousStatus = f.state.job.status;
+        const respond = () => stage === 'PENDING_ADMIN_APPROVAL'
+          ? f.workflow.adminDecision(40, { decision }, admin)
+          : f.workflow.customerDecision(40, { decision }, owner);
+        f.state.job.status = 'CANCELED';
+        await expectReadOnly(f, respond);
+        Object.assign(f.state.job, { status: previousStatus, canceledAt: new Date() });
+        await expectReadOnly(f, respond);
+      });
+    }
+  }
+
+  it('checks cancellation inside the transaction even after a successful initial read', async () => {
+    const f = await proposal('PENDING_CUSTOMER_APPROVAL');
+    const openTab = await f.workflow.findJob(40, owner);
+    await f.workflow.cancelInstallation(40, {}, admin);
+    jest.spyOn(f.engine, 'findJob').mockImplementationOnce(async () => openTab);
+    await expectReadOnly(f, () => f.workflow.customerDecision(40, { decision: 'APPROVED' }, owner));
+  });
+
+  const edits: Record<string, (f: Fixture) => Promise<unknown>> = {
+    'recalculate the quote': f => f.workflow.rebuildQuote(40, admin),
+    'submit the quote': f => f.workflow.submitQuote(40, {}, admin),
+    'add a service': f => f.workflow.addLine(40, { serviceId: 2 }, admin),
+    'remove a service': f => f.workflow.removeLine(40, 61, admin),
+    'add a measurement': f => f.workflow.addMeasurement(40, { label: 'Extra' }, admin),
+    'modify a measurement': f => f.workflow.updateMeasurement(40, 20, { widthIn: 43 }, admin),
+    'edit a label': f => f.workflow.updateMeasurement(40, 20, { label: 'New name' }, admin),
+    'calculate a replacement': f => f.workflow.calculateMeasurementPiece(40, 20, newPiece(), admin),
+    'replace a piece': f => f.workflow.proposeMeasurementPiece(40, 20,
+      { action: 'REPLACE', reason: 'CUSTOMER_REQUEST', piece: newPiece() }, admin),
+    'calculate an addition': f => f.workflow.calculateAddedPiece(40, { piece: newPiece() }, admin),
+    'add a piece': f => add(f),
+    'remove a proposed addition': f => f.workflow.removeAddedPiece(40,
+      f.state.items.find((item: any) => item.action === 'ADD').measurementId, admin),
+  };
+  for (const [name, edit] of Object.entries(edits)) {
+    it(`cannot ${name} on a canceled installation`, async () => {
+      const f = await proposal('DRAFT');
+      await f.workflow.cancelInstallation(40, {}, admin);
+      await expectReadOnly(f, () => edit(f));
+    });
+  }
+});
+
 describe('Combined remeasurement and added pieces', () => {
   it('stores the calculated frame when changed measurements produce a proposal', async () => {
     const f = fixture();

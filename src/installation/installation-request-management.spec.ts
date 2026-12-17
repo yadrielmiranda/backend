@@ -56,7 +56,9 @@ function fixture() {
       findUnique: jest.fn(async () => quote),
       findFirst: jest.fn().mockResolvedValue(null),
       update: jest.fn(async ({ data }) => Object.assign(quote, data)),
+      updateMany: jest.fn().mockResolvedValue({ count: 0 }),
     },
+    estimateRevision: { updateMany: jest.fn().mockResolvedValue({ count: 0 }) },
     installationQuoteCoverageSnapshot: {
       findUnique: jest.fn(async () => quote.coverageSnapshot),
       upsert: jest.fn(async ({ update }) => { quote.coverageSnapshot = update; }),

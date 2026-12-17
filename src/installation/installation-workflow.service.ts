@@ -158,6 +158,12 @@ const appointmentJobSelect = {
 
 const PROPOSAL_NOT_PENDING = 'This appointment proposal is no longer awaiting a response.';
 
+function assertInstallationNotCanceled(job: Parameters<typeof isInstallationCanceled>[0]) {
+  if (isInstallationCanceled(job)) {
+    throw new ConflictException('This installation was canceled. Its quote and measurements are read-only.');
+  }
+}
+
 function assertAppointmentStage(
   job: Prisma.InstallationJobGetPayload<{ select: typeof appointmentJobSelect }>,
   type: InstallationAppointmentType,
@@ -493,7 +499,7 @@ export class InstallationWorkflowService {
     job: Prisma.InstallationJobGetPayload<{ include: typeof jobInclude }>,
   ) {
     if (
-      job.estimate.status?.name === CANCELED_ESTIMATE ||
+      job.estimate.status?.name === CANCELED_ESTIMATE || isInstallationCanceled(job) ||
       job.status !== InstallationJobStatus.INSTALLATION_PAYMENT_PENDING ||
       !job.estimate.paymentPlanSnapshot
     ) return job;
@@ -539,7 +545,7 @@ export class InstallationWorkflowService {
         await this.permitChangeAvailable(job, this.prisma),
       ...paidInstallationCancellationAccess(
         job,
-        isPrivileged(user) && job.estimate.status?.name !== CANCELED_ESTIMATE,
+        isPrivileged(user) && !isInstallationCanceled(job) && job.estimate.status?.name !== CANCELED_ESTIMATE,
         Boolean(paymentSchedule?.materialRevisionPending),
       ),
       ...(installationProcessingSummary ? { installationProcessingSummary } : {}),
@@ -1421,9 +1427,20 @@ export class InstallationWorkflowService {
     };
   }
 
-  private async assertNoPendingJobMaterialRevision(jobId: number, tx: PrismaTransactionClient) {
-    const job = await tx.installationJob.findUnique({ where: { id: jobId }, select: { estimateId: true } });
-    if (job?.estimateId) await assertNoPendingMaterialRevision(tx, job.estimateId);
+  private async requireActiveInstallation(jobId: number, tx: PrismaTransactionClient) {
+    // Releer bajo el bloqueo del estimado, incluso si la pantalla se abrió antes de cancelar.
+    const job = await tx.installationJob.findUnique({
+      where: { id: jobId },
+      select: { estimateId: true, status: true, canceledAt: true },
+    });
+    if (!job) throw new NotFoundException('Installation job not found.');
+    assertInstallationNotCanceled(job);
+    return job;
+  }
+
+  private async assertQuoteWritable(jobId: number, tx: PrismaTransactionClient) {
+    const job = await this.requireActiveInstallation(jobId, tx);
+    await assertNoPendingMaterialRevision(tx, job.estimateId);
   }
 
   private async ensureDraftQuote(
@@ -1432,7 +1449,7 @@ export class InstallationWorkflowService {
     tx: PrismaTransactionClient,
     applyingMaterialRevision = false,
   ) {
-    if (!applyingMaterialRevision) await this.assertNoPendingJobMaterialRevision(jobId, tx);
+    if (!applyingMaterialRevision) await this.assertQuoteWritable(jobId, tx);
     const activeCharge = await tx.payment.findFirst({
       where: {
         installationJobId: jobId,
@@ -2255,6 +2272,7 @@ export class InstallationWorkflowService {
       );
     }
     if (
+      isInstallationCanceled(job) ||
       job.status !== InstallationJobStatus.DEPOSIT_PAYMENT_PENDING ||
       job.estimate.status.name !== 'Active' ||
       job.estimate.order ||
@@ -2479,6 +2497,7 @@ export class InstallationWorkflowService {
         throw new NotFoundException(`Installation job #${jobId} not found.`);
       }
       await this.assertAccess(job, user);
+      assertInstallationNotCanceled(job);
       const editableWaiver = canEditUnpaidWaivedInstallation(job);
       if (
         (!editableWaiver && job.status !== InstallationJobStatus.DEPOSIT_PAYMENT_PENDING) ||
@@ -2618,7 +2637,7 @@ export class InstallationWorkflowService {
     user: AuthUser,
   ) {
     const job = await this.findJob(jobId, user);
-    if (job.status === InstallationJobStatus.CANCELED) return job;
+    if (isInstallationCanceled(job)) return job;
     const { started, activeCheckout, orderWithPlan, deposit, installationPaid } = installationCancellationState(job);
     if (started) {
       throw new BadRequestException(
@@ -2730,6 +2749,16 @@ export class InstallationWorkflowService {
         throw new BadRequestException('Cancel the open checkout before canceling installation.');
       }
       if (current.estimate.paymentPlanSnapshot) await assertNoPendingMaterialRevision(tx, job.estimateId);
+      // Cerrar solo propuestas sin aplicar. Las decisiones previas y las revisiones
+      // de material independientes conservan su historial y su estado.
+      await tx.installationQuote.updateMany({
+        where: { jobId, status: { in: ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] } },
+        data: { status: InstallationQuoteStatus.SUPERSEDED },
+      });
+      await tx.estimateRevision.updateMany({
+        where: { installationJobId: jobId, status: { in: ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] } },
+        data: { status: EstimateRevisionStatus.SUPERSEDED },
+      });
       await tx.installationAppointment.updateMany({
         where: {
           jobId,
@@ -2789,7 +2818,7 @@ export class InstallationWorkflowService {
     jobId: number,
     tx: PrismaTransactionClient,
   ) {
-    await this.assertNoPendingJobMaterialRevision(jobId, tx);
+    await this.assertQuoteWritable(jobId, tx);
     const job = await tx.installationJob.findUnique({
       where: { id: jobId },
       select: {
@@ -2872,8 +2901,9 @@ export class InstallationWorkflowService {
     const job = await this.getJobRecord(jobId, tx);
     if (!job) throw new NotFoundException('Installation job not found.');
     await this.assertAccess(job, user);
+    assertInstallationNotCanceled(job);
     if (job.estimate.order) throw new ConflictException('Use Revise order after an order has been created.');
-    if ([InstallationJobStatus.CANCELED, InstallationJobStatus.COMPLETED].includes(job.status as never))
+    if (job.status === InstallationJobStatus.COMPLETED)
       throw new ConflictException('This installation is closed.');
     const quote = job.quotes[0];
     if (!quote || (quoteId != null && quote.id !== quoteId))
@@ -3141,7 +3171,7 @@ export class InstallationWorkflowService {
       },
     );
     const result = await this.findJob(jobId, user);
-    if (remeasurementCompleted) {
+    if (remeasurementCompleted && !isInstallationCanceled(result)) {
       await this.notifyInstallationAdmins({
         jobId,
         message: `Remeasurement completed for Estimate #${result.estimate.number}. Measurements are recorded. Submit Quote will check whether review is needed.`,
@@ -3290,7 +3320,7 @@ export class InstallationWorkflowService {
       },
     );
     const result = await this.findJob(jobId, user);
-    if (remeasurementCompleted) {
+    if (remeasurementCompleted && !isInstallationCanceled(result)) {
       await this.notifyInstallationAdmins({
         jobId,
         message: `Remeasurement completed for Estimate #${result.estimate.number}. Measurements are recorded. Submit Quote will check whether review is needed.`,
@@ -3570,7 +3600,7 @@ export class InstallationWorkflowService {
       },
     );
     const result = await this.findJob(jobId, user);
-    if (remeasurementCompleted) {
+    if (remeasurementCompleted && !isInstallationCanceled(result)) {
       await this.notifyInstallationAdmins({
         jobId,
         message: `Remeasurement completed for Estimate #${result.estimate.number}. Measurements are recorded. Submit Quote will check whether review is needed.`,
@@ -3798,7 +3828,7 @@ export class InstallationWorkflowService {
       throw new BadRequestException('Only company staff can submit a quote.');
 
     const unchanged = await this.withAgreementJobTransaction(jobId, async (tx) => {
-      await this.assertNoPendingJobMaterialRevision(jobId, tx);
+      await this.assertQuoteWritable(jobId, tx);
       let current = await this.getJobRecord(jobId, tx);
       if (!current) throw new NotFoundException('Installation job not found.');
       const status = current.quotes[0]?.status;
@@ -3806,7 +3836,7 @@ export class InstallationWorkflowService {
         throw new BadRequestException('The current installation quote is already ready. Only a changed draft requires submission.');
       }
       if ((status !== InstallationQuoteStatus.DRAFT && status !== InstallationQuoteStatus.SUPERSEDED) ||
-          current.status === InstallationJobStatus.CANCELED || current.status === InstallationJobStatus.COMPLETED) {
+          current.status === InstallationJobStatus.COMPLETED) {
         throw new BadRequestException('This quote is not awaiting submission.');
       }
       if (!current.dealerMeasurementsAcceptedAt && new Decimal(current.depositAmountSnapshot.toString()).gt(0)) {
@@ -3954,7 +3984,7 @@ export class InstallationWorkflowService {
       },
     });
     const result = await this.findJob(jobId, user);
-    if (unchanged) return result;
+    if (unchanged || isInstallationCanceled(result)) return result;
     const submittedQuote = result.quotes[0];
     await this.notifyInstallationAdmins({
       jobId,
@@ -3979,7 +4009,7 @@ export class InstallationWorkflowService {
     await this.findJob(jobId, user);
 
     await this.withAgreementJobTransaction(jobId, async (tx) => {
-      await this.assertNoPendingJobMaterialRevision(jobId, tx);
+      await this.assertQuoteWritable(jobId, tx);
       const quote = await tx.installationQuote.findFirst({
         where: { jobId },
         orderBy: { version: 'desc' },
@@ -4034,6 +4064,7 @@ export class InstallationWorkflowService {
       });
     });
     const result = await this.findJob(jobId, user);
+    if (isInstallationCanceled(result)) return result;
     const decidedQuote = result.quotes[0];
     const approved = dto.decision === InstallationApprovalDecision.APPROVED;
     await this.notifyInstallationOwner({
@@ -4491,7 +4522,7 @@ export class InstallationWorkflowService {
     }
 
     await this.withAgreementJobTransaction(jobId, async (tx) => {
-      await this.assertNoPendingJobMaterialRevision(jobId, tx);
+      await this.assertQuoteWritable(jobId, tx);
       const quote = await tx.installationQuote.findFirst({
         where: { jobId },
         orderBy: { version: 'desc' },
@@ -4656,6 +4687,7 @@ export class InstallationWorkflowService {
       });
     }, { installmentNotices: { notifications: this.notifications } });
     const result = await this.findJob(jobId, user);
+    if (isInstallationCanceled(result)) return result;
     const decidedQuote = result.quotes[0];
     await this.notifyInstallationAdmins({
       jobId,
@@ -5211,6 +5243,7 @@ export class InstallationWorkflowService {
     }
 
     await this.withAgreementJobTransaction(jobId, async (tx) => {
+      await this.requireActiveInstallation(jobId, tx);
       const currentPermit = await tx.installationPermit.findUnique({ where: { jobId } });
       if (currentPermit && currentPermit.status !== InstallationPermitStatus.APPROVED) {
         throw new BadRequestException('The company-managed permit must be approved before installation can start.');
@@ -5283,6 +5316,7 @@ export class InstallationWorkflowService {
       );
     }
     await this.withAgreementJobTransaction(jobId, async (tx) => {
+      await this.requireActiveInstallation(jobId, tx);
       const installed = await tx.orderStatus.findUnique({
         where: { name: 'Installed' },
       });
@@ -5340,7 +5374,7 @@ export class InstallationWorkflowService {
       where: { estimateId },
       include: jobInclude,
     });
-    if (!job?.dealerMeasurementsAcceptedAt || job.status === InstallationJobStatus.CANCELED) return;
+    if (!job?.dealerMeasurementsAcceptedAt || isInstallationCanceled(job)) return;
     if (!canEditUnpaidWaivedInstallation(job)) {
       throw new BadRequestException('This installation is locked for estimate changes.');
     }
@@ -5412,7 +5446,7 @@ export class InstallationWorkflowService {
       where: { estimateId },
       include: { measurements: true, quotes: { orderBy: { version: 'desc' }, take: 1, include: { lines: true, coverageSnapshot: true } } },
     });
-    if (!job || job.status === InstallationJobStatus.CANCELED) return null;
+    if (!job || isInstallationCanceled(job)) return null;
     const changedMeasurementIds: number[] = [];
     const removedMeasurementIds: number[] = [];
     const measurementKeys = new Map<number, string>();
@@ -5522,9 +5556,9 @@ export class InstallationWorkflowService {
   ): Promise<void> {
     const existingJob = await (transaction ?? this.prisma).installationJob.findUnique({
       where: { estimateId },
-      select: { id: true, status: true, dealerMeasurementsAcceptedAt: true },
+      select: { id: true, status: true, canceledAt: true, dealerMeasurementsAcceptedAt: true },
     });
-    if (!existingJob || existingJob.status === InstallationJobStatus.CANCELED ||
+    if (!existingJob || isInstallationCanceled(existingJob) ||
       existingJob.dealerMeasurementsAcceptedAt) {
       return;
     }

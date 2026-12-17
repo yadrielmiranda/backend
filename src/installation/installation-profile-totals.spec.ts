@@ -201,7 +201,8 @@ describe('Provider minimums and independent installation profile increases', () 
     }] };
     f.tx.installationQuote.findFirst.mockResolvedValue(saved);
     f.tx.payment = { findFirst: jest.fn().mockResolvedValue(null) };
-    f.tx.installationJob = { findUnique: jest.fn().mockResolvedValue({ estimate: { order: null } }) };
+    f.tx.installationJob = { findUnique: jest.fn().mockResolvedValue({ estimateId: 2, estimate: { order: null } }) };
+    f.tx.estimate = { findUnique: jest.fn().mockResolvedValue({ materialRevisions: [] }) };
     f.tx.installationQuote.create = jest.fn(async ({ data }) => data);
     const revision = await f.workflow.ensureDraftQuote(1, 7, f.tx);
     expect(revision.profileRateAdjustmentsSnapshot).toEqual(adjustments);

@@ -159,4 +159,17 @@ describe('Installation scheduling follows the payment plan', () => {
     expect(f.tx.$transaction).not.toHaveBeenCalled();
     expect(f.tx.installationJob.update).not.toHaveBeenCalled();
   });
+
+  it('does not resume a canceled job when a stale page requests a start', async () => {
+    const f = fixture();
+    const previouslyScheduled = { ...f.job, status: 'SCHEDULED' };
+    jest.spyOn(f.workflow, 'findJob').mockResolvedValueOnce(previouslyScheduled as never);
+    f.job.status = 'CANCELED';
+    f.job.canceledAt = new Date();
+    await expect(f.workflow.startJob(20, admin)).rejects.toMatchObject({ status: 409 });
+    expect(f.tx.installationJob.update).not.toHaveBeenCalled();
+    expect(f.tx.order.update).not.toHaveBeenCalled();
+    expect(f.tx.eventLog.create).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+  });
 });

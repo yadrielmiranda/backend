@@ -327,7 +327,8 @@ describe('Daily charge connected to quote totals', () => {
     f.tx.installationQuote.update.mockClear();
     f.tx.installationQuote.create = jest.fn(async ({ data }) => ({ id: 2, ...data }));
     f.tx.payment = { findFirst: jest.fn().mockResolvedValue(null) };
-    f.tx.installationJob = { findUnique: jest.fn().mockResolvedValue({ estimate: { order: null }, permit: null }) };
+    f.tx.installationJob = { findUnique: jest.fn().mockResolvedValue({ estimateId: 2, estimate: { order: null }, permit: null }) };
+    f.tx.estimate = { findUnique: jest.fn().mockResolvedValue({ materialRevisions: [] }) };
     const draft = await f.workflow.ensureDraftQuote(1, 7, f.tx);
     expect(draft.status).toBe('DRAFT');
     expect(draft.version).toBe(2);
