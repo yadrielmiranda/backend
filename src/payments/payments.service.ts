@@ -49,6 +49,7 @@ import Stripe = require('stripe');
 import { PrismaService } from '@/prisma/prisma.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
+import { isInstallationCanceled } from '@/installation/installation-flow-policy';
 import { INSTALLATION_DEPOSIT_TERMS } from '@/installation/installation-workflow.service';
 import {
   calculateMaterialFinancials,
@@ -595,6 +596,9 @@ export class PaymentsService {
       where: { idEst: payment.idEst },
       select: { id: true },
     });
+    if (payment.type === PaymentType.PERMIT && isInstallationCanceled(payment.estimate.installationJob)) {
+      copy.adminNextStep = order ? 'View order' : payment.installationJobId ? 'View permit' : 'View estimate';
+    }
     const pendingReview = !order && (schedule?.orderReviewPending || payment.estimate.status.name === PENDING_ORDER_REVIEW) &&
       (payment.type === PaymentType.MATERIAL || (payment.type === PaymentType.INSTALLMENT && payment.sequence === 1));
     const actionUrl = pendingReview ? `/estimates/${payment.idEst}/edit` : order
@@ -779,6 +783,8 @@ export class PaymentsService {
             type: PaymentType.PERMIT,
             installationJob: {
               is: {
+                status: { not: InstallationJobStatus.CANCELED },
+                canceledAt: null,
                 OR: [
                   { status: InstallationJobStatus.PERMIT_PAYMENT_PENDING },
                   {

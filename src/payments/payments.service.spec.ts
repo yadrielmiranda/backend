@@ -368,6 +368,24 @@ describe('PaymentsService reconciliation', () => {
     };
   }
 
+  it('excludes canceled installations from automatic permit repairs', async () => {
+    const payment = { findMany: jest.fn().mockResolvedValue([]) };
+    const prisma = {
+      payment,
+      paymentRefund: { findMany: jest.fn().mockResolvedValue([]) },
+      stripeProcessingCost: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const service = new PaymentsService(prisma as never, config, {} as never, notifications as never);
+    await service.reconcilePendingCheckoutSessions();
+    const repairs = payment.findMany.mock.calls.find(([query]) => query.where.status === PaymentStatus.PAID);
+    const permit = repairs[0].where.OR.find(item => item.type === PaymentType.PERMIT);
+    expect(permit.installationJob.is).toMatchObject({
+      status: { not: 'CANCELED' },
+      canceledAt: null,
+      OR: expect.arrayContaining([{ status: 'PERMIT_PAYMENT_PENDING' }]),
+    });
+  });
+
   it('repairs a paid material payment that has no order', async () => {
     const payment = materialPayment();
     const tx = {
@@ -767,6 +785,24 @@ describe('PaymentsService reconciliation', () => {
     expect(notifications.createAndSendToRoles).toHaveBeenCalledWith(['admin'], expect.objectContaining({
       message: expect.stringContaining('of $1,250.00 confirmed from Dealer User for Estimate #EST-1009.'),
       dedupeKey: 'payment:41:received:stripe:ch_external:admin',
+    }), { db: tx });
+  });
+
+  it.each([
+    { status: 'CANCELED', canceledAt: null, actionLabel: 'View permit' },
+    { status: 'PERMIT_PROCESSING', canceledAt: new Date(), actionLabel: 'View permit' },
+    { status: 'PERMIT_PROCESSING', canceledAt: null, actionLabel: 'Continue permit processing' },
+  ])('preserves payment confirmation with the appropriate permit action ($status, $canceledAt)', async ({ status, canceledAt, actionLabel }) => {
+    const tx = { order: { findUnique: jest.fn().mockResolvedValue(null) } };
+    const service = new PaymentsService({} as never, config, {} as never, notifications as never);
+    const payment = materialPayment({
+      type: PaymentType.PERMIT, installationJobId: 5,
+      estimate: { ...materialPayment().estimate, installationJob: { id: 5, status, canceledAt } },
+    });
+    await (service as any).notifyPaymentCollection(tx, [payment], 'manual:permit');
+    expect(notifications.createAndSendToRoles).toHaveBeenCalledWith(['admin'], expect.objectContaining({
+      message: expect.stringContaining('Permit fee of $1,250.00 confirmed'),
+      actionUrl: '/installations/5', actionLabel,
     }), { db: tx });
   });
 

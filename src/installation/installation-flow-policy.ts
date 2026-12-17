@@ -1,4 +1,5 @@
 import {
+  type InstallationJob,
   InstallationJobStatus,
   InstallationPermitStatus,
   InstallationQuoteReason,
@@ -238,6 +239,11 @@ export function isInstallationRequestLocked(payments: Parameters<typeof isMateri
 }
 
 type InstallationPayment = Pick<Payment, "type" | "status"> & { stripeSessionId?: string | null };
+
+// Earlier permit edits could overwrite CANCELED without clearing the cancellation date.
+export function isInstallationCanceled(job: Pick<InstallationJob, "status" | "canceledAt"> | null) {
+  return job?.status === InstallationJobStatus.CANCELED || job?.canceledAt != null;
+}
 
 // Read the same facts from the detail and again under the estimate lock on cancellation.
 export function installationCancellationState<T extends InstallationPayment>(job: {

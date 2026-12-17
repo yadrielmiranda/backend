@@ -19,28 +19,31 @@ function fixture(status: InstallationPermitStatus = 'PAID', planned = false) {
     approvedAt: status === 'APPROVED' ? new Date('2026-09-02T12:00:00Z') : null,
     updatedAt: new Date('2026-09-02T12:00:00Z'),
   };
-  let jobStatus =
-    status === 'APPROVED' ? 'MATERIAL_PAYMENT_PENDING' : 'PERMIT_PROCESSING';
+  const job = {
+    id: 3, estimateId: 7, permit, canceledAt: null as Date | null,
+    status: status === 'APPROVED' ? 'MATERIAL_PAYMENT_PENDING' : 'PERMIT_PROCESSING',
+    quotes: [{ status: 'APPROVED', total: '2000.00' }], appointments: [],
+  };
   const snapshot: PlanSnapshot = { version: 1, planId: 1, name: '50/40/10', definition: {
     withInstallation: [{ milestone: 'ORDER', basis: 'PROJECT', percent: 50 }, { milestone: 'RELEASE', basis: 'PROJECT', percent: 40 }, { milestone: 'COMPLETE', basis: 'PROJECT', percent: 10 }],
     withoutInstallation: [{ milestone: 'ORDER', basis: 'MATERIAL', percent: 100 }],
   } };
   const amounts = { material: '8000.00', installation: '2000.00', permit: '1500.00', city: '0.00' };
   snapshot.locked = { amounts, rows: planRows(snapshot, amounts, true), at: new Date().toISOString() };
-  if (planned) jobStatus = 'MATERIAL_PAID';
+  if (planned) job.status = 'MATERIAL_PAID';
   const estimate: any = { id: 7, idUser: 9, number: '190999', units: 2, totalPayable: '8000.00', status: { name: 'Ordered' },
     order: { id: 10, status: { name: 'Pending' } },
     paymentPlanSnapshot: planned ? snapshot : null,
     payments: planned ? [{ id: 12, type: 'INSTALLMENT', sequence: 1, status: 'PAID', baseAmount: '5750.00' }] : [],
-    installationJob: { id: 3, get status() { return jobStatus; }, permit, quotes: [{ status: 'APPROVED', total: '2000.00' }], appointments: [] },
+    installationJob: job,
   };
   const db = {
     $queryRaw: jest.fn(async () => [{ id: 7, paymentPlanSnapshot: estimate.paymentPlanSnapshot }]),
     installationJob: {
-      findUnique: jest.fn().mockResolvedValue({ estimateId: 7 }),
-      update: jest.fn(async ({ data }) => {
-        jobStatus = data.status;
-      }),
+      findUnique: jest.fn(async ({ select }) => select
+        ? Object.fromEntries(Object.entries(job).filter(([key]) => select[key]))
+        : { ...job }),
+      update: jest.fn(async ({ data }) => Object.assign(job, data)),
     },
     eventLog: { findMany: jest.fn(async () => []), createMany: jest.fn() },
     installationPermit: {
@@ -90,12 +93,87 @@ function fixture(status: InstallationPermitStatus = 'PAID', planned = false) {
         estimateId: 7,
         estimate,
         paymentSchedule: buildPaymentSchedule(estimate),
-        status: jobStatus,
+        status: job.status,
+        canceledAt: job.canceledAt,
         permit: { ...permit },
       }) as never,
   );
-  return { workflow, db, permit, notifications, estimate };
+  return { workflow, db, permit, notifications, estimate, job };
 }
+
+describe.each([false, true])('Canceled installation permits (payment plan: %s)', planned => {
+  function beforeOrder(status: InstallationPermitStatus) {
+    const f = fixture(status, planned);
+    f.estimate.status.name = 'Active';
+    f.estimate.order = null;
+    f.estimate.payments = [{ type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250.00' }];
+    if (planned) {
+      f.job.status = 'MATERIAL_PAYMENT_PENDING';
+      delete f.estimate.paymentPlanSnapshot.locked;
+    }
+    return f;
+  }
+
+  it.each([
+    { action: 'submission', from: planned ? 'PAYMENT_PENDING' : 'PAID', dto: { status: 'SUBMITTED' } },
+    { action: 'notes', from: 'SUBMITTED', dto: { status: 'SUBMITTED', notes: 'Changed' } },
+    { action: 'approval', from: 'SUBMITTED', dto: { status: 'APPROVED', cityFee: 310 } },
+    { action: 'City Fee correction', from: 'APPROVED', dto: { status: 'APPROVED', cityFee: 320 } },
+  ] as const)('rejects $action after cancellation without changing the job, charges or notices', async ({ from, dto }) => {
+    const f = beforeOrder(from);
+    if (planned) f.estimate.paymentPlanSnapshot.installationCanceled = true;
+    f.job.status = 'CANCELED';
+    f.permit.notes = 'Previously recorded';
+    if (from === 'APPROVED') f.permit.cityFee = new Prisma.Decimal(300);
+    const original = { ...f.permit };
+    const plan = structuredClone(f.estimate.paymentPlanSnapshot);
+    const controller = new InstallationWorkflowController(f.workflow);
+    await expect(controller.updatePermit(3, dto, { user: admin } as never)).rejects.toMatchObject({ status: 409 });
+    expect(f.job.status).toBe('CANCELED');
+    expect(f.permit).toEqual(original);
+    expect(f.estimate.paymentPlanSnapshot).toEqual(plan);
+    expect(f.db.installationPermit.update).not.toHaveBeenCalled();
+    expect(f.db.installationJob.update).not.toHaveBeenCalled();
+    expect(f.db.estimate.update).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+  });
+
+  it('rejects a save when cancellation wins the estimate lock', async () => {
+    const f = beforeOrder('SUBMITTED');
+    f.db.$queryRaw.mockImplementationOnce(async () => {
+      f.job.status = 'CANCELED';
+      f.job.canceledAt = new Date();
+      return [{ id: 7, paymentPlanSnapshot: f.estimate.paymentPlanSnapshot }];
+    });
+    await expect(f.workflow.updatePermit(3, { status: 'APPROVED', cityFee: 310 }, admin))
+      .rejects.toMatchObject({ status: 409 });
+    expect(f.job.canceledAt).toBeInstanceOf(Date);
+    expect(f.db.installationPermit.update).not.toHaveBeenCalled();
+    expect(f.db.installationJob.update).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+  });
+
+  it('keeps permit history read-only when a previous edit overwrote the canceled status', async () => {
+    const f = beforeOrder('SUBMITTED');
+    f.job.canceledAt = new Date();
+    await expect(f.workflow.updatePermit(3, { status: 'SUBMITTED', notes: 'New note' }, admin))
+      .rejects.toMatchObject({ status: 409 });
+    expect(f.db.installationPermit.update).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+  });
+});
+
+it.each(['PAYMENT_PENDING', 'SUBMITTED'] as const)(
+  'does not change the permit of a canceled installation on payment reconciliation (%s)', async status => {
+    const f = fixture(status);
+    if (status === 'PAYMENT_PENDING') f.job.status = 'CANCELED';
+    else f.job.canceledAt = new Date();
+    const payment = { type: 'PERMIT' as const, installationJobId: 3, extraChargeId: null };
+    await expect(f.workflow.markPaymentPaid(f.db as never, payment)).resolves.toBe(false);
+    expect(f.db.installationPermit.update).not.toHaveBeenCalled();
+    expect(f.db.installationJob.update).not.toHaveBeenCalled();
+  },
+);
 
 describe('Permit processing and repeated saves', () => {
   it('submits a paid permit without a City Fee and ignores identical retries', async () => {

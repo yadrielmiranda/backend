@@ -89,6 +89,7 @@ import {
   didInstallationMeasurementPricingInputChange,
   canViewAllInstallations,
   installationCancellationState,
+  isInstallationCanceled,
   paidInstallationCancellationAccess,
   resolveApprovedPreOrderStage,
   installationSearchTokens,
@@ -4658,7 +4659,16 @@ export class InstallationWorkflowService {
     const job = await this.findJob(jobId, user);
 
     await this.withAgreementJobTransaction(jobId, async (tx) => {
-      await this.assertNoPendingJobMaterialRevision(jobId, tx);
+      // Recheck under the same estimate lock used by cancelInstallation.
+      const current = await tx.installationJob.findUnique({
+        where: { id: jobId },
+        select: { estimateId: true, status: true, canceledAt: true },
+      });
+      if (!current) throw new NotFoundException('Installation job not found.');
+      if (isInstallationCanceled(current)) {
+        throw new ConflictException('This installation was canceled. Permit information is read-only.');
+      }
+      await assertNoPendingMaterialRevision(tx, current.estimateId);
       const permit = await tx.installationPermit.findUnique({
         where: { jobId },
       });
@@ -5612,6 +5622,7 @@ export class InstallationWorkflowService {
           `Installation Job #${payment.installationJobId} not found.`,
         );
       }
+      if (isInstallationCanceled(job)) return false;
       if (!job.permit) {
         throw new Error(
           `Installation Job #${payment.installationJobId} has no permit.`,
