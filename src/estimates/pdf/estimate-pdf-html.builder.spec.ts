@@ -1,6 +1,8 @@
 import type { EstimateWithRelations } from '../estimates.service';
 import { EstimatePdfHtmlBuilder } from './estimate-pdf-html.builder';
 
+const text = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
 const estimateFixture = (installationIncluded = true) =>
   ({
     id: 9,
@@ -233,7 +235,6 @@ describe('solid garage design output in PDFs', () => {
 
 describe('Estimate PDF fulfillment totals', () => {
   const delivery = { choice: 'DELIVERY', deliveryTotal: '100.25' } as const;
-  const text = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
 
   it.each(['dealer_internal', 'admin'] as const)('includes delivery once in both %s totals, outside tax, earnings and installments', view => {
     const estimate = Object.assign(estimateFixture(false), {
@@ -854,10 +855,11 @@ describe('EstimatePdfHtmlBuilder', () => {
       'dealer_internal',
     );
 
-    expect(html).toContain('Dealer Cost');
-    expect(html).toContain('Customer Price');
-    expect(html).toContain('$400.00');
-    expect(html).toContain('$650.00');
+    const services = html.match(/<table\b[^>]*>[\s\S]*?<\/table>/g)
+      ?.find(table => table.includes('Installation &amp; services'));
+    const rows = services?.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/g)?.map(text);
+    expect(rows).toContain('Installation &amp; services Your Cost Customer Price');
+    expect(rows).toContain('Installation $400.00 $650.00');
     expect(html).toContain('Dealer-created');
     expect(html).toContain('$2,580.29');
   });
@@ -1148,17 +1150,24 @@ describe('EstimatePdfHtmlBuilder', () => {
     expect(html).not.toContain('Estimated Configured Company profit');
   });
 
-  it('omits the installation section when there is no installation', () => {
-    const html = EstimatePdfHtmlBuilder.build(
-      estimateFixture(false),
-      'dealer_public',
-    );
+  it.each([
+    ['dealer_public', 'Installation &amp; services'],
+    ['dealer_public_total', 'Project scope'],
+  ] as const)('marks installation as not included and charges only materials in %s', (view, heading) => {
+    const estimate = estimateFixture(false);
+    Object.assign(estimate.pieces[0], { dealerMarkup: '0.15' });
+    const html = EstimatePdfHtmlBuilder.build(estimate, view);
+    const report = text(html);
 
-    expect(html).not.toContain('Installation &amp; services');
-    expect(html).not.toContain('Not included');
-    expect(html).not.toContain('Additional services');
-    expect(html).not.toContain('Permit service');
-    expect(html).not.toContain('City Fee');
+    expect(report).toContain(`${heading} Installation Not included`);
+    expect(report).toContain('Project Total $280.29');
+    expect(report).not.toMatch(/Additional services|Concrete Cutting|Permit service|Permit Fee|City Fee|Services total/);
+    expect(html).not.toMatch(/Your Cost|Markup|15\.00%|\$227\.78|\$243\.72/);
+    if (view === 'dealer_public_total') {
+      expect(html).not.toMatch(/Unit Price|Material subtotal|Sales Tax|\$261\.95|\$18\.34/);
+    } else {
+      expect(report).toContain('Material total $280.29');
+    }
   });
 
   it('consolidates automatic installation work and names only manual extras', () => {
@@ -1193,20 +1202,6 @@ describe('EstimatePdfHtmlBuilder', () => {
     expect(html).not.toContain('$261.95');
     expect(html).not.toContain('$125.00');
     expect(html).not.toContain('$1,000.00');
-  });
-
-  it('omits an empty scope section in a project-total PDF', () => {
-    const html = EstimatePdfHtmlBuilder.build(
-      estimateFixture(false),
-      'dealer_public_total',
-    );
-
-    expect(html).not.toContain('Installation');
-    expect(html).not.toContain('Not included');
-    expect(html).toContain('Project Total');
-    expect(html).toContain('$280.29');
-    expect(html).not.toContain('Additional services');
-    expect(html).not.toContain('Permit service');
   });
 
   it('keeps complete product cards together when printing', () => {

@@ -7,7 +7,7 @@ describe('retired SysConf muntin controls', () => {
     await expect(service.updateSystemConfig(10, 20, input as any)).rejects.toThrow('Manage Muntins');
   });
 
-  it('keeps screen-only updates independent and returns exact catalog rules', async () => {
+  it.each([true, false])('changes only allowScreen to %s and returns exact catalog rules', async allowScreen => {
     const tx = { sysConf: { update: jest.fn() } };
     const db = {
       sysConf: { findUnique: jest.fn(async () => ({ isSelectableInEstimate: true,
@@ -20,13 +20,15 @@ describe('retired SysConf muntin controls', () => {
       }] })) },
     };
     const service = new SystemsService(db as any);
-    const result: any = await service.updateSystemConfig(10, 20, { allowScreen: true });
+    const result: any = await service.updateSystemConfig(10, 20, { allowScreen });
+    expect(tx.sysConf.update).toHaveBeenCalledTimes(1);
     expect(tx.sysConf.update).toHaveBeenCalledWith({
-      where: { idSystem_idConfig: { idSystem: 10, idConfig: 20 } }, data: { allowScreen: true },
+      where: { idSystem_idConfig: { idSystem: 10, idConfig: 20 } }, data: { allowScreen },
     });
-    expect(result.sysconfs[0]).toEqual({ muntinRules: [{
+    expect(result.sysconfs[0].muntinRules).toEqual([{
       ruleId: 1, crystalId: 3, patternId: 2, availability: 'SELECTED', allowedTypeIds: [2, 7],
-    }] });
+    }]);
+    expect(result.sysconfs[0]).not.toHaveProperty('muntinAssignments');
   });
 
   it('reorders retained crystal associations without deleting their muntin assignments', async () => {

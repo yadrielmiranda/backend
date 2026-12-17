@@ -65,6 +65,8 @@ describe('external dealer estimate PDF branding', () => {
         estimate.branding!.userId = estimate.idUser;
       } else {
         estimate.user.role.name = 'client';
+        estimate.user.dealerMode = null;
+        estimate.dealerModeSnapshot = null;
       }
       expect(render(estimate)).toBe(
         EstimatePdfHtmlBuilder.build(estimate, 'dealer_public', {}, 1, 'admin'),
@@ -74,6 +76,21 @@ describe('external dealer estimate PDF branding', () => {
       );
     },
   );
+
+  it('keeps the saved external issuer in the header and footer after a role change', () => {
+    const estimate = fixture();
+    estimate.user.role.name = 'client';
+    estimate.user.dealerMode = null;
+
+    const html = render(estimate);
+    const footer = EstimatePdfHtmlBuilder.buildFooterTemplate(estimate, 'dealer_public', true);
+    expect(html).toContain('<div class="brand-name">Pepe Ernandez</div>');
+    expect(html).toContain('Independent Distributor');
+    expect(html).toContain('dealer@example.com');
+    expect(footer).toContain('This estimate is issued by Pepe Ernandez, an independent distributor.');
+    expect(footer).toContain('Generated with Authentic Evolution');
+    expect(html + footer).not.toMatch(/PLATFORM-PHONE|platform@example.com|PLATFORM-ADDRESS/);
+  });
 
   it('keeps callers without an explicit opt-in on the original presentation', () => {
     const estimate = fixture();

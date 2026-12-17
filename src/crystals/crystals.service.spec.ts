@@ -1,18 +1,34 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { CrystalsService } from './crystals.service';
+import { NotFoundException } from '@nestjs/common';
+import { PrismaService } from '@/prisma/prisma.service';
+import { CrystalService } from './crystals.service';
 
-describe('CrystalsService', () => {
-  let service: CrystalsService;
+describe('CrystalService', () => {
+  const findUnique = jest.fn();
+  let service: CrystalService;
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
-      providers: [CrystalsService],
+      providers: [
+        CrystalService,
+        { provide: PrismaService, useValue: { crystal: { findUnique } } },
+      ],
     }).compile();
 
-    service = module.get<CrystalsService>(CrystalsService);
+    service = module.get<CrystalService>(CrystalService);
   });
 
   it('should be defined', () => {
     expect(service).toBeDefined();
+  });
+
+  it('returns 404 when the crystal does not exist', async () => {
+    findUnique.mockResolvedValueOnce(null);
+    await expect(service.crystal({ id: 17 })).rejects.toThrow(
+      NotFoundException,
+    );
+    expect(findUnique).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: 17 } }),
+    );
   });
 });
