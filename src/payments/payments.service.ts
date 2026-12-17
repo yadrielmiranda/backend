@@ -15,6 +15,8 @@ import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger'
 import { freezeProcessingCostSnapshot } from './processing-cost-snapshot';
 import { allocateInstallationCheckoutShares } from './installation-processing-cost';
 import { allocateCustomPayment, installmentObligation, partialProcessingComponents } from './custom-payment-allocation';
+import type { RecordManualPaymentDto } from './dto/record-manual-payment.dto';
+import { assertManualPaymentConfirmed, manualPaymentChanged } from './manual-payment-confirmation';
 import { ReviewRefundDto } from './dto/review-refund.dto';
 import Decimal from 'decimal.js';
 import { randomUUID } from 'node:crypto';
@@ -1116,7 +1118,12 @@ export class PaymentsService {
 
   private async selectedPaymentContexts(
     tx: Prisma.TransactionClient,
-    params: { estimateId: number; type: PaymentType; sequence?: number; sequences?: number[]; items?: PaymentSelection[]; publicToken?: string; payFullBalance?: boolean; expectedBalance?: number; customAmount?: number; installationDepositTermsAccepted?: boolean },
+    params: {
+      estimateId: number; type: PaymentType; sequence?: number; sequences?: number[];
+      items?: PaymentSelection[]; publicToken?: string; payFullBalance?: boolean;
+      expectedBalance?: number; customAmount?: number; installationDepositTermsAccepted?: boolean;
+      confirmedAmountCents?: number;
+    },
     user: AuthUser,
     preview = false,
   ) {
@@ -1136,6 +1143,11 @@ export class PaymentsService {
     const customAmounts = new Map<number, string>();
     if (isCustom) {
       const schedule = await this.lockedScheduleForPayer(tx, params.estimateId, user);
+      if (params.confirmedAmountCents !== undefined && schedule?.fullBalance && typeof params.expectedBalance === 'number' &&
+          !new Decimal(params.expectedBalance).eq(schedule.fullBalance.amount)) {
+        // The approved maximum can change independently of the cash received.
+        throw manualPaymentChanged(params.confirmedAmountCents);
+      }
       const allocations = allocateCustomPayment(schedule, params.customAmount!, params.expectedBalance);
       selections = allocations.map(allocation => {
         customAmounts.set(allocation.sequence, allocation.amount);
@@ -1181,6 +1193,7 @@ export class PaymentsService {
       }
       if (!fullBalance) throw new ConflictException('The full project balance is not available. Refresh the payment schedule.');
       if (!new Prisma.Decimal(params.expectedBalance).eq(fullBalance.amount)) {
+        if (params.confirmedAmountCents !== undefined) throw manualPaymentChanged(params.confirmedAmountCents, cents(fullBalance.amount));
         throw new ConflictException('The project balance changed. Refresh and review the updated amount before payment.');
       }
       selections = fullBalance.items;
@@ -1856,24 +1869,7 @@ export class PaymentsService {
     return this.installationWorkflow.acceptDealerMeasurements(jobId, actor);
   }
 
-  async recordManualPayment(params: {
-    estimateId: number;
-    fulfillmentRevision?: string;
-    type: PaymentType;
-    sequence?: number;
-    sequences?: number[];
-    payFullBalance?: boolean;
-    expectedBalance?: number;
-    customAmount?: number;
-    method: PaymentMethod;
-    fundsVerified: true;
-    reference: string;
-    note?: string;
-    paidAt?: string;
-    installationDepositTermsAccepted?: boolean;
-    cityFeeAccepted?: boolean;
-    actor: AuthUser;
-  }) {
+  async recordManualPayment(params: RecordManualPaymentDto & { actor: AuthUser }) {
     if (params.fundsVerified !== true) {
       throw new BadRequestException(
         'Confirm that the funds are already available before recording a manual payment.',
@@ -1933,6 +1929,7 @@ export class PaymentsService {
     // A manual payment must never replace an in-flight card payment after expiry.
     assertNewPaymentAllowed(previews[0].estimate);
     assertCheckoutFulfillment(previews[0].estimate, params);
+    assertManualPaymentConfirmed(params, previews);
     if (previews.some(c => c.requiresCityFeeAcceptance) && params.cityFeeAccepted !== true) {
       throw new BadRequestException('Confirm customer acceptance of the City Fee adjustment.');
     }
@@ -1955,6 +1952,9 @@ export class PaymentsService {
     return this.prisma.$transaction(async tx => {
       const contexts = await this.selectedPaymentContexts(tx, params, ownerUser);
       assertCheckoutFulfillment(contexts[0].estimate, params);
+      // The estimate is now locked. Another payment or closing checkout may
+      // have changed a balance since the preview. Never substitute that amount.
+      assertManualPaymentConfirmed(params, contexts);
       await this.retainInstallationChoice(tx, contexts[0]);
       const priorPayments = new Map<number, Awaited<ReturnType<typeof tx.payment.findUnique>>>();
       // Verifica todo antes de escribir: ningún concepto puede quedar registrado parcialmente.

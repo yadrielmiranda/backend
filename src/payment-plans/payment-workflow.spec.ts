@@ -9,6 +9,7 @@ import { InstallationWorkflowService, SCHEDULE_DEPOSIT_TERMS } from '@/installat
 import {
   assertScheduleMilestone,
   buildPaymentSchedule,
+  getPaymentSchedule,
   refreshScheduledInstallation,
   synchronizeScheduleChanges,
 } from './payment-schedule';
@@ -39,6 +40,16 @@ const plan: PlanDefinition = {
 };
 const decimal = (v: number) => new Prisma.Decimal(v);
 const pickupRevision = 'faf00cb2-ff42-4f6b-af7e-4d50526dd7f2';
+
+type ConfirmedItem = [sequence: number, amountCents: number, cityFeeCents?: number];
+function confirmedPayment(...items: ConfirmedItem[]) {
+  return {
+    confirmedAmountCents: items.reduce((sum, [, cents]) => sum + cents, 0),
+    confirmedItems: items.map(([sequence, amountCents, cityFeeCents]) => ({
+      sequence, amountCents, ...(cityFeeCents === undefined ? {} : { cityFeeCents }),
+    })),
+  };
+}
 
 // Servicios reales, Stripe y persistencia simulados; nunca realiza cobros externos.
 function fixture({
@@ -257,8 +268,12 @@ function fixture({
     } as Stripe.Response<Stripe.Checkout.Session>);
   const actor: any = { id: 7, role: { name: role } };
   const approve = () => service.approveOrder(1, { id: 1, role: { name: "admin" } });
-  const manual = (sequence: number, admin = true, cityFeeAccepted = false) =>
-    service.recordManualPayment({
+  const manual = async (sequence: number, admin = true, cityFeeAccepted = false) => {
+    // The fixture confirms the displayed installment, including credited zero amounts.
+    const row = (await getPaymentSchedule(tx, 1))!.rows.find(item => item.sequence === sequence)!;
+    return service.recordManualPayment({
+      ...confirmedPayment([sequence, Math.round(Number(row.balance) * 100),
+        row.kind === 'CITY_FEE' ? Math.round(Number(row.amount) * 100) : undefined]),
       estimateId: 1,
       fulfillmentRevision: estimate.fulfillment?.revision,
       type: PaymentType.INSTALLMENT,
@@ -269,6 +284,7 @@ function fixture({
       reference: `receipt-${sequence}`,
       actor: admin ? { id: 1, role: { name: 'admin' } } : actor,
     });
+  };
   return { ledger, refunds, intent, stripe, estimate, tx, service, workflow, notifications, actor, manual, approve, createSession };
 }
 
@@ -281,7 +297,7 @@ describe('First payment fulfillment through the payment controller', () => {
         additionalMilePrice: '2.00', additionalMileageCharge: '10.00', total: '130.00' } } };
   const first = { estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1 };
   const admin = { user: { id: 1, role: { name: 'admin' } } } as any;
-  const manual = { ...first, reference: 'FIRST-1', method: PaymentMethod.CASH, fundsVerified: true as const };
+  const manual = { ...first, ...confirmedPayment([1, 400000]), reference: 'FIRST-1', method: PaymentMethod.CASH, fundsVerified: true as const };
 
   it('shows the accepted delivery separately after a partial payment until the order takes over', async () => {
     const f = fixture({ mode: 'INTERNAL', material: 1000, threshold: 1000, installation: 0, deposit: 0 });
@@ -292,6 +308,7 @@ describe('First payment fulfillment through the payment controller', () => {
     const pay = (customAmount: number, expectedBalance: number, fulfillmentRevision?: string) =>
       controller.recordManualPayment({
         estimateId: 1, type: PaymentType.INSTALLMENT, method: PaymentMethod.CASH, reference: 'PARTIAL-' + customAmount,
+        ...confirmedPayment([1, customAmount * 100]),
         fundsVerified: true, customAmount, expectedBalance, fulfillmentRevision,
       }, admin);
     const summary = { choice: 'DELIVERY', deliveryTotal: '130.00' };
@@ -408,7 +425,8 @@ describe('First payment fulfillment through the payment controller', () => {
     const expire = jest.spyOn(f.stripe.checkout.sessions, 'expire').mockRejectedValue(new Error('Already completed'));
     const refund = jest.spyOn(f.stripe.refunds, 'create').mockRejectedValue(new Error('No automatic refunds'));
     if (entry === 'manual') {
-      await expect(controller.recordManualPayment({ ...manual, ...dto }, admin)).rejects.toThrow('already confirmed this charge as paid');
+      await expect(controller.recordManualPayment({ ...manual, ...dto, ...confirmedPayment([1, 13000]) }, admin))
+        .rejects.toThrow('already confirmed this charge as paid');
     } else if (entry === 'public') {
       await expect(controller.cancelPublicCheckoutSession('customer-link', { type: dto.type, sequence: dto.sequence }))
         .resolves.toEqual({ status: 'paid' });
@@ -487,6 +505,199 @@ describe('First payment fulfillment through the payment controller', () => {
   });
 });
 
+describe('Manual payment confirmation against the current balance', () => {
+  const admin = { user: { id: 1, role: { name: 'admin' } } } as any;
+  const cash = { estimateId: 1, method: PaymentMethod.CASH, fundsVerified: true as const, reference: 'CASH-A' };
+  const selected = { ...cash, type: PaymentType.INSTALLMENT, sequences: [1], fulfillmentRevision: pickupRevision,
+    ...confirmedPayment([1, 100000]) };
+  const changed = (confirmedAmountCents: number, currentAmountCents: number) => ({
+    status: 409, response: { code: 'MANUAL_PAYMENT_CHANGED', confirmedAmountCents, currentAmountCents },
+  });
+  const contribute = (controller: PaymentsController) => controller.recordManualPayment({
+    ...cash, reference: 'CASH-B', type: PaymentType.INSTALLMENT, fulfillmentRevision: pickupRevision,
+    customAmount: 100, expectedBalance: 1000, ...confirmedPayment([1, 10000]),
+  }, { user: { id: 2, role: { name: 'admin' } } } as any);
+
+  it('requires exact cents, unique charges and explicit verification despite implicit JSON conversion', async () => {
+    const pipe = new ValidationPipe({ transform: true, whitelist: true, transformOptions: { enableImplicitConversion: true } });
+    const validate = (overrides: object) => pipe.transform({ ...selected, ...overrides }, {
+      type: 'body', metatype: RecordManualPaymentDto,
+    });
+    await expect(validate({})).resolves.toMatchObject(selected);
+    for (const invalid of [
+      { fundsVerified: 'false' }, { confirmedAmountCents: undefined }, { confirmedAmountCents: '100000' },
+      { confirmedAmountCents: 100000.5 }, { confirmedItems: [] }, { confirmedItems: [null] },
+      { confirmedItems: [{ sequence: 1, amountCents: '100000' }] }, confirmedPayment([1, 50000], [1, 50000]),
+    ]) await expect(validate(invalid)).rejects.toMatchObject({ status: 400 });
+  });
+
+  it.each([PaymentType.DELIVERY, PaymentType.EXTRA])('checks the current %s charge before writing a receipt', async type => {
+    const f = fixture();
+    f.estimate.order = { id: 22, status: { name: 'Ready to pick up' }, deliveries: [], extraCharges: [] };
+    const charge = { id: 7, sequence: 2, status: 'PAYMENT_DUE', total: decimal(122.12) };
+    f.tx[type === PaymentType.DELIVERY ? 'orderDelivery' : 'orderExtraCharge'] = { findFirst: jest.fn(async () => charge) };
+    await expect(new PaymentsController(f.service).recordManualPayment({
+      ...cash, type, sequence: 2, ...confirmedPayment([2, 10100]),
+    }, admin)).rejects.toMatchObject(changed(10100, 12212));
+    expect(f.ledger.receipts).toHaveLength(0);
+    expect(f.tx.payment.upsert).not.toHaveBeenCalled();
+  });
+
+  it('rejects an outdated installation deposit before recording a payment', async () => {
+    const f = fixture({ deposit: 0 });
+    const job = f.estimate.installationJob;
+    job.quotes[0].status = 'DRAFT';
+    job.status = 'DEPOSIT_PAYMENT_PENDING';
+    job.dealerMeasurementsAcceptedAt = null;
+    job.depositAmountSnapshot = decimal(250);
+    await expect(new PaymentsController(f.service).recordManualPayment({
+      ...cash, type: PaymentType.INSTALLATION_DEPOSIT, ...confirmedPayment([1, 20000]),
+    }, admin)).rejects.toMatchObject(changed(20000, 25000));
+    expect(f.ledger.receipts).toHaveLength(0);
+    expect(job.status).toBe('DEPOSIT_PAYMENT_PENDING');
+  });
+
+  it.each(['before submission', 'between preview and write'])('rejects the old amount after a contribution %s', async when => {
+    const f = fixture({ material: 1000, threshold: 1000, installation: 0, deposit: 0 });
+    const controller = new PaymentsController(f.service);
+    expect((await getPaymentSchedule(f.tx, 1))?.next?.balance).toBe('1000.00');
+    if (when === 'before submission') {
+      await contribute(controller);
+    } else {
+      // Commit another administrator's receipt once the first transaction has returned its preview.
+      f.tx.$transaction.mockImplementationOnce(async work => {
+        const preview = await work(f.tx);
+        await contribute(controller);
+        return preview;
+      });
+    }
+
+    await expect(controller.recordManualPayment(selected, admin)).rejects.toMatchObject(changed(100000, 90000));
+    expect(f.ledger.receipts.map(r => [r.manualReference, r.baseAmount.toFixed(2)])).toEqual([['CASH-B', '100.00']]);
+    expect(f.tx.payment.upsert).toHaveBeenCalledTimes(1);
+    expect(f.tx.order.create).not.toHaveBeenCalled();
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe('900.00');
+    const reviewed = { ...selected, ...confirmedPayment([1, 90000]) };
+    await controller.recordManualPayment(reviewed, admin);
+    await expect(controller.recordManualPayment(reviewed, admin)).rejects.toThrow();
+    expect(f.ledger.receipts.map(r => [r.manualReference, r.baseAmount.toFixed(2)]))
+      .toEqual([['CASH-B', '100.00'], ['CASH-A', '900.00']]);
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe('0.00');
+  });
+
+  it('distinguishes a changed project balance from the cash received on a partial payment', async () => {
+    const f = fixture({ material: 1000, threshold: 1000, installation: 0, deposit: 0 });
+    const controller = new PaymentsController(f.service);
+    const request = { ...cash, type: PaymentType.INSTALLMENT, fulfillmentRevision: pickupRevision, expectedBalance: 1000 };
+    await contribute(controller);
+    const partial = { ...request, ...confirmedPayment([1, 10000]), customAmount: 100 };
+    const rejected = controller.recordManualPayment(partial, admin);
+    await expect(rejected).rejects.toMatchObject({
+      status: 409, response: { code: 'MANUAL_PAYMENT_CHANGED', confirmedAmountCents: 10000 },
+    });
+    await expect(rejected).rejects.not.toHaveProperty('response.currentAmountCents');
+    const full = { ...request, ...confirmedPayment([1, 100000]), payFullBalance: true };
+    await expect(controller.recordManualPayment(full, admin)).rejects.toMatchObject(changed(100000, 90000));
+    expect(f.ledger.receipts.map(r => r.baseAmount.toFixed(2))).toEqual(['100.00']);
+    expect(f.tx.order.create).not.toHaveBeenCalled();
+  });
+
+  it('never moves a retry without explicit sequences to the next equal-amount installment', async () => {
+    const f = fixture({ material: 2000, installation: 0, deposit: 0 });
+    const controller = new PaymentsController(f.service);
+    const request = { ...cash, type: PaymentType.INSTALLMENT, fulfillmentRevision: pickupRevision,
+      ...confirmedPayment([1, 100000]) };
+    await controller.recordManualPayment(request, admin);
+    f.estimate.order.status.name = 'Ready to pick up';
+    expect(buildPaymentSchedule(f.estimate)?.next).toMatchObject({ sequence: 2, balance: '1000.00' });
+    await expect(controller.recordManualPayment(request, admin)).rejects.toMatchObject({
+      status: 409, response: { code: 'MANUAL_PAYMENT_CHANGED' },
+    });
+    expect(f.ledger.receipts).toHaveLength(1);
+    expect(f.tx.payment.upsert).toHaveBeenCalledTimes(1);
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe('1000.00');
+  });
+
+  it('rejects an increased first installment and a changed breakdown with the same full balance', async () => {
+    const f = fixture({ material: 2000, installation: 0, deposit: 0 });
+    const controller = new PaymentsController(f.service);
+    const full = { ...cash, type: PaymentType.INSTALLMENT, fulfillmentRevision: pickupRevision,
+      payFullBalance: true, expectedBalance: 2000, ...confirmedPayment([1, 100000], [2, 100000]) };
+    const partial = { ...cash, type: PaymentType.INSTALLMENT, fulfillmentRevision: pickupRevision,
+      customAmount: 1500, expectedBalance: 2000, ...confirmedPayment([1, 100000], [2, 50000]) };
+    expect((await getPaymentSchedule(f.tx, 1))?.fullBalance).toEqual({ amount: '2000.00', sequences: [1, 2] });
+    f.tx.globalParameter.findUnique.mockImplementation(async ({ where }) => ({
+      value: decimal(where.key === GlobalParameterKey.MATERIAL_ONLY_UPFRONT_THRESHOLD ? 2000 : 0.03),
+    }));
+    await expect(controller.recordManualPayment(selected, admin)).rejects.toMatchObject(changed(100000, 200000));
+    for (const request of [full, partial]) {
+      await expect(controller.recordManualPayment(request, admin)).rejects.toMatchObject({
+        status: 409, response: { code: 'MANUAL_PAYMENT_CHANGED' },
+      });
+    }
+    expect(f.tx.payment.upsert).not.toHaveBeenCalled();
+    expect(f.ledger.receipts).toHaveLength(0);
+    expect(f.tx.order.create).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+  });
+
+  async function withOpenCheckout() {
+    const f = fixture({ material: 2000, installation: 0, deposit: 0 });
+    const controller = new PaymentsController(f.service);
+    await controller.createCheckoutSession({ estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1,
+      fulfillmentRevision: pickupRevision }, { user: f.actor } as any);
+    const session = { id: 'cs_simulated', status: 'open', payment_status: 'unpaid' };
+    jest.spyOn(f.stripe.checkout.sessions, 'retrieve').mockResolvedValue(session as any);
+    const expire = jest.spyOn(f.stripe.checkout.sessions, 'expire').mockResolvedValue({ ...session, status: 'expired' } as any);
+    return { ...f, controller, expire };
+  }
+
+  it('does not expire an open card checkout for a stale manual confirmation', async () => {
+    const f = await withOpenCheckout();
+    await expect(f.controller.recordManualPayment({ ...selected, ...confirmedPayment([1, 90000]) }, admin))
+      .rejects.toMatchObject(changed(90000, 100000));
+    expect(f.expire).not.toHaveBeenCalled();
+    expect(f.estimate.payments).toMatchObject([{ status: 'PENDING', stripeSessionId: 'cs_simulated' }]);
+    expect(f.ledger.receipts).toHaveLength(0);
+    expect(f.tx.order.create).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the principal when closing the checkout releases the frozen threshold', async () => {
+    const f = await withOpenCheckout();
+    f.tx.globalParameter.findUnique.mockImplementation(async ({ where }) => ({
+      value: decimal(where.key === GlobalParameterKey.MATERIAL_ONLY_UPFRONT_THRESHOLD ? 2000 : 0.03),
+    }));
+    expect((await getPaymentSchedule(f.tx, 1))?.next?.balance).toBe('1000.00');
+    await expect(f.controller.recordManualPayment(selected, admin)).rejects.toMatchObject(changed(100000, 200000));
+    expect(f.ledger.receipts).toHaveLength(0);
+    expect(f.tx.order.create).not.toHaveBeenCalled();
+    expect(f.estimate.payments.some(p => p.status === 'PAID')).toBe(false);
+  });
+
+  it('checks the approved quote version as well as the balance on installations without a payment plan', async () => {
+    const f = fixture({ installation: 500 });
+    const controller = new PaymentsController(f.service);
+    const job = f.estimate.installationJob;
+    f.estimate.paymentPlanSnapshot = null;
+    f.estimate.order = { id: 22, status: { name: 'Ready to pick up' }, deliveries: [], extraCharges: [] };
+    f.estimate.payments[0].installationJobId = job.id;
+    job.status = 'INSTALLATION_PAYMENT_PENDING';
+    job.quotes[0].version = 2;
+    f.tx.installationJob.findUnique = jest.fn(async () => job);
+    const request = { ...cash, type: PaymentType.INSTALLATION };
+    await expect(controller.recordManualPayment({ ...request, ...confirmedPayment([1, 25000]) }, admin))
+      .rejects.toMatchObject({ status: 409, response: { code: 'MANUAL_PAYMENT_CHANGED' } });
+    await expect(controller.recordManualPayment({ ...request, ...confirmedPayment([2, 30000]) }, admin))
+      .rejects.toMatchObject(changed(30000, 25000));
+    expect(f.ledger.receipts).toHaveLength(0);
+    expect(job.status).toBe('INSTALLATION_PAYMENT_PENDING');
+    await controller.recordManualPayment({ ...request, ...confirmedPayment([2, 25000]) }, admin);
+    expect(f.ledger.receipts.map(r => r.baseAmount.toFixed(2))).toEqual(['250.00']);
+    expect(job.status).toBe('INSTALLATION_PAID');
+  });
+});
+
 const expiredEstimateError = {
   status: 409,
   response: {
@@ -523,7 +734,7 @@ describe('Estimate deadline through the payment controller', () => {
       const start = () => entry === 'public'
         ? controller.createPublicCheckoutSession(f.estimate.publicToken, dto)
         : entry === 'manual'
-          ? controller.recordManualPayment({ ...dto, ...cash, estimateId: 1 }, admin)
+          ? controller.recordManualPayment({ ...dto, ...cash, estimateId: 1, ...confirmedPayment([1, deposit ? 25000 : 98000]) }, admin)
           : controller.createCheckoutSession({ ...dto, estimateId: 1 }, { user: f.actor } as any);
       await expect(start()).rejects.toMatchObject(expiredEstimateError);
       if (entry === 'public') {
@@ -572,13 +783,13 @@ describe('Estimate deadline through the payment controller', () => {
     const f = fixture({ installation: 0, deposit: 0 });
     const controller = new PaymentsController(f.service);
     const dto = { ...cash, estimateId: 1, type: PaymentType.INSTALLMENT, fulfillmentRevision: pickupRevision };
-    await controller.recordManualPayment({ ...dto, expectedBalance: 8000, customAmount: 1000 }, admin);
+    await controller.recordManualPayment({ ...dto, ...confirmedPayment([1, 100000]), expectedBalance: 8000, customAmount: 1000 }, admin);
     expect(f.estimate.order).toBeNull();
     f.estimate.expiresAt = fiveMinutesAgo();
-    await controller.recordManualPayment({ ...dto, sequence: 1, reference: 'FIRST-2' }, admin);
+    await controller.recordManualPayment({ ...dto, ...confirmedPayment([1, 300000]), sequence: 1, reference: 'FIRST-2' }, admin);
     expect(f.tx.order.create).toHaveBeenCalledTimes(1);
     f.estimate.order.status.name = 'Ready to pick up';
-    await controller.recordManualPayment({ ...dto, sequence: 2, reference: 'FINAL' }, admin);
+    await controller.recordManualPayment({ ...dto, ...confirmedPayment([2, 400000]), sequence: 2, reference: 'FINAL' }, admin);
     expect(f.ledger.receipts.map(row => row.baseAmount.toFixed(2))).toEqual(['1000.00', '3000.00', '4000.00']);
     expect(buildPaymentSchedule(f.estimate)?.balance).toBe('0.00');
   });
@@ -610,6 +821,7 @@ describe('Material-only threshold through payment collection', () => {
     const f = fixture({ material: 240, installation: 0, deposit: 0, threshold: 275.50 });
     const pay = (customAmount: number, expectedBalance: number) => f.service.recordManualPayment({
       estimateId: 1, type: PaymentType.INSTALLMENT, reference: 'upfront-partial',
+      ...confirmedPayment([1, customAmount * 100]),
       fulfillmentRevision: pickupRevision,
       customAmount, expectedBalance, method: PaymentMethod.CASH,
       fundsVerified: true, actor: { id: 1, role: { name: 'admin' } },
@@ -1011,7 +1223,8 @@ describe('Release payment notifications through the payment controller', () => {
     const controller = new PaymentsController(f.service);
     const request = { estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 2 };
     if (method === 'manual') {
-      await controller.recordManualPayment({ ...request, method: PaymentMethod.CASH, fundsVerified: true, reference: 'release-2' }, { user: { id: 1, role: { name: 'admin' } } } as any);
+      await controller.recordManualPayment({ ...request, ...confirmedPayment([2, 300000]), method: PaymentMethod.CASH,
+        fundsVerified: true, reference: 'release-2' }, { user: { id: 1, role: { name: 'admin' } } } as any);
     } else {
       await controller.createCheckoutSession(request, { user: f.actor } as any);
       const payment = f.estimate.payments.find(p => p.stripeSessionId === 'cs_simulated');
@@ -1161,6 +1374,7 @@ describe('Canceled installation after a paid remeasurement deposit', () => {
     await f.cancel();
     await f.service.recordManualPayment({
       estimateId: 1, type: PaymentType.INSTALLMENT, customAmount: 300, expectedBalance: 800,
+      ...confirmedPayment([1, 30000]),
       method: PaymentMethod.CASH, fundsVerified: true, reference: 'partial-upfront', actor: admin,
     });
     expect(f.estimate.order).toBeNull();
@@ -1203,6 +1417,7 @@ describe('Canceled installation after a paid remeasurement deposit', () => {
     const f = await paidDeposit();
     await f.service.recordManualPayment({
       estimateId: 1, type: PaymentType.INSTALLMENT, customAmount: 100, expectedBalance: 1250,
+      ...confirmedPayment([1, 10000]),
       method: PaymentMethod.CASH, fundsVerified: true, reference: 'partial-material', actor: admin,
     });
     expect(f.estimate.order).toBeNull();
@@ -1222,6 +1437,7 @@ describe('Canceled installation after a paid remeasurement deposit', () => {
     const f = await paidDeposit();
     await f.service.recordManualPayment({
       estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true, expectedBalance: 1250,
+      ...confirmedPayment([1, 25000], [2, 50000], [3, 50000]),
       method: PaymentMethod.CHECK, fundsVerified: true, reference: 'prepaid-project', actor: admin,
     });
     expect(f.estimate.status.name).toBe('Pending order review');
@@ -2081,9 +2297,29 @@ describe('Selectable due installments', () => {
     expect(f.sessions.get('cs_selection_1').amount_total).toBe(35);
   });
 
+  it('rejects stale City Fee acceptance and a shifted allocation even when the received total matches', async () => {
+    const f = await readyFixture();
+    const controller = new PaymentsController(f.service);
+    const receipts = JSON.stringify(f.ledger.receipts);
+    const dto = { estimateId: 1, type: PaymentType.INSTALLMENT, sequences: [101, 2], cityFeeAccepted: true,
+      method: PaymentMethod.CHECK, fundsVerified: true as const, reference: 'CHECK-42' };
+    f.tx.eventLog.create.mockClear();
+    for (const reviewed of [
+      confirmedPayment([101, 20000, 25000], [2, 95402]),
+      confirmedPayment([101, 19999, 20000], [2, 95403]),
+    ]) {
+      await expect(controller.recordManualPayment({ ...dto, ...reviewed }, { user: { id: 1, role: { name: 'admin' } } } as any))
+        .rejects.toMatchObject({ status: 409, response: { code: 'MANUAL_PAYMENT_CHANGED' } });
+    }
+    expect(f.tx.eventLog.create).not.toHaveBeenCalled();
+    expect(JSON.stringify(f.ledger.receipts)).toBe(receipts);
+    expect(buildPaymentSchedule(f.estimate)?.next?.sequence).toBe(101);
+  });
+
   it('records the same selection as a verified manual payment without a card surcharge', async () => {
     const f = await readyFixture();
     await f.service.recordManualPayment({ estimateId: 1, type: PaymentType.INSTALLMENT, sequences: [101, 2], cityFeeAccepted: true,
+      ...confirmedPayment([101, 20000, 20000], [2, 95402]),
       method: PaymentMethod.CHECK, fundsVerified: true, reference: 'CHECK-42', actor: { id: 1, role: { name: 'admin' } } });
     const rows = f.estimate.payments.filter(p => [2, 101].includes(p.sequence));
     expect(rows).toHaveLength(2);
@@ -2127,8 +2363,9 @@ describe('Selectable due installments', () => {
 });
 
 describe('Early full balance and operational milestones', () => {
-  const fullManual = (f: ReturnType<typeof fixture>, expectedBalance: number) => f.service.recordManualPayment({
+  const fullManual = (f: ReturnType<typeof fixture>, expectedBalance: number, ...items: ConfirmedItem[]) => f.service.recordManualPayment({
     estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true, expectedBalance,
+    ...confirmedPayment(...items),
     fulfillmentRevision: f.estimate.fulfillment?.revision,
     method: PaymentMethod.CHECK, fundsVerified: true, reference: 'FULL-42', actor: { id: 1, role: { name: 'admin' } },
   });
@@ -2187,7 +2424,8 @@ describe('Early full balance and operational milestones', () => {
 
     it.each(['admin', 'internal dealer'])('allows verified full payment by an authorized %s', async role => {
       const f = networkFixture(role === 'internal dealer');
-      const manual = { ...full, method: PaymentMethod.CHECK, reference: 'NET-42', fundsVerified: true as const };
+      const manual = { ...full, ...confirmedPayment([1, 100000], [2, 100000]), method: PaymentMethod.CHECK,
+        reference: 'NET-42', fundsVerified: true as const };
       const recorder = role === 'admin' ? { user: { id: 1, role: { name: 'admin' } } } : dealer(5);
       await expect(f.controller.recordManualPayment(manual, dealer(6))).rejects.toMatchObject({ status: 403 });
       await f.controller.recordManualPayment(manual, recorder);
@@ -2269,7 +2507,7 @@ describe('Early full balance and operational milestones', () => {
 
   it('credits the deposit once, pays all installments and preserves administrative order review', async () => {
     const f = fixture();
-    await fullManual(f, 9750);
+    await fullManual(f, 9750, [1, 475000], [2, 400000], [3, 100000]);
     expect(buildPaymentSchedule(f.estimate)).toMatchObject({ total: '10000.00', paid: '10000.00', balance: '0.00', fullBalance: null });
     expect(f.estimate.payments.filter(p => p.type === 'INSTALLMENT').map(p => p.baseAmount.toFixed(2))).toEqual(['4750.00', '4000.00', '1000.00']);
     expect(f.estimate.status.name).toBe('Pending order review');
@@ -2292,13 +2530,13 @@ describe('Early full balance and operational milestones', () => {
     expect(f.estimate.installationJob.status).toBe('INSTALLATION_PAID');
     expect(f.estimate.installationJob.completedAt).toBeUndefined();
     expect(buildPaymentSchedule(f.estimate)?.next).toBeNull();
-    await expect(fullManual(f, 9750)).rejects.toThrow('not available');
+    await expect(fullManual(f, 9750, [1, 475000], [2, 400000], [3, 100000])).rejects.toThrow('not available');
   });
 
   it('preserves the zero first confirmation when the deposit already covers the order installment', async () => {
     const f = fixture({ material: 200, installation: 200 });
     expect(buildPaymentSchedule(f.estimate)?.fullBalance).toEqual({ amount: '150.00', sequences: [1, 2, 3] });
-    await fullManual(f, 150);
+    await fullManual(f, 150, [1, 0], [2, 11000], [3, 4000]);
     expect(f.estimate.payments.filter(p => p.type === 'INSTALLMENT').map(p => p.baseAmount.toFixed(2))).toEqual(['0.00', '110.00', '40.00']);
     expect(f.estimate.status.name).toBe('Pending order review');
     expect(buildPaymentSchedule(f.estimate)?.paid).toBe('400.00');
@@ -2306,7 +2544,7 @@ describe('Early full balance and operational milestones', () => {
 
   it('recognizes an early release payment when a material-only order later becomes ready', async () => {
     const f = fixture({ deposit: 0, installation: 0 });
-    await fullManual(f, 8000);
+    await fullManual(f, 8000, [1, 400000], [2, 400000]);
     expect(f.estimate.order.status.name).toBe('Pending');
     expect(buildPaymentSchedule(f.estimate)?.rows.every(row => row.status === 'PAID')).toBe(true);
     f.estimate.order.status.name = 'Ready to pick up';
@@ -2323,7 +2561,7 @@ describe('Early full balance and operational milestones', () => {
     const f = fixture({ material: 1313.10 });
     f.estimate.installationJob.permit = { status: 'SUBMITTED', permitFeeSnapshot: decimal(1500), cityFee: null };
     expect(buildPaymentSchedule(f.estimate)).toMatchObject({ cityFeePending: true, fullBalance: { amount: '4563.10' } });
-    await fullManual(f, 4563.10);
+    await fullManual(f, 4563.10, [1, 215655], [2, 192524], [3, 48131]);
     const locked = structuredClone(f.estimate.paymentPlanSnapshot.locked.rows);
     f.estimate.installationJob.permit.status = 'APPROVED';
     f.estimate.installationJob.permit.cityFee = decimal(200);
@@ -2339,7 +2577,7 @@ describe('Early full balance and operational milestones', () => {
     f.estimate.installationJob.status = status;
     if (status === 'CUSTOMER_APPROVAL_PENDING') f.estimate.installationJob.quotes[0].status = status;
     expect(buildPaymentSchedule(f.estimate)?.fullBalance).toBeNull();
-    await expect(fullManual(f, 10000)).rejects.toThrow('not available');
+    await expect(fullManual(f, 10000, [1, 500000], [2, 400000], [3, 100000])).rejects.toThrow('not available');
   });
 
   it('still requires the client to accept material details before a full initial card payment', async () => {
@@ -2361,7 +2599,7 @@ describe('Early full balance and operational milestones', () => {
     await f.manual(1); await f.approve();
     expect(buildPaymentSchedule(f.estimate)?.next).toBeNull();
     expect(buildPaymentSchedule(f.estimate)?.fullBalance).toEqual({ amount: '5000.00', sequences: [2, 3, 4] });
-    await fullManual(f, 5000);
+    await fullManual(f, 5000, [2, 200000], [3, 200000], [4, 100000]);
     expect(buildPaymentSchedule(f.estimate)).toMatchObject({ balance: '0.00', canInstall: true });
     expect(f.estimate.order.status.name).toBe('Pending');
     expect(f.estimate.installationJob.status).toBe('MATERIAL_PAID');
@@ -2558,8 +2796,10 @@ describe('Refund review and payment recovery', () => {
 
 describe('Custom installment amounts with real schedule and receipt ledger', () => {
   const admin: any = { id: 1, role: { name: 'admin' } };
-  const manualCustom = (f: ReturnType<typeof fixture>, customAmount: number, expectedBalance: number, cityFeeAccepted = false) =>
+  const manualCustom = (f: ReturnType<typeof fixture>, customAmount: number, expectedBalance: number,
+    items: ConfirmedItem[] = [[1, Math.round(customAmount * 100)]], cityFeeAccepted = false) =>
     f.service.recordManualPayment({ estimateId: 1, type: PaymentType.INSTALLMENT, customAmount, expectedBalance,
+      ...confirmedPayment(...items),
       fulfillmentRevision: f.estimate.fulfillment?.revision,
       method: PaymentMethod.CHECK, fundsVerified: true, reference: `custom-${customAmount}`, cityFeeAccepted, actor: admin });
 
@@ -2567,6 +2807,7 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
   ('accepts custom principal and rejects excess precision at the API boundary: %p', async metatype => {
     const pipe = new ValidationPipe({ transform: true, whitelist: true });
     const data = { estimateId: 1, type: 'INSTALLMENT', customAmount: 8000, expectedBalance: 10641.28,
+      ...(metatype === RecordManualPaymentDto ? confirmedPayment([1, 532064], [2, 267936]) : {}),
       method: 'CHECK', fundsVerified: true, reference: 'CUSTOM-42' };
     await expect(pipe.transform(data, { type: 'body', metatype })).resolves.toMatchObject({ customAmount: 8000, expectedBalance: 10641.28 });
     await expect(pipe.transform({ ...data, customAmount: 1.001 }, { type: 'body', metatype })).rejects.toThrow();
@@ -2687,7 +2928,7 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
       const f = fixture({ material: 600, threshold: 1000, installation: 0, deposit: 0 });
       await manualCustom(f, 500, 600);
       await reviseMaterial(f, 1200);
-      await manualCustom(f, 600, 700);
+      await manualCustom(f, 600, 700, [[1, 10000], [101, 50000]]);
       expect(f.estimate.order).toBeNull();
       expect(buildPaymentSchedule(f.estimate)?.next).toMatchObject({ sequence: 101, milestone: 'ORDER', balance: '100.00' });
       await f.manual(101);
@@ -2806,6 +3047,7 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
       await expect(f.pay(300)).rejects.toMatchObject(expiredEstimateError);
       await expect(f.controller.recordManualPayment({
         ...f.selection, estimateId: 1, customAmount: 500, reference: 'MANUAL-1',
+        ...confirmedPayment([1, 50000]),
         method: PaymentMethod.CASH, fundsVerified: true,
       }, { user: admin } as any)).rejects.toMatchObject(expiredEstimateError);
       expect(f.expire).not.toHaveBeenCalled();
@@ -2918,8 +3160,9 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
   it('sends one manual receipt for $3,500 across two $2,000 installments, then distinct receipts for the reused row', async () => {
     const f = fixture({ material: 4000, installation: 0, deposit: 0, mode: 'INTERNAL' });
     f.estimate.user.dealerMode = 'INTERNAL';
-    const pay = (customAmount: number, expectedBalance: number) => f.service.recordManualPayment({
+    const pay = (customAmount: number, expectedBalance: number, ...items: ConfirmedItem[]) => f.service.recordManualPayment({
       estimateId: 1, type: PaymentType.INSTALLMENT, customAmount, expectedBalance,
+      ...confirmedPayment(...items),
       fulfillmentRevision: pickupRevision,
       method: PaymentMethod.CHECK, fundsVerified: true, reference: 'SAME-REFERENCE',
       paidAt: '2026-08-06T12:00:00Z', actor: admin,
@@ -2929,7 +3172,7 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     const ownerReceipts = () => f.notifications.createAndSend.mock.calls
       .map(([notice]) => notice).filter(notice => notice.dedupeKey.includes(':received:'));
 
-    await pay(3500, 4000);
+    await pay(3500, 4000, [1, 200000], [2, 150000]);
 
     expect(buildPaymentSchedule(f.estimate)).toMatchObject({ balance: '500.00', rows: [
       { amount: '2000.00', paid: '2000.00', balance: '0.00' },
@@ -2942,8 +3185,8 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
       expect(notice.message).not.toContain('Full payment');
     }
 
-    await pay(250, 500);
-    await pay(250, 250);
+    await pay(250, 500, [2, 25000]);
+    await pay(250, 250, [2, 25000]);
 
     expect(f.estimate.payments).toHaveLength(2);
     expect(f.ledger.receipts).toHaveLength(4);
@@ -3007,7 +3250,7 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
 
   it('records 8000 as 5320.64 plus 2679.36, then allows repeated payments of the second installment', async () => {
     const f = fixture({ material: 10641.28, installation: 0, deposit: 0 });
-    await manualCustom(f, 8000, 10641.28);
+    await manualCustom(f, 8000, 10641.28, [[1, 532064], [2, 267936]]);
     let schedule = buildPaymentSchedule(f.estimate)!;
     expect(schedule.rows).toMatchObject([
       { sequence: 1, paid: '5320.64', balance: '0.00', status: 'PAID' },
@@ -3016,9 +3259,9 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     expect(schedule.canRelease).toBe(false);
     expect(f.ledger.receipts.map(receipt => receipt.baseAmount.toFixed(2))).toEqual(['5320.64', '2679.36']);
     expect(f.estimate.payments[1].originalBaseAmount.toFixed(2)).toBe('5320.64');
-    await manualCustom(f, 1000, 2641.28);
+    await manualCustom(f, 1000, 2641.28, [[2, 100000]]);
     expect(buildPaymentSchedule(f.estimate)?.rows[1]).toMatchObject({ paid: '3679.36', balance: '1641.28' });
-    await manualCustom(f, 1641.28, 1641.28);
+    await manualCustom(f, 1641.28, 1641.28, [[2, 164128]]);
     schedule = buildPaymentSchedule(f.estimate)!;
     expect(schedule).toMatchObject({ paid: '10641.28', balance: '0.00', canRelease: true });
     expect(f.ledger.receipts).toHaveLength(4);
@@ -3041,7 +3284,7 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
 
   it('confirms a credited zero first installment while applying money to the next installment', async () => {
     const f = fixture({ material: 200, installation: 200 });
-    await manualCustom(f, 50, 150);
+    await manualCustom(f, 50, 150, [[1, 0], [2, 5000]]);
     expect(f.estimate.payments.filter(p => p.type === 'INSTALLMENT').map(p => p.baseAmount.toFixed(2))).toEqual(['0.00', '50.00']);
     expect(f.estimate.status.name).toBe('Pending order review');
     expect(buildPaymentSchedule(f.estimate)?.rows[1].balance).toBe('60.00');
@@ -3131,8 +3374,8 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     await f.manual(1);
     f.estimate.installationJob.permit.cityFee = decimal(200);
     await synchronizeScheduleChanges(f.tx, 1);
-    await expect(manualCustom(f, 100, 5200)).rejects.toThrow('acceptance');
-    await manualCustom(f, 100, 5200, true);
+    await expect(manualCustom(f, 100, 5200, [[101, 10000, 20000]])).rejects.toThrow('acceptance');
+    await manualCustom(f, 100, 5200, [[101, 10000, 20000]], true);
     expect(buildPaymentSchedule(f.estimate)?.rows.find(row => row.sequence === 101)).toMatchObject({ paid: '100.00', balance: '100.00' });
     expect(buildPaymentSchedule(f.estimate)?.rows.find(row => row.sequence === 2)?.paid).toBe('0.00');
   });

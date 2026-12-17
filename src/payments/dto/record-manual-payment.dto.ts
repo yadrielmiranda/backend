@@ -4,14 +4,43 @@ import { ArrayMaxSize, ArrayNotEmpty, ArrayUnique, IsArray,
   IsDateString,
   IsEnum,
   IsInt,
+  IsObject,
   IsOptional,
   IsString,
   IsUUID,
+  Max,
   MaxLength,
   Min,
+  ValidateIf,
+  ValidateNested,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
 import { PaymentMethod, PaymentType } from '@prisma/client';
+
+// Keep the original JSON value even with enableImplicitConversion enabled.
+const originalValue = ({ obj, key }: { obj: Record<string, unknown>; key: string }) => obj[key];
+
+export class ConfirmedManualPaymentItemDto {
+  @Transform(originalValue)
+  @IsInt()
+  @Min(1)
+  @Max(Number.MAX_SAFE_INTEGER)
+  sequence: number;
+
+  @Transform(originalValue)
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  amountCents: number;
+
+  // A partial payment may cover only part of an accepted City Fee.
+  @ValidateIf((_, value) => value !== undefined)
+  @Transform(originalValue)
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  cityFeeCents?: number;
+}
 
 export class RecordManualPaymentDto {
   @IsOptional()
@@ -25,6 +54,20 @@ export class RecordManualPaymentDto {
 
   @IsEnum(PaymentType)
   type: PaymentType;
+
+  @Transform(originalValue)
+  @IsInt()
+  @Min(0)
+  @Max(Number.MAX_SAFE_INTEGER)
+  confirmedAmountCents: number;
+
+  @IsArray()
+  @ArrayNotEmpty()
+  @IsObject({ each: true })
+  @ArrayUnique((item: ConfirmedManualPaymentItemDto) => item?.sequence)
+  @ValidateNested({ each: true })
+  @Type(() => ConfirmedManualPaymentItemDto)
+  confirmedItems: ConfirmedManualPaymentItemDto[];
 
   @IsOptional()
   @IsInt()
@@ -58,6 +101,7 @@ export class RecordManualPaymentDto {
   @IsEnum(PaymentMethod)
   method: PaymentMethod;
 
+  @Transform(originalValue)
   @IsBoolean()
   @Equals(true, {
     message: 'fundsVerified must confirm that the funds are already available.',

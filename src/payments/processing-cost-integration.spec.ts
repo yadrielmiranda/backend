@@ -236,6 +236,7 @@ describe('Processing cost integration with confirmed payments', () => {
       baseAmount: decimal(100), surchargeAmount: decimal(0), surchargePercent: decimal(0), totalAmount: decimal(100), description: 'Material' };
     jest.spyOn(f.service as any, 'selectedPaymentContexts').mockResolvedValue([context]);
     await f.service.recordManualPayment({ estimateId: 7, type: 'MATERIAL', method: 'CHECK', reference: 'check-123',
+      confirmedAmountCents: 10000, confirmedItems: [{ sequence: 1, amountCents: 10000 }],
       fundsVerified: true, actor: { id: 1, role: { name: 'admin' } } as any });
     expect(f.tx.payment.upsert.mock.calls[0][0].update.processingCostSnapshot).toBe(Prisma.DbNull);
     expect(payment.processingCostSnapshot).toBeNull(); expect(payment.status).toBe('PAID');

@@ -970,6 +970,8 @@ describe('PaymentsService reconciliation', () => {
       service.recordManualPayment({
         estimateId: 9,
         type: PaymentType.MATERIAL,
+        confirmedAmountCents: 10000,
+        confirmedItems: [{ sequence: 1, amountCents: 10000 }],
         method: PaymentMethod.CHECK,
         fundsVerified: false as true,
         reference: 'CHK-1009',
@@ -1000,6 +1002,8 @@ describe('PaymentsService reconciliation', () => {
       service.recordManualPayment({
         estimateId: 9,
         type: PaymentType.MATERIAL,
+        confirmedAmountCents: 10000,
+        confirmedItems: [{ sequence: 1, amountCents: 10000 }],
         method: PaymentMethod.CHECK,
         fundsVerified: true,
         reference: 'CHK-1009',
@@ -1102,6 +1106,8 @@ describe('PaymentsService reconciliation', () => {
       estimateId: internalEstimate.id,
       fulfillmentRevision: internalEstimate.fulfillment.revision,
       type: PaymentType.MATERIAL,
+      confirmedAmountCents: 138000,
+      confirmedItems: [{ sequence: 1, amountCents: 138000 }],
       method: PaymentMethod.CHECK,
       fundsVerified: true,
       reference: 'CHK-1009',

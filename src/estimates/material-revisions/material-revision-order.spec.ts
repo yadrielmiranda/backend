@@ -135,6 +135,7 @@ function fixture(qty: number, unitPrice: number) {
   const pay = (amount: number) => payments.recordManualPayment({
     estimateId: 1, type: PaymentType.INSTALLMENT, fulfillmentRevision: estimate.fulfillment.revision,
     actor: admin, fundsVerified: true, method: PaymentMethod.CASH, reference: 'test-' + ledger.receipts.length,
+    confirmedAmountCents: amount * 100, confirmedItems: [{ sequence: 1, amountCents: amount * 100 }],
     customAmount: amount, expectedBalance: Number(buildPaymentSchedule(estimate)!.balance),
   });
   const reduce = async () => {
