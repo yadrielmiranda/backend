@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { GlobalParameterKey, PaymentMethod, PaymentType, Prisma } from '@prisma/client';
 import Stripe from 'stripe';
 import { PaymentsService } from '@/payments/payments.service';
+import { reconcileRevisedOrder } from '@/payments/estimate-order';
 import { InstallationWorkflowService, SCHEDULE_DEPOSIT_TERMS } from '@/installation/installation-workflow.service';
 import {
   assertScheduleMilestone,
@@ -2591,6 +2592,178 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     };
     return { ...f, sessions, retrieve, expire, checkout, confirm };
   }
+
+  describe('Material revisions before order creation', () => {
+    async function reviseMaterial(f: ReturnType<typeof fixture>, total: number) {
+      Object.assign(f.estimate, {
+        priceT: decimal(total), totalPayable: decimal(total),
+        customerPriceT: decimal(total), customerTotalPayable: decimal(total),
+      });
+      await synchronizeScheduleChanges(f.tx, f.estimate.id, { approvedMaterialRevision: true, materialRevisionId: 8 });
+    }
+
+    it('counts the confirmed contribution after canceling a later checkout when a reduction covers the first installment', async () => {
+      const f = cardFixture(true, 2000);
+      await f.checkout(800, 2000);
+      await f.confirm('cs_custom_1');
+      const receipt = f.ledger.receipts[0];
+      await f.checkout(200, 1200);
+      await f.service.cancelCheckoutSessionForPublicToken({
+        token: f.estimate.publicToken, type: PaymentType.INSTALLMENT, sequence: 1,
+        checkoutRef: f.sessions.get('cs_custom_2').metadata.checkoutRef,
+      });
+      expect(f.estimate.payments).toMatchObject([{ id: receipt.paymentId, status: 'CANCELED', paidAt: null }]);
+      expect(f.estimate.order).toBeNull();
+      await reviseMaterial(f, 1600);
+      await reconcileRevisedOrder(f.tx, f.notifications as any, 1);
+      await reconcileRevisedOrder(f.tx, f.notifications as any, 1);
+      expect(f.estimate.order.paymentId).toBe(receipt.paymentId);
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+      expect(f.ledger.receipts.map(r => r.baseAmount.toFixed(2))).toEqual(['800.00']);
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({
+        paid: '800.00', balance: '800.00', canRelease: false, next: null,
+      });
+    });
+
+    it('reconciles earlier reductions by stage before conversion and keeps the allocation after conversion', async () => {
+      const f = fixture({ material: 2000, threshold: 1000, installation: 0, deposit: 0 });
+      await manualCustom(f, 600, 2000);
+      await reviseMaterial(f, 1600);
+      for (const row of f.estimate.paymentPlanSnapshot.adjustments) delete row.creditByMilestone;
+      await f.service.reconcilePendingCheckoutSessions();
+      expect(f.estimate.order).toBeNull();
+      expect(buildPaymentSchedule(f.estimate)?.next?.balance).toBe('200.00');
+      expect(f.estimate.paymentPlanSnapshot.adjustments[0].creditByMilestone).toBeUndefined();
+      await f.manual(1);
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({
+        paid: '800.00', balance: '800.00', canRelease: false,
+        rows: [{ credit: '200.00' }, {}, { credit: '200.00', balance: '800.00' }, {}],
+      });
+    });
+
+    it.each(['PAID', 'CANCELED', 'EXPIRED', 'FAILED'])('recovers an already covered reduction once after a %s attempt', async status => {
+      const f = fixture({ material: 900, threshold: 1000, installation: 0, deposit: 0 });
+      await manualCustom(f, 600, 900);
+      await reviseMaterial(f, 600);
+      if (status !== 'PAID') Object.assign(f.estimate.payments[0], { status, paidAt: null });
+      f.estimate.materialRevisions = [{ activeSlot: 1 }];
+      await f.service.reconcilePendingCheckoutSessions();
+      expect(f.estimate.order).toBeNull();
+      f.estimate.materialRevisions = [];
+      f.estimate.payments[0].refundReviewPending = true;
+      await f.service.reconcilePendingCheckoutSessions();
+      expect(f.estimate.order).toBeNull();
+      f.estimate.payments[0].refundReviewPending = false;
+      await f.service.reconcilePendingCheckoutSessions();
+      await f.service.reconcilePendingCheckoutSessions();
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+      expect(f.estimate.order.amount.toFixed(2)).toBe('600.00');
+      expect(f.ledger.receipts).toHaveLength(1);
+    });
+
+    it('waits for the entire revised upfront amount, including during reconciliation, and returns the order on the final receipt', async () => {
+      const f = fixture({ material: 600, threshold: 1000, installation: 0, deposit: 0 });
+      const initial = await manualCustom(f, 500, 600);
+      await reviseMaterial(f, 900);
+      await f.manual(1);
+      expect(f.estimate.status.name).toBe('Active');
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({
+        paid: '600.00', next: { sequence: 101, milestone: 'ORDER', balance: '300.00' },
+      });
+      await f.service.reconcilePendingCheckoutSessions();
+      expect(f.tx.orderSequence.create).not.toHaveBeenCalled();
+      const last = await f.manual(101);
+      expect(last).toMatchObject({ sequence: 101, order: { id: 22, paymentId: initial.id } });
+      expect(f.estimate.order.amount.toFixed(2)).toBe('900.00');
+      expect(f.estimate.status.name).toBe('Ordered');
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+      expect(f.ledger.receipts.map(r => r.baseAmount.toFixed(2))).toEqual(['500.00', '100.00', '300.00']);
+    });
+
+    it('retains the agreed upfront plan above the threshold when a contribution spans the initial payment and its adjustment', async () => {
+      const f = fixture({ material: 600, threshold: 1000, installation: 0, deposit: 0 });
+      await manualCustom(f, 500, 600);
+      await reviseMaterial(f, 1200);
+      await manualCustom(f, 600, 700);
+      expect(f.estimate.order).toBeNull();
+      expect(buildPaymentSchedule(f.estimate)?.next).toMatchObject({ sequence: 101, milestone: 'ORDER', balance: '100.00' });
+      await f.manual(101);
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+      expect(buildPaymentSchedule(f.estimate)?.balance).toBe('0.00');
+    });
+
+    it.each([
+      { scenario: 'initial installment first', selections: [[1], [101]] },
+      { scenario: 'adjustment first', selections: [[101], [1]] },
+      { scenario: 'one combined checkout', selections: [[101, 1]] },
+    ])('creates one order at 50% on public checkout with $scenario', async ({ selections }) => {
+      const f = cardFixture(true, 2000);
+      const controller = new PaymentsController(f.service);
+      const token = f.estimate.publicToken;
+      await f.checkout(900, 2000);
+      await f.confirm('cs_custom_1');
+      const initialId = f.estimate.payments[0].id;
+      await reviseMaterial(f, 2400);
+      await expect(controller.getPublicPaymentContext(token)).resolves.toMatchObject({
+        payments: expect.arrayContaining([
+          expect.objectContaining({ sequence: 1, baseAmount: '100.00', advanceOnly: false }),
+          expect.objectContaining({ sequence: 101, baseAmount: '200.00', advanceOnly: false }),
+        ]),
+      });
+      for (const [index, sequences] of selections.entries()) {
+        expect(f.estimate.order).toBeNull();
+        await controller.createPublicCheckoutSession(token, {
+          items: sequences.map(sequence => ({ type: PaymentType.INSTALLMENT, sequence })),
+          expectedBalance: sequences.reduce((sum, sequence) => sum + (sequence === 1 ? 100 : 200), 0),
+        });
+        const session = `cs_custom_${index + 2}`;
+        await f.confirm(session);
+        await f.confirm(session);
+      }
+      expect(f.estimate.order.paymentId).toBe(initialId);
+      expect(f.estimate.order.amount.toFixed(2)).toBe('1200.00');
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+      expect(f.notifications.createAndSendToRoles.mock.calls.filter(([, notice]) => notice.dedupeKey === 'order:22:created:admin'))
+        .toHaveLength(1);
+      expect(f.ledger.receipts).toHaveLength(3);
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({
+        paid: '1200.00', balance: '1200.00', canRelease: false, next: null,
+      });
+    });
+
+    it('submits a covered installation reduction to admin review, without converting it automatically', async () => {
+      const f = fixture();
+      await manualCustom(f, 4250, 9750);
+      await reviseMaterial(f, 7000);
+      await reconcileRevisedOrder(f.tx, f.notifications as any, 1);
+      expect(f.estimate.status.name).toBe('Pending order review');
+      expect(f.estimate.order).toBeNull();
+      await f.approve();
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+      expect(f.estimate.order.amount.toFixed(2)).toBe('4250.00');
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '4500.00', balance: '4500.00', depositPaid: '250.00' });
+    });
+
+    it('keeps installations under admin review until all required order payments are covered', async () => {
+      const f = fixture();
+      const initial = await manualCustom(f, 4000, 9750);
+      await reviseMaterial(f, 9000);
+      await f.manual(1);
+      expect(f.estimate.status.name).toBe('Pending order review');
+      await expect(f.approve()).rejects.toThrow('approved project adjustment');
+      await f.manual(101);
+      expect(f.estimate.status.name).toBe('Pending order review');
+      expect(f.estimate.order).toBeNull();
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({
+        paid: '5500.00', depositPaid: '250.00', balance: '5500.00', orderReviewBlockedReason: null,
+      });
+      await f.approve();
+      expect(f.estimate.order.paymentId).toBe(initial.id);
+      expect(f.estimate.order.amount.toFixed(2)).toBe('5250.00');
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    });
+  });
 
   it('preserves checkout if the estimate deadline passes while verifying the session for a manual payment', async () => {
     const f = cardFixture(false, 1000);

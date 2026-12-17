@@ -20,6 +20,7 @@ import {
   planRows,
   planSnapshot,
   ScheduleAmounts,
+  ScheduleRow,
   validatePlan,
 } from './payment-plan';
 
@@ -157,9 +158,31 @@ export function paymentPlanForEstimate(estimate: any): PlanSnapshot | null {
   return materialPlan;
 }
 
+// El City Fee agregado por separado y las cuotas de etapas posteriores
+// no condicionan la creación de la orden.
+export function hasOutstandingOrderInstallments(rows: ReturnType<typeof allocateSchedule>['rows']) {
+  return rows.some(row => row.milestone === 'ORDER' && row.kind !== 'CITY_FEE' &&
+    (Number(row.balance) > 0 || row.status === 'REVIEW'));
+}
+
+// Incluye revisiones que se guardaron antes de distinguir el crédito por etapa.
+// Al convertir se conserva el reparto. Las órdenes existentes y los ajustes
+// históricos de etapa única mantienen sus reglas originales.
+export function preOrderMaterialCredits(snapshot: PlanSnapshot, estimate: { order?: unknown; status?: { name: string } }) {
+  if (estimate.order || !['Active', PENDING_ORDER_REVIEW].includes(estimate.status?.name ?? '')) return snapshot;
+  const needsCredit = (row: ScheduleRow) =>
+    row.materialRevision && row.planAdjustment && !row.creditByMilestone;
+  if (!snapshot.adjustments?.some(needsCredit)) return snapshot;
+  return {
+    ...snapshot,
+    adjustments: snapshot.adjustments.map(row => needsCredit(row) ? { ...row, creditByMilestone: true } : row),
+  };
+}
+
 export function buildPaymentSchedule(estimate: any) {
-  const snapshot = paymentPlanForEstimate(estimate);
-  if (!snapshot) return null;
+  const stored = paymentPlanForEstimate(estimate);
+  if (!stored) return null;
+  const snapshot = preOrderMaterialCredits(stored, estimate);
   const job =
     estimate.installationJob?.status === 'CANCELED'
       ? null
@@ -265,7 +288,7 @@ export function buildPaymentSchedule(estimate: any) {
   const orderReviewBlockedReason = !orderReviewPending ? null
     : estimate.units <= 0 ? 'At least one material unit is required to create an order.'
     : installationPending ? 'The installation quote must be approved before the order can be created.'
-    : allocation.rows.some(row => row.milestone === 'ORDER' && row.kind !== 'CITY_FEE' && (Number(row.balance) > 0 || row.status === 'REVIEW'))
+    : hasOutstandingOrderInstallments(allocation.rows)
       ? 'Pay the outstanding order installment or approved project adjustment before creating the order.'
       : null;
   const provisionalMessage = !provisional
@@ -480,10 +503,9 @@ export async function synchronizeScheduleChanges(
       amount: money(cityDelta.toString()), amounts: current,
     });
   }
-  snapshot.adjustments = adjustments;
   await db.estimate.update({
     where: { id: estimateId },
-    data: { paymentPlanSnapshot: snapshot as unknown as Prisma.InputJsonValue },
+    data: { paymentPlanSnapshot: preOrderMaterialCredits({ ...snapshot, adjustments }, estimate) as unknown as Prisma.InputJsonValue },
   });
 }
 

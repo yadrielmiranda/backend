@@ -20,6 +20,7 @@ import { EstimatePieceCalculatorService, type CalculatedPieceCombined } from '@/
 import { InstallationWorkflowService, revisionPieceInclude, type RevisionPieceRecord } from '@/installation/installation-workflow.service';
 import { agreementEstimateInclude, invalidateChangedAgreements } from '@/contracts/agreement-content';
 import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
+import { reconcileRevisedOrder } from '@/payments/estimate-order';
 import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 import { refreshScheduledInstallation, synchronizeScheduleChanges } from '@/payment-plans/payment-schedule';
 import { calculateEstimateDiscount } from '@/estimates/discounts/estimate-discount';
@@ -735,6 +736,9 @@ export class MaterialRevisionsService {
     await db.materialRevision.update({ where: { id: revision.id }, data: { status: 'APPLIED', activeSlot: null, appliedAt: new Date(), closedAt: new Date() } });
     if (items.length) {
       await synchronizeScheduleChanges(db, estimate.id);
+      if (!estimate.order && updated.paymentPlanSnapshot && updated.status.name === 'Active') {
+        await reconcileRevisedOrder(db, this.notifications, estimate.id);
+      }
       await refreshScheduledInstallation(db, estimate.id);
     }
     await reconcileCompanyProfit(db, estimate.id);

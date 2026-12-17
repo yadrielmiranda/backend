@@ -149,3 +149,126 @@ describe('Public pre-signature payment summary', () => {
     assert.equal(preview?.difference, '100.00'); assert.equal(preview?.paymentPreview, null);
   });
 });
+
+describe('Material reductions before order creation', () => {
+  function pendingEstimate(withInstallation = false) {
+    const f = fixture();
+    const { estimate } = f;
+    estimate.order = null;
+    estimate.status.name = 'Active';
+    const original = amounts('2000.00', withInstallation ? '1000.00' : '0.00');
+    if (withInstallation) {
+      estimate.installationJob = { status: 'MATERIAL_PAYMENT_PENDING', quotes: [{ status: 'APPROVED', total: original.installation }] };
+    }
+    estimate.customerTotalPayable = original.material;
+    estimate.payments[0].baseAmount = '600.00';
+    const snapshot = estimate.paymentPlanSnapshot;
+    snapshot.locked = { ...snapshot.locked, amounts: original, rows: planRows(snapshot, original, withInstallation) };
+    let revisionId = 10;
+    const revise = async (total: string) => {
+      estimate.customerTotalPayable = total;
+      await synchronizeScheduleChanges(f.db, estimate.id, { approvedMaterialRevision: true, materialRevisionId: revisionId++ });
+      return buildPaymentSchedule(estimate)!;
+    };
+    return { ...f, revise };
+  }
+
+  it('shows the same 50/50 reduction on signing, payment and subsequent release', async () => {
+    const { estimate, db, revise } = pendingEstimate();
+    const schedule = await revise('1600.00');
+    expect(schedule).toMatchObject({
+      total: '1600.00', paid: '600.00', balance: '1000.00', next: { sequence: 1, balance: '200.00' },
+      rows: [
+        { milestone: 'ORDER', credit: '200.00', balance: '200.00' },
+        { status: 'CREDIT', amount: '-200.00' },
+        { milestone: 'RELEASE', credit: '200.00', balance: '800.00' },
+        { status: 'CREDIT', amount: '-200.00' },
+      ],
+    });
+    const savedPlan = copy(estimate.paymentPlanSnapshot);
+    estimate.paymentPlanSnapshot.adjustments = [];
+    estimate.customerTotalPayable = '2000.00';
+    db.materialRevision = { findFirst: async () => ({
+      status: 'AWAITING_SIGNATURE', activeSlot: 1, originalSummary: { customerProjectTotal: '2000.00' },
+      revisedSummary: { customerProjectTotal: '1600.00' },
+      proposal: { totals: { customerTotalPayable: '1600.00' }, paymentPlanSnapshot: savedPlan, pieces: [] },
+    }) };
+    expect((await materialChangePreview(db, estimate.id, 10, true))?.paymentPreview)
+      .toEqual({ dueAfterSigning: '200.00', remainingScheduled: '800.00', paid: '600.00', balance: '1000.00' });
+    estimate.paymentPlanSnapshot = savedPlan;
+    estimate.customerTotalPayable = '1600.00';
+    estimate.payments[0].baseAmount = '800.00';
+    estimate.order = { status: { name: 'Awaiting release' } };
+    estimate.status.name = 'Ordered';
+    expect(buildPaymentSchedule(estimate)).toMatchObject({
+      canRelease: false, balance: '800.00', next: { sequence: 2, balance: '800.00' },
+    });
+  });
+
+  it.each([
+    ['800.00', '200.00'], ['900.00', '100.00'], ['1000.00', '0.00'],
+  ])('only transfers a prepaid release surplus once when $%s was received', async (advance, due) => {
+    const { estimate, revise } = pendingEstimate();
+    estimate.payments.push({ type: 'INSTALLMENT', sequence: 2, status: 'PAID', baseAmount: advance });
+    const schedule = await revise('1600.00');
+    expect(schedule.rows.find(row => row.sequence === 1)?.balance).toBe(due);
+    expect(schedule.rows.find(row => row.sequence === 2)?.balance).toBe('0.00');
+    expect(schedule.balance).toBe(due);
+    expect(schedule.creditBalance).toBe('0.00');
+  });
+
+  it('keeps a prepaid release covered after a reduction and a later increase before conversion', async () => {
+    const { estimate, revise } = pendingEstimate();
+    estimate.payments[0].baseAmount = '500.00';
+    estimate.payments.push({ type: 'INSTALLMENT', sequence: 2, status: 'PAID', baseAmount: '1000.00' });
+    expect((await revise('1600.00')).next?.balance).toBe('100.00');
+    const schedule = await revise('2000.00');
+    expect(schedule.balance).toBe('500.00');
+    expect(schedule.rows.filter(r => r.milestone === 'RELEASE').every(r => r.balance === '0.00')).toBe(true);
+    expect(schedule.rows.filter(r => r.milestone === 'ORDER').map(r => r.balance)).toEqual(['300.00', '0.00', '200.00']);
+  });
+
+  it('keeps the deposit separate after cancellation and counts a release overpayment once', async () => {
+    const { estimate, revise } = pendingEstimate();
+    estimate.paymentPlanSnapshot.installationCanceled = true;
+    estimate.installationJob = { status: 'CANCELED' };
+    estimate.payments.push(
+      { type: 'INSTALLATION_DEPOSIT', sequence: 1, status: 'PAID', baseAmount: '250.00' },
+      { type: 'INSTALLMENT', sequence: 2, status: 'PAID', baseAmount: '1050.00' },
+    );
+    estimate.payments[0].baseAmount = '400.00';
+    expect(await revise('1600.00')).toMatchObject({
+      paid: '1450.00', depositPaid: '0.00', balance: '150.00', next: { sequence: 1, balance: '150.00' },
+    });
+  });
+
+  it('reserves 50/40/10 credits before applying the installation deposit, keeping rounding cents', async () => {
+    const { estimate, revise } = pendingEstimate(true);
+    estimate.payments.push({ type: 'INSTALLATION_DEPOSIT', sequence: 1, status: 'PAID', baseAmount: '250.00' });
+    const schedule = await revise('1599.99');
+    expect(schedule.balance).toBe('1749.99');
+    expect(schedule.rows.filter(row => row.status !== 'CREDIT').map(row => [row.milestone, row.balance]))
+      .toEqual([['ORDER', '449.99'], ['RELEASE', '1040.00'], ['COMPLETE', '260.00']]);
+  });
+
+  it('credits more than one existing row at the same stage without consuming a separate City Fee', async () => {
+    const { estimate, db, revise } = pendingEstimate(true);
+    estimate.payments[0].baseAmount = '1200.00';
+    estimate.installationJob.permit = { cityFee: '50.00', permitFeeSnapshot: '0.00' };
+    await synchronizeScheduleChanges(db, estimate.id);
+    await revise('2600.00');
+    const schedule = await revise('1500.00');
+    expect(schedule.rows.filter(row => row.status !== 'CREDIT').map(row => [row.sequence, row.balance]))
+      .toEqual([[1, '0.00'], [101, '50.00'], [102, '50.00'], [2, '760.00'], [103, '240.00'], [3, '190.00'], [104, '60.00']]);
+    expect(schedule.balance).toBe('1350.00');
+  });
+
+  it('keeps the original global allocation on unmarked revisions and existing orders', async () => {
+    const { estimate, revise } = pendingEstimate();
+    estimate.order = { status: { name: 'Pending' } };
+    estimate.status.name = 'Ordered';
+    await revise('1600.00');
+    expect(estimate.paymentPlanSnapshot.adjustments.every((row: any) => !row.creditByMilestone)).toBe(true);
+    expect(buildPaymentSchedule(estimate)?.rows.map(row => row.balance)).toEqual(['0.00', '0.00', '1000.00', '0.00']);
+  });
+});

@@ -128,6 +128,8 @@ export type ScheduleRow = {
   // Identifica cuotas adicionales sin cambiar su tipo de cobro.
   materialRevision?: boolean;
   materialRevisionId?: number;
+  // Conserva el reparto de las reducciones previas a la creación de la orden.
+  creditByMilestone?: boolean;
   kind?: 'CITY_FEE';
   sequence: number;
   milestone: Milestone;
@@ -332,36 +334,52 @@ export function allocateSchedule(
   const permit = paid
     .filter((p) => p.type === 'PERMIT')
     .reduce((sum, p) => sum.add(paidPrincipal(p)), new Decimal(0));
-  const reductions = rows
-    .filter((row) => new Decimal(row.amount).lt(0))
-    .reduce((sum, row) => sum.minus(row.amount), new Decimal(0));
   const approvedCredits = payments.reduce((sum, p) => sum.add(decimalAmount(p.refundCreditAmount)), new Decimal(0));
   const advanceCredits = payments.filter(p => ['INSTALLATION_DEPOSIT', 'PERMIT'].includes(p.type))
     .reduce((sum, p) => sum.add(decimalAmount(p.refundCreditAmount)), new Decimal(0));
   let advanceReview = payments.filter(p => ['INSTALLATION_DEPOSIT', 'PERMIT'].includes(p.type) && p.refundReviewPending)
     .reduce((sum, p) => sum.add(decimalAmount(p.refundReviewBaseAmount)), new Decimal(0));
-  let credit = deposit.add(permit).add(reductions).add(advanceCredits);
-  // Una cuota adelantada puede ser mayor que su nuevo importe de materiales.
-  // Aplicar solo el excedente desde la primera cuota evita cobrarlo dos veces.
-  if (installationCanceled) {
-    for (const row of rows) {
-      const amount = new Decimal(row.amount);
-      if (amount.lt(0)) continue;
-      const covered = payments.filter(p => p.type === 'INSTALLMENT' && p.sequence === row.sequence)
-        .reduce((sum, p) => sum.add(paidPrincipal(p)).add(decimalAmount(p.refundCreditAmount)), new Decimal(0));
-      credit = credit.add(Decimal.max(0, covered.minus(amount)));
-    }
-  }
+  let credit = deposit.add(permit).add(advanceCredits);
   const ordered = [...rows].sort(
     (a, b) =>
       milestones.indexOf(a.milestone) - milestones.indexOf(b.milestone) ||
       a.sequence - b.sequence,
   );
-  const result = ordered.map((row) => {
+  const installments = ordered.map((row) => {
     const matching = payments.filter(p => p.type === 'INSTALLMENT' && p.sequence === row.sequence);
     const approvedCredit = matching.reduce((sum, p) => sum.add(decimalAmount(p.refundCreditAmount)), new Decimal(0));
     const originalAmount = new Decimal(row.amount);
     const amount = originalAmount.lt(0) ? originalAmount : Decimal.max(0, originalAmount.minus(approvedCredit));
+    const direct = matching.reduce((sum, p) => sum.add(paidPrincipal(p)), new Decimal(0));
+    return { row, matching, approvedCredit, originalAmount, amount, direct, reserved: new Decimal(0) };
+  });
+  // Reservar cada reducción para las cuotas de su etapa antes de
+  // distribuir anticipos. Solo el excedente por pagos previos queda disponible para otras etapas.
+  for (const adjustment of installments) {
+    if (adjustment.amount.gte(0)) {
+      if (installationCanceled) {
+        const covered = adjustment.direct.add(adjustment.approvedCredit);
+        credit = credit.add(Decimal.max(0, covered.minus(adjustment.originalAmount)));
+      }
+      continue;
+    }
+    let remaining = adjustment.amount.negated();
+    if (adjustment.row.creditByMilestone) {
+      for (const target of installments) {
+        if (remaining.isZero()) break;
+        if (target.row.milestone !== adjustment.row.milestone || target.row.kind === 'CITY_FEE' || target.amount.lte(0)) continue;
+        // Un aumento posterior a la orden no redistribuye un crédito ya aplicado.
+        if (target.row.sequence > adjustment.row.sequence && !target.row.creditByMilestone) continue;
+        const due = target.amount.minus(target.direct).minus(target.reserved);
+        if (due.lte(0)) continue;
+        const reserved = Decimal.min(remaining, due);
+        target.reserved = target.reserved.add(reserved);
+        remaining = remaining.minus(reserved);
+      }
+    }
+    credit = credit.add(remaining);
+  }
+  const result = installments.map(({ row, matching, approvedCredit, originalAmount, amount, direct, reserved }) => {
     if (amount.lt(0))
       return {
         ...row,
@@ -370,12 +388,10 @@ export function allocateSchedule(
         balance: '0.00',
         status: 'CREDIT' as const,
       };
-    const direct = paid
-      .filter((p) => p.type === 'INSTALLMENT' && p.sequence === row.sequence)
-      .reduce((sum, p) => sum.add(paidPrincipal(p)), new Decimal(0));
     if (!installationCanceled) credit = credit.add(Decimal.max(0, approvedCredit.minus(Decimal.max(0, originalAmount))));
-    const applied = Decimal.min(credit, Decimal.max(0, amount.minus(direct)));
-    credit = credit.minus(applied);
+    const advance = Decimal.min(credit, Decimal.max(0, amount.minus(direct).minus(reserved)));
+    credit = credit.minus(advance);
+    const applied = reserved.add(advance);
     if (!installationCanceled) credit = credit.add(Decimal.max(0, direct.minus(amount)));
     const balance = Decimal.max(0, amount.minus(direct).minus(applied));
     const directReview = matching.some(p => p.refundReviewPending && decimalAmount(p.refundReviewBaseAmount).gt(0));

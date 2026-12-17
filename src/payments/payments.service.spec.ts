@@ -368,7 +368,7 @@ describe('PaymentsService reconciliation', () => {
     };
   }
 
-  it('excludes canceled installations from automatic permit repairs', async () => {
+  it('limits automatic repairs to paid or revised contributions and excludes canceled installations from permit repairs', async () => {
     const payment = { findMany: jest.fn().mockResolvedValue([]) };
     const prisma = {
       payment,
@@ -377,7 +377,15 @@ describe('PaymentsService reconciliation', () => {
     };
     const service = new PaymentsService(prisma as never, config, {} as never, notifications as never);
     await service.reconcilePendingCheckoutSessions();
-    const repairs = payment.findMany.mock.calls.find(([query]) => query.where.status === PaymentStatus.PAID);
+    const repairs = payment.findMany.mock.calls.find(([query]) => query.where.OR?.some(item => item.type === PaymentType.PERMIT));
+    expect(repairs[0].where.AND.OR).toEqual(expect.arrayContaining([
+      { status: PaymentStatus.PAID },
+      expect.objectContaining({
+        type: PaymentType.INSTALLMENT, sequence: 1, netPaidBaseAmount: { gt: 0 }, refundReviewPending: false,
+        status: { in: [PaymentStatus.CANCELED, PaymentStatus.EXPIRED, PaymentStatus.FAILED] },
+        estimate: { status: { name: 'Active' }, materialRevisions: { some: { status: 'APPLIED' } } },
+      }),
+    ]));
     const permit = repairs[0].where.OR.find(item => item.type === PaymentType.PERMIT);
     expect(permit.installationJob.is).toMatchObject({
       status: { not: 'CANCELED' },

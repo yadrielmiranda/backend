@@ -1,5 +1,6 @@
 import { publicPaymentTitle, resolveNextPaymentRequest } from './legacy-payment-option';
-import { networkSnapshot, billingAccountId, billingEstimate } from '@/dealer-network/dealer-network';
+import { networkSnapshot, billingAccountId } from '@/dealer-network/dealer-network';
+import { ensureEstimateOrder, initialPaymentConfirmed, paymentEstimateInclude, reconcileRevisedOrder, type PaymentWithEstimate } from './estimate-order';
 import { estimateNewBusinessBlocked } from '@/dealer-network/network-access';
 import { assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
 import { CANCELED_ESTIMATE, assertNoEstimatePaymentHistory } from '@/estimates/estimate-lifecycle-policy';
@@ -17,9 +18,9 @@ import { allocateCustomPayment, installmentObligation, partialProcessingComponen
 import { ReviewRefundDto } from './dto/review-refund.dto';
 import Decimal from 'decimal.js';
 import { randomUUID } from 'node:crypto';
-import { hasRetainedInstallationDeposit, PENDING_ORDER_REVIEW, planSnapshot } from '@/payment-plans/payment-plan';
-import { getPaymentSchedule, refreshScheduledInstallation, scheduleInclude, synchronizeScheduleChanges } from '@/payment-plans/payment-schedule';
-import { calculateEstimateDiscount, estimateDiscountConfig } from '@/estimates/discounts/estimate-discount';
+import { hasRetainedInstallationDeposit, PENDING_ORDER_REVIEW } from '@/payment-plans/payment-plan';
+import { getPaymentSchedule, refreshScheduledInstallation, scheduleInclude } from '@/payment-plans/payment-schedule';
+import { estimateDiscountConfig } from '@/estimates/discounts/estimate-discount';
 import { checkoutPromotionExpiry, promotionExpired, promotionTerms } from '@/promotions/promotion-pricing';
 import { getAgreementPaymentRequirement, requireSignedAgreementForPayment } from '@/contracts/agreement-payment';
 import {
@@ -54,14 +55,9 @@ import type { AuthUser } from '@/auth/types/auth-user.type';
 import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
 import { isInstallationCanceled } from '@/installation/installation-flow-policy';
 import { INSTALLATION_DEPOSIT_TERMS } from '@/installation/installation-workflow.service';
-import {
-  calculateMaterialFinancials,
-  resolveMaterialSaleSubtotal,
-} from '@/orders/order-material-financials';
 import { NotificationsService } from '@/notifications/notifications.service';
 import { assertClientDeliveryDecision } from '@/deliveries/client-delivery-decision';
 import { assertCheckoutFulfillment, fulfillmentInclude, fulfillmentState, publicFulfillment } from '@/deliveries/estimate-fulfillment-policy';
-import { snapshotReferralReward } from '@/referrals/referral-terms';
 import { MaterialsSalesService } from '@/materials/materials-sales.service';
 import { orderStatusChangedMessage, orderStatusNotification } from '@/orders/order-status-notification';
 import { readInstallmentNoticeEligibility, type InstallmentNoticeEligibility } from './installment-notice-eligibility';
@@ -85,14 +81,6 @@ type AutomaticOrderStatusChange = {
 type PaymentSelection = { type: PaymentType; sequence: number };
 type SelectedPaymentContext = Awaited<ReturnType<InstallationWorkflowService['getPaymentContext']>> & { installmentBalance?: Decimal };
 const paymentSelectionKey = (item: { type: PaymentType; sequence?: number }) => `${item.type}:${item.sequence}`;
-
-const paymentEstimateInclude = {
-  order: true, status: true, installationJob: true, user: { include: { role: true } },
-  fulfillment: { select: { revision: true, choice: true } },
-} satisfies Prisma.EstimateInclude;
-type PaymentWithEstimate = Prisma.PaymentGetPayload<{
-  include: { estimate: { include: typeof paymentEstimateInclude } };
-}>;
 
 @Injectable()
 export class PaymentsService {
@@ -161,169 +149,7 @@ export class PaymentsService {
     payment: PaymentWithEstimate,
     approvedBy?: AuthUser,
   ): Promise<boolean> {
-    const estimate = payment.estimate;
-    if (payment.type === PaymentType.INSTALLMENT) {
-      const schedule = await getPaymentSchedule(tx, payment.idEst);
-      if (!schedule || schedule.initialSequence !== payment.sequence) return false;
-      const initial = schedule.rows.find(row => row.sequence === payment.sequence);
-      if (!initial || Number(initial.balance) > 0 || initial.status === 'REVIEW') return false;
-      // Una cancelación anterior a este ajuste pudo llegar a revisión sin otro checkout.
-      if (!estimate.order && schedule.installationCanceled && !planSnapshot(estimate.paymentPlanSnapshot)?.installationCanceled)
-        await synchronizeScheduleChanges(tx, payment.idEst);
-    }
-
-    if (estimate.order) {
-      if (estimate.order.paymentId !== payment.id) {
-        throw new Error(
-          `Order #${estimate.order.number} is linked to another payment.`,
-        );
-      }
-      if (estimate.status.name === 'Ordered') return false;
-      if (!['Active', PENDING_ORDER_REVIEW].includes(estimate.status.name)) {
-        throw new Error(
-          `Estimate #${estimate.number} has an order but cannot be reconciled from status ${estimate.status.name}.`,
-        );
-      }
-
-      const orderedStatus = await tx.estimateStatus.findUnique({
-        where: { name: 'Ordered' },
-      });
-      if (!orderedStatus) {
-        throw new Error('Estimate status "Ordered" not seeded.');
-      }
-      await tx.estimate.update({
-        where: { id: estimate.id },
-        data: { statusId: orderedStatus.id },
-      });
-      return true;
-    }
-
-    if (estimate.installationJob && estimate.installationJob.status !== InstallationJobStatus.CANCELED && !approvedBy) {
-      if (estimate.status.name === PENDING_ORDER_REVIEW) return false;
-      if (estimate.status.name !== 'Active') throw new ConflictException('This paid estimate requires administrative review.');
-      const reviewStatus = await tx.estimateStatus.upsert({
-        where: { name: PENDING_ORDER_REVIEW }, update: {}, create: { name: PENDING_ORDER_REVIEW },
-      });
-      await tx.estimate.update({ where: { id: estimate.id }, data: { statusId: reviewStatus.id } });
-      estimate.status = reviewStatus;
-      await tx.eventLog.create({ data: {
-        action: 'UPDATE', entityType: 'Estimate', entityId: estimate.id,
-        userId: payment.recordedById ?? estimate.idUser,
-        message: 'First order payment confirmed. Pending order review; no order has been created.',
-      } });
-      await this.notifications.createAndSend({
-        recipientId: estimate.idUser, actorId: payment.recordedById ?? estimate.idUser, notifyActor: true,
-        message: `Payment confirmed for Estimate #${estimate.number}. Pending order review.`,
-        actionUrl: `/estimates/${estimate.id}/edit`, actionLabel: 'View estimate',
-        dedupeKey: `estimate:${estimate.id}:order-review:owner`,
-      }, tx);
-      return true;
-    }
-    // Una revisión pendiente solo puede finalizar desde la acción administrativa.
-    if (estimate.status.name === PENDING_ORDER_REVIEW && !approvedBy) return false;
-    if (!['Active', 'Ordered', PENDING_ORDER_REVIEW].includes(estimate.status.name)) {
-      throw new Error(
-        `Estimate #${estimate.number} cannot create its paid material order from status ${estimate.status.name}.`,
-      );
-    }
-
-    const [pendingStatus, orderedStatus] = await Promise.all([
-      tx.orderStatus.findUnique({ where: { name: 'Pending' } }),
-      tx.estimateStatus.findUnique({ where: { name: 'Ordered' } }),
-    ]);
-    if (!pendingStatus) throw new Error('Order status "Pending" not seeded.');
-    if (!orderedStatus)
-      throw new Error('Estimate status "Ordered" not seeded.');
-
-    const billing = billingEstimate(estimate);
-    const manualDiscount = calculateEstimateDiscount(estimate);
-    const saleSubtotal = manualDiscount
-      ? new Prisma.Decimal(manualDiscount.material.subtotal)
-      : resolveMaterialSaleSubtotal({
-      dealerMode: billing.dealerModeSnapshot,
-      priceT: billing.priceT.toString(),
-      customerPriceT: billing.customerPriceT.toString(),
-    });
-    const materialFinancials = calculateMaterialFinancials({
-      saleSubtotal,
-      factoryRate: estimate.rateT.toString(),
-    });
-
-    // Reserva un número único dentro de la misma transacción que crea la orden.
-    const sequence = await tx.orderSequence.create({ data: {} });
-
-    const selection = estimate.fulfillment?.choice === 'INSTALLATION' &&
-      (!estimate.installationJob || estimate.installationJob.status === InstallationJobStatus.CANCELED)
-      ? null : estimate.fulfillment;
-    const order = await tx.order.create({
-      data: {
-        number: `ORD-${1000 + sequence.id}`,
-        units: estimate.units,
-        amount: payment.type === PaymentType.INSTALLMENT
-          ? new Prisma.Decimal(paidPrincipal(payment).toFixed(2))
-          : payment.baseAmount,
-        price: new Prisma.Decimal(saleSubtotal.toFixed(2)),
-        saleSubtotal: new Prisma.Decimal(saleSubtotal.toFixed(2)),
-        rate: estimate.rateT,
-        netProfit: new Prisma.Decimal(
-          materialFinancials.totalProfit.toFixed(2),
-        ),
-        dealerModeSnapshot: estimate.dealerModeSnapshot,
-        poNumber: null,
-        rateReal: null,
-        netProfitReal: null,
-        idEst: estimate.id,
-        statusId: pendingStatus.id,
-        userId: estimate.idUser,
-        paymentId: payment.id,
-        ...(selection ? {
-          // orderId is unique. Prisma only accepts the null guard as a non-unique filter.
-          estimateFulfillment: { connect: { estimateId: estimate.id, revision: selection.revision, AND: [{ orderId: null }] } },
-        } : {}),
-      },
-      include: { status: true },
-    });
-
-    if (estimate.user.role.name === 'client') {
-      await snapshotReferralReward(tx, order.id, estimate.idUser);
-    }
-
-    await tx.estimate.update({
-      where: { id: estimate.id },
-      data: { statusId: orderedStatus.id },
-    });
-
-    // A deposit may already have a receipt awaiting administrative order approval.
-    await reconcileCompanyProfit(tx, estimate.id);
-    await tx.eventLog.create({
-      data: {
-        action: 'CREATE',
-        entityType: 'Order',
-        entityId: order.id,
-        userId: approvedBy?.id ?? estimate.idUser,
-        message: approvedBy ? `Order #${order.number} created after administrative review of the paid estimate.` : `Order #${order.number} created from paid material checkout.`,
-      },
-    });
-    // La orden creada sí se avisa al dueño, aunque él haya iniciado el pago.
-    await this.notifications.createAndSend(
-      {
-        recipientId: estimate.idUser,
-        actorId: approvedBy?.id ?? payment.recordedById ?? estimate.idUser,
-        notifyActor: true,
-        message: `Your order #${order.number} has been created from Estimate #${estimate.number}.`,
-        actionUrl: `/orders/${order.id}`,
-        actionLabel: 'Open order',
-        dedupeKey: `order:${order.id}:created:owner`,
-      },
-      tx,
-    );
-    await this.notifications.createAndSendToRoles(['admin'], {
-      message: `Order #${order.number} has been created from Estimate #${estimate.number}.`,
-      actionUrl: `/orders/${order.id}`,
-      actionLabel: 'Open order',
-      dedupeKey: `order:${order.id}:created:admin`,
-    }, { db: tx });
-    return true;
+    return ensureEstimateOrder(tx, this.notifications, payment, approvedBy);
   }
 
   async approveOrder(estimateId: number, actor: AuthUser) {
@@ -341,7 +167,7 @@ export class PaymentsService {
       if (job && job.quotes[0]?.status !== 'APPROVED') throw new ConflictException('Approve the installation quote before creating the order.');
       const schedule = await getPaymentSchedule(tx, estimateId);
       if (schedule?.orderReviewBlockedReason) throw new ConflictException(schedule.orderReviewBlockedReason);
-      const firstPayment = estimate.payments.find(p => (schedule ? !p.refundReviewPending && (p.paidAt != null || p.status === PaymentStatus.PAID) : paymentIsCovered(p)) &&
+      const firstPayment = estimate.payments.find(p => (schedule ? initialPaymentConfirmed(p) : paymentIsCovered(p)) &&
         (schedule ? p.type === PaymentType.INSTALLMENT && p.sequence === schedule.initialSequence : p.type === PaymentType.MATERIAL));
       if (!firstPayment) throw new ConflictException('The first order payment must be confirmed before approval.');
       const payment = await tx.payment.findUniqueOrThrow({ where: { id: firstPayment.id }, include: {
@@ -604,7 +430,8 @@ export class PaymentsService {
       copy.adminNextStep = order ? 'View order' : payment.installationJobId ? 'View permit' : 'View estimate';
     }
     const pendingReview = !order && (schedule?.orderReviewPending || payment.estimate.status.name === PENDING_ORDER_REVIEW) &&
-      (payment.type === PaymentType.MATERIAL || (payment.type === PaymentType.INSTALLMENT && payment.sequence === 1));
+      (payment.type === PaymentType.MATERIAL || (payment.type === PaymentType.INSTALLMENT &&
+        schedule?.rows.some(row => row.sequence === payment.sequence && row.milestone === 'ORDER' && row.kind !== 'CITY_FEE')));
     const actionUrl = pendingReview ? `/estimates/${payment.idEst}/edit` : order
       ? `/orders/${order.id}`
       : payment.installationJobId
@@ -759,8 +586,18 @@ export class PaymentsService {
   private async reconcilePaidPaymentEffects(): Promise<void> {
     const candidates = await this.prisma.payment.findMany({
       where: {
-        status: PaymentStatus.PAID,
         estimate: { status: { name: { not: PENDING_ORDER_REVIEW } } },
+        // Un reintento cerrado no elimina el abono confirmado en esa misma
+        // cuota. Solo se recupera al existir una revisión de material aplicada.
+        AND: { OR: [
+          { status: PaymentStatus.PAID },
+          {
+            type: PaymentType.INSTALLMENT, sequence: 1,
+            status: { in: [PaymentStatus.CANCELED, PaymentStatus.EXPIRED, PaymentStatus.FAILED] },
+            netPaidBaseAmount: { gt: 0 }, refundReviewPending: false,
+            estimate: { status: { name: 'Active' }, materialRevisions: { some: { status: 'APPLIED' } } },
+          },
+        ] },
         OR: [
           { type: PaymentType.INSTALLMENT, sequence: 1, estimate: { order: null } },
           {
@@ -845,9 +682,14 @@ export class PaymentsService {
               estimate: { include: paymentEstimateInclude },
             },
           });
-          if (!payment || !paymentIsCovered(payment)) return false;
-
-          const changed = await this.repairPaidPaymentEffects(tx, payment);
+          if (!payment) return false;
+          // Una revisión aprobada puede saldar el importe exigible sin modificar
+          // la obligación histórica del recibo. No repetir efectos del cobro.
+          const changed = payment.status === PaymentStatus.PAID && paymentIsCovered(payment)
+            ? await this.repairPaidPaymentEffects(tx, payment)
+            : payment.type === PaymentType.INSTALLMENT && payment.sequence === 1 &&
+              payment.status !== PaymentStatus.PENDING && paidPrincipal(payment).gt(0) &&
+              await reconcileRevisedOrder(tx, this.notifications, payment.idEst, payment);
           if (changed) {
             await tx.eventLog.create({
               data: {
@@ -2226,12 +2068,18 @@ export class PaymentsService {
         });
 
       }
+      const hadOrder = Boolean(contexts[0].estimate.order);
       const collection = await this.applyCollectedPaymentEffects(tx, params.estimateId, paymentIds, before);
       if (collectionSource) await this.notifyPaymentCollection(tx, collection, collectionSource);
-      return tx.payment.findUniqueOrThrow({
+      const recorded = await tx.payment.findUniqueOrThrow({
         where: { id: paymentIds[0] },
         include: { order: true },
       });
+      // El último ajuste puede crear la orden aunque no sea el pago vinculado.
+      if (!hadOrder && !recorded.order && recorded.type === PaymentType.INSTALLMENT && recorded.sequence !== 1) {
+        return { ...recorded, order: await tx.order.findUnique({ where: { idEst: params.estimateId } }) };
+      }
+      return recorded;
     });
   }
 
