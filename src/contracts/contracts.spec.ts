@@ -1184,6 +1184,83 @@ describe('Agreement acceptance, access and history', () => {
     return e;
   }
 
+  describe('Agreement signatures after the original estimate deadline', () => {
+    const deadline = new Date('2026-10-13T12:00:00Z');
+    const deposit = {
+      type: 'INSTALLATION_DEPOSIT', installationJobId: 5, status: 'PAID',
+      baseAmount: '250.00', paidAt: new Date('2026-09-15T12:00:00Z'),
+    };
+    beforeEach(() => {
+      f.state().estimate[0].expiresAt = new Date(deadline);
+      jest.useFakeTimers({ now: new Date('2026-10-12T12:00:00Z') });
+    });
+    afterEach(() => { jest.useRealTimers(); });
+    const passDeadline = () => jest.setSystemTime(new Date('2026-10-14T12:00:00Z'));
+
+    it.each(['detailed', 'total'] as const)(
+      'allows an outstanding %s signature and a new agreement after remeasurement with a paid deposit',
+      async mode => {
+        const e = installation();
+        e.installationJob.status = 'MEASUREMENT_SCHEDULED';
+        e.installationJob.permit = null;
+        e.payments = [{ ...deposit }];
+        const link = mode === 'total' ? e.publicTotalToken : e.publicToken;
+        const first = await ready(mode);
+        passDeadline();
+        await service.sign(link, first.id, input(first), {});
+        const original = await service.publicDocument(link, first.id, 'signed');
+        expect((await ready(mode)).id).toBe(first.id);
+
+        await withAgreementTransaction(f.db, 1, async () => {
+          e.pieces[0].width = 50;
+        });
+        expect((await service.publicInfo(link, first.id)).current.state).toBe('REQUIRES_NEW_SIGNATURE');
+        expect((await getAgreementPaymentRequirement(f.db, 1, link)).satisfied).toBe(false);
+        const revised = await ready(mode);
+        expect(revised.id).not.toBe(first.id);
+        await expect(service.sign(link, first.id, input(first), {})).rejects.toThrow('changed');
+        await service.sign(link, revised.id, input(revised), {});
+        expect((await getAgreementPaymentRequirement(f.db, 1, link)).satisfied).toBe(true);
+        expect(await service.publicDocument(link, first.id, 'signed')).toEqual(original);
+        expect(f.state().estimate[0].expiresAt).toEqual(deadline);
+      },
+    );
+
+    it.each([
+      { type: 'MATERIAL', status: 'PAID', baseAmount: '100' },
+      { type: 'INSTALLMENT', status: 'PENDING', sequence: 1, netPaidBaseAmount: '100', stripeSessionId: 'retry' },
+    ])('recognizes a prior $type contribution when preparing and signing', async payment => {
+      f.state().estimate[0].payments = [payment];
+      passDeadline();
+      const agreement = await ready();
+      const signed = await service.sign(token, agreement.id, input(agreement), {});
+      expect(signed.current.state).toBe('SIGNED');
+    });
+
+    it.each([
+      { name: 'no payment', payments: [] },
+      { name: 'an open checkout', payments: [{ type: 'INSTALLMENT', status: 'PENDING', baseAmount: '100', stripeSessionId: 'open' }] },
+      { name: 'a retained deposit', payments: [deposit], canceled: true },
+      { name: 'a deposit for another job', payments: [{ ...deposit, installationJobId: 6 }] },
+      { name: 'an incomplete deposit', payments: [{ ...deposit, originalBaseAmount: '250', netPaidBaseAmount: '100' }] },
+      { name: 'a deposit and an expired unlocked promotion', payments: [deposit], promotionExpiresAt: deadline },
+      { name: 'a fully refunded installment', payments: [{ type: 'INSTALLMENT', status: 'REFUNDED', netPaidBaseAmount: '0', refundedAmount: '100' }] },
+      { name: 'a payment under refund review', payments: [{ type: 'MATERIAL', status: 'PAID', baseAmount: '100', refundReviewPending: true }] },
+      { name: 'an unrelated charge', payments: [{ type: 'EXTRA', status: 'PAID', baseAmount: '250' }] },
+      { name: 'a zero confirmation', payments: [{ type: 'INSTALLMENT', status: 'PAID', baseAmount: '0' }] },
+    ])('blocks preparation and signature with only $name', async ({ payments, canceled, promotionExpiresAt }) => {
+      const e = installation();
+      if (canceled) e.installationJob.status = 'CANCELED';
+      e.promotionExpiresAt = promotionExpiresAt;
+      e.payments = payments;
+      const agreement = await ready();
+      passDeadline();
+      await expect(ready()).rejects.toThrow('This estimate has expired');
+      await expect(service.sign(token, agreement.id, input(agreement), {})).rejects.toThrow('This estimate has expired');
+      expect(pdf.receipt).not.toHaveBeenCalled();
+    });
+  });
+
   it.each(['detailed', 'total'] as const)(
     'creates a %s City Fee change order against the last signed charges',
     async (mode) => {

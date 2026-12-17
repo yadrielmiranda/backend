@@ -17,6 +17,9 @@ import {
 import { Prisma } from '@prisma/client';
 import { MaterialRevisionsService } from '@/estimates/material-revisions/material-revisions.service';
 import { CANCELED_ESTIMATE } from '@/estimates/estimate-lifecycle-policy';
+import { hasRetainedInstallationDeposit } from '@/payment-plans/payment-plan';
+import { paidPrincipal, paymentIsCovered } from '@/payments/payment-accounting';
+import { promotionExpired } from '@/promotions/promotion-pricing';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '@/prisma/prisma.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
@@ -24,6 +27,7 @@ import { assertCompleteEstimateCustomer } from '@/estimates/estimate-customer-de
 import {
   AgreementPricingMode,
   agreementComparison,
+  type agreementEstimateInclude,
   agreementMatches,
   buildChangeOrder,
   canonicalJson,
@@ -69,6 +73,27 @@ const json = (value: unknown) =>
   JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 const staleMessage =
   'This estimate changed. Ask the dealer for the updated agreement and review it before signing.';
+
+type AgreementEstimate = Prisma.EstimateGetPayload<{
+  include: typeof agreementEstimateInclude;
+}>;
+
+function hasConfirmedProjectPayment(estimate: AgreementEstimate) {
+  const job = estimate.installationJob;
+  return estimate.payments.some((payment) => {
+    if (payment.refundReviewPending || !paidPrincipal(payment).gt(0)) return false;
+    // A new checkout can leave a partially paid installment in PENDING.
+    if (payment.type === 'MATERIAL' || payment.type === 'INSTALLMENT') return true;
+    return (
+      payment.type === 'INSTALLATION_DEPOSIT' &&
+      job != null &&
+      job.status !== 'CANCELED' &&
+      payment.installationJobId === job.id &&
+      !hasRetainedInstallationDeposit(estimate) &&
+      paymentIsCovered(payment)
+    );
+  });
+}
 
 @Injectable()
 export class ContractsService {
@@ -151,7 +176,7 @@ export class ContractsService {
   }
 
   private assertSignable(
-    estimate: any,
+    estimate: AgreementEstimate,
     token?: string,
     mode?: AgreementPricingMode,
   ) {
@@ -174,7 +199,8 @@ export class ContractsService {
       estimate.expiresAt &&
       new Date(estimate.expiresAt) <= new Date() &&
       !estimate.promotionLockedAt &&
-      !(estimate.manualDiscount as any)?.lockedAt
+      !(estimate.manualDiscount as any)?.lockedAt &&
+      (promotionExpired(estimate) || !hasConfirmedProjectPayment(estimate))
     )
       throw new BadRequestException(
         'This estimate has expired. Ask the dealer to update it.',
