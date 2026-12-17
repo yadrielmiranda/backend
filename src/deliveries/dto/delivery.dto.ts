@@ -84,4 +84,8 @@ export class CreateDeliveryDto {
 export class ScheduleDeliveryDto {
   @IsDateString()
   scheduledFor: string;
+
+  @ValidateIf((_, value) => value !== undefined)
+  @IsDateString({ strict: true })
+  expectedUpdatedAt?: string;
 }

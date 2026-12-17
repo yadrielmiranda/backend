@@ -572,15 +572,15 @@ describe('Installment payment workflow', () => {
       orderId: 22,
       type: 'STANDARD',
       status: 'READY_TO_SCHEDULE',
+      updatedAt: new Date(),
       payment: { status: 'PAID' },
     };
     f.tx.orderDelivery = {
-      findUnique: jest.fn(async () => delivery),
-      update: jest.fn(async () => ({
-        ...delivery,
-        status: 'SCHEDULED',
-        updatedAt: new Date(),
-      })),
+      findUnique: jest.fn(async () => ({ ...delivery })),
+      updateMany: jest.fn(async ({ data }) => {
+        Object.assign(delivery, data);
+        return { count: 1 };
+      }),
     };
     const deliveries = new DeliveriesService(
       f.tx,
@@ -597,10 +597,11 @@ describe('Installment payment workflow', () => {
     await expect(deliveries.scheduleDelivery(5, when, admin)).rejects.toThrow(
       'release',
     );
-    expect(f.tx.orderDelivery.update).not.toHaveBeenCalled();
+    expect(f.tx.orderDelivery.updateMany).not.toHaveBeenCalled();
     await f.manual(2);
     await deliveries.scheduleDelivery(5, when, admin);
-    expect(f.tx.orderDelivery.update).toHaveBeenCalledTimes(1);
+    expect(f.tx.orderDelivery.updateMany).toHaveBeenCalledTimes(1);
+    expect(delivery.status).toBe('SCHEDULED');
   });
   it.each([RegisterUserDto, UpdateProfileDto])(
     'prevents assigning a payment plan through public registration or self-service profile',
@@ -1424,6 +1425,11 @@ describe('Selectable due installments', () => {
           return row ? { ...row, order: f.estimate.order, payment: f.estimate.payments.find(p => p.deliveryId === row.id || p.extraChargeId === row.id) } : null;
         }),
         update: jest.fn(async ({ where, data }) => Object.assign(rows.find(r => r.id === where.id), data, { updatedAt: new Date() })),
+        updateMany: jest.fn(async ({ where, data }) => {
+          const matches = rows.filter(row => row.id === where.id && row.status === where.status);
+          matches.forEach(row => Object.assign(row, data));
+          return { count: matches.length };
+        }),
       });
       f.tx.orderDelivery = store([delivery, delivery2]);
       f.tx.orderExtraCharge = store([extra]);

@@ -105,6 +105,9 @@ const hasActivePrimaryDelivery = (order: DeliveryOrder) =>
 const selectionChanged = (action: 'delivery' | 'pickup') =>
   new ConflictException(`The order delivery selection changed. Refresh the order and review ${action} again.`);
 
+const deliveryChanged = () =>
+  new ConflictException('This delivery changed. Refresh the order and try again.');
+
 const deliveryLabel = (type: DeliveryType) => {
   if (type === DeliveryType.INSTALLATION_OVERRIDE) {
     return 'Delivery with installation';
@@ -237,8 +240,11 @@ export class DeliveriesService {
     }
   }
 
-  private async assertInstallationPaid(order: DeliveryOrder) {
-    if (await assertScheduleMilestone(this.prisma, order.idEst, 'RELEASE')) return;
+  private async assertInstallationPaid(
+    tx: Prisma.TransactionClient,
+    order: Pick<DeliveryOrder, 'idEst' | 'estimate'>,
+  ) {
+    if (await assertScheduleMilestone(tx, order.idEst, 'RELEASE')) return;
     const installation = order.estimate.installationJob;
     if (
       !installation ||
@@ -801,141 +807,162 @@ export class DeliveriesService {
     dto: ScheduleDeliveryDto,
     actor: AuthUser,
   ) {
-    const delivery = await this.prisma.orderDelivery.findUnique({
-      where: { id: deliveryId },
-      include: { order: true, payment: true },
-    });
-    if (!delivery) throw new NotFoundException('Delivery not found.');
-    if (delivery.type === DeliveryType.INSTALLATION_OVERRIDE) {
-      throw new BadRequestException(
-        'This delivery uses the accepted installation appointment and is not scheduled separately.',
-      );
-    }
-    if (
-      (delivery.status !== DeliveryStatus.READY_TO_SCHEDULE &&
-        delivery.status !== DeliveryStatus.SCHEDULED) ||
-      !paymentIsCovered(delivery.payment)
-    ) {
-      throw new BadRequestException(
-        'Delivery must be paid before it can be scheduled.',
-      );
-    }
-    const scheduledFor = new Date(dto.scheduledFor);
-    if (scheduledFor.getTime() < Date.now() - 5 * 60 * 1000) {
-      throw new BadRequestException('Delivery date cannot be in the past.');
-    }
-
-    const updated = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${delivery.order.idEst} FOR UPDATE`;
-      await assertScheduleMilestone(tx, delivery.order.idEst, 'RELEASE');
-      const currentPayment = await tx.payment.findUnique({ where: { deliveryId } });
-      if (!paymentIsCovered(currentPayment)) throw new BadRequestException('Delivery payment must be covered before scheduling.');
-      return tx.orderDelivery.update({
-        where: { id: deliveryId },
-        data: { status: DeliveryStatus.SCHEDULED, scheduledFor },
-        include: deliveryInclude,
-      });
-    });
-    await this.logs.log({
-      action: 'UPDATE',
-      entityType: 'OrderDelivery',
-      entityId: deliveryId,
-      userId: actor.id,
-      message: `Delivery #${delivery.sequence} scheduled for Order #${delivery.order.number}.`,
-      before: { status: delivery.status, scheduledFor: delivery.scheduledFor },
-      after: { status: updated.status, scheduledFor: updated.scheduledFor },
-    });
-    await this.notifications.createAndSend({
-      recipientId: delivery.order.userId,
-      actorId: actor.id,
-      message: `${deliveryLabel(delivery.type)} for Order #${delivery.order.number} was scheduled.`,
-      actionUrl: `/orders/${delivery.orderId}`,
-      actionLabel: 'View schedule',
-      dedupeKey: `order:${delivery.orderId}:delivery:${delivery.id}:scheduled:${updated.updatedAt.toISOString()}`,
-    });
-    return updated;
+    return this.updateDelivery(deliveryId, actor, { action: 'schedule', dto });
   }
 
   async completeDelivery(deliveryId: number, actor: AuthUser) {
-    const delivery = await this.prisma.orderDelivery.findUnique({
+    return this.updateDelivery(deliveryId, actor, { action: 'complete' });
+  }
+
+  private async updateDelivery(
+    deliveryId: number,
+    actor: AuthUser,
+    change: { action: 'schedule'; dto: ScheduleDeliveryDto } | { action: 'complete' },
+  ) {
+    const initial = await this.prisma.orderDelivery.findUnique({
       where: { id: deliveryId },
-      include: {
-        payment: true,
-        order: { include: orderForDeliveryInclude },
+      select: {
+        orderId: true,
+        order: { select: { idEst: true } },
+        type: true,
+        status: true,
+        scheduledFor: true,
+        updatedAt: true,
       },
     });
-    if (!delivery) throw new NotFoundException('Delivery not found.');
-    if (delivery.type === DeliveryType.INSTALLATION_OVERRIDE) {
-      throw new BadRequestException(
-        'Delivery with installation is completed automatically when installation starts.',
-      );
-    }
-    if (
-      (delivery.status !== DeliveryStatus.READY_TO_SCHEDULE &&
-        delivery.status !== DeliveryStatus.SCHEDULED) ||
-      !paymentIsCovered(delivery.payment)
-    ) {
-      throw new BadRequestException(
-        'Only a paid delivery can be marked completed.',
-      );
-    }
+    if (!initial) throw new NotFoundException('Delivery not found.');
 
-    const order = delivery.order;
-    const shouldFulfillOrder =
-      ['Preparing for pickup', 'Ready to pick up'].includes(order.status.name) &&
-      order.fulfillmentMethod === OrderFulfillmentMethod.COMPANY_DELIVERY;
-    if (shouldFulfillOrder) await this.assertInstallationPaid(order);
-    const deliveredStatus = shouldFulfillOrder
-      ? await this.prisma.orderStatus.findUnique({
-          where: { name: 'Delivered' },
-        })
-      : null;
-    if (shouldFulfillOrder && !deliveredStatus) {
-      throw new Error('Order status "Delivered" is not seeded.');
-    }
-
-    const completedAt = new Date();
-    const updated = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${order.idEst} FOR UPDATE`;
-      if (!paymentIsCovered(await tx.payment.findUnique({ where: { deliveryId } }))) {
-        throw new BadRequestException('Delivery payment must be covered before completion.');
-      }
-      if (shouldFulfillOrder) await assertScheduleMilestone(tx, order.idEst, 'RELEASE');
-      const completed = await tx.orderDelivery.update({
+    return this.prisma.$transaction(async (tx) => {
+      // Use the same lock order as checkout and pickup before reading the live delivery.
+      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${initial.order.idEst} FOR UPDATE`;
+      await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${initial.orderId} FOR UPDATE`;
+      const delivery = await tx.orderDelivery.findUnique({
         where: { id: deliveryId },
-        data: { status: DeliveryStatus.COMPLETED, completedAt },
-        include: deliveryInclude,
+        include: {
+          payment: true,
+          order: {
+            include: {
+              status: true,
+              estimate: change.action === 'complete' && orderForDeliveryInclude.estimate,
+            },
+          },
+        },
       });
-      if (shouldFulfillOrder) {
+      if (!delivery || delivery.orderId !== initial.orderId ||
+          delivery.order.idEst !== initial.order.idEst || delivery.type !== initial.type) {
+        throw deliveryChanged();
+      }
+      const { order, type, status } = delivery;
+      const scheduling = change.action === 'schedule';
+      if (type === DeliveryType.INSTALLATION_OVERRIDE) {
+        throw new BadRequestException(scheduling
+          ? 'This delivery uses the accepted installation appointment and is not scheduled separately.'
+          : 'Delivery with installation is completed automatically when installation starts.');
+      }
+      if (status === DeliveryStatus.COMPLETED || delivery.completedAt) {
+        throw new ConflictException('This delivery has already been completed.');
+      }
+      if (status === DeliveryStatus.CANCELED || delivery.canceledAt) {
+        throw new ConflictException('This delivery has been canceled.');
+      }
+      if ((status !== DeliveryStatus.READY_TO_SCHEDULE && status !== DeliveryStatus.SCHEDULED) ||
+          !paymentIsCovered(delivery.payment)) {
+        throw new BadRequestException(scheduling
+          ? 'Delivery must be paid before it can be scheduled.'
+          : 'Only a paid delivery can be marked completed.');
+      }
+
+      let scheduledFor: Date | undefined;
+      let deliveredStatusId: number | undefined;
+      if (scheduling) {
+        // A valid completion may follow a reschedule. Only competing date edits conflict.
+        const { expectedUpdatedAt } = change.dto;
+        if (status !== initial.status ||
+            delivery.scheduledFor?.getTime() !== initial.scheduledFor?.getTime() ||
+            delivery.updatedAt.getTime() !== initial.updatedAt.getTime() ||
+            (expectedUpdatedAt !== undefined && Date.parse(expectedUpdatedAt) !== delivery.updatedAt.getTime())) {
+          throw deliveryChanged();
+        }
+        scheduledFor = new Date(change.dto.scheduledFor);
+        if (scheduledFor.getTime() < Date.now() - 5 * 60 * 1000) {
+          throw new BadRequestException('Delivery date cannot be in the past.');
+        }
+        await assertScheduleMilestone(tx, order.idEst, 'RELEASE');
+      } else if (
+        ['Preparing for pickup', 'Ready to pick up'].includes(order.status.name) &&
+        order.fulfillmentMethod === OrderFulfillmentMethod.COMPANY_DELIVERY
+      ) {
+        await this.assertInstallationPaid(tx, order);
+        const delivered = await tx.orderStatus.findUnique({ where: { name: 'Delivered' } });
+        if (!delivered) throw new Error('Order status "Delivered" is not seeded.');
+        deliveredStatusId = delivered.id;
+      }
+
+      const now = new Date();
+      const saved = await tx.orderDelivery.updateMany({
+        where: {
+          id: deliveryId,
+          orderId: delivery.orderId,
+          type,
+          status,
+          scheduledFor: delivery.scheduledFor,
+          completedAt: null,
+          canceledAt: null,
+          updatedAt: delivery.updatedAt,
+        },
+        data: scheduling
+          ? {
+              status: DeliveryStatus.SCHEDULED,
+              scheduledFor,
+              // Always advance the version used by the form and notification key.
+              updatedAt: new Date(Math.max(now.getTime(), delivery.updatedAt.getTime() + 1)),
+            }
+          : { status: DeliveryStatus.COMPLETED, completedAt: now },
+      });
+      if (saved.count !== 1) throw deliveryChanged();
+      if (deliveredStatusId !== undefined) {
         await tx.order.update({
           where: { id: order.id },
           data: {
-            statusId: deliveredStatus!.id,
-            updateStatus: completedAt,
+            statusId: deliveredStatusId,
+            updateStatus: now,
             fulfillmentMethod: OrderFulfillmentMethod.COMPANY_DELIVERY,
           },
         });
       }
-      return completed;
-    });
+      const updated = await tx.orderDelivery.findUnique({
+        where: { id: deliveryId },
+        include: deliveryInclude,
+      });
+      if (!updated) throw deliveryChanged();
 
-    await this.logs.log({
-      action: 'UPDATE',
-      entityType: 'OrderDelivery',
-      entityId: deliveryId,
-      userId: actor.id,
-      message: `${deliveryLabel(delivery.type)} #${delivery.sequence} completed for Order #${order.number}.`,
-      before: { status: delivery.status },
-      after: { status: updated.status, completedAt },
+      const label = deliveryLabel(type);
+      await this.logs.log({
+        action: 'UPDATE',
+        entityType: 'OrderDelivery',
+        entityId: deliveryId,
+        userId: actor.id,
+        message: scheduling
+          ? `Delivery #${delivery.sequence} scheduled for Order #${order.number}.`
+          : `${label} #${delivery.sequence} completed for Order #${order.number}.`,
+        before: scheduling ? { status, scheduledFor: delivery.scheduledFor } : { status },
+        after: scheduling
+          ? { status: updated.status, scheduledFor: updated.scheduledFor }
+          : { status: updated.status, completedAt: updated.completedAt },
+      }, tx);
+      await this.notifications.createAndSend({
+        recipientId: order.userId,
+        actorId: actor.id,
+        message: scheduling
+          ? `${label} for Order #${order.number} was scheduled.`
+          : `${label} was completed for Order #${order.number}.`,
+        actionUrl: `/orders/${order.id}`,
+        actionLabel: scheduling ? 'View schedule' : 'Open order',
+        dedupeKey: scheduling
+          ? `order:${order.id}:delivery:${deliveryId}:scheduled:${updated.updatedAt.toISOString()}`
+          : `order:${order.id}:delivery:${deliveryId}:completed:owner`,
+      }, tx);
+      return updated;
     });
-    await this.notifications.createAndSend({
-      recipientId: order.userId,
-      actorId: actor.id,
-      message: `${deliveryLabel(delivery.type)} was completed for Order #${order.number}.`,
-      actionUrl: `/orders/${order.id}`,
-      actionLabel: 'Open order',
-      dedupeKey: `order:${order.id}:delivery:${delivery.id}:completed:owner`,
-    });
-    return updated;
   }
 }
