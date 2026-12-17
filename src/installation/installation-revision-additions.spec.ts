@@ -1,5 +1,7 @@
 import { strict as assert } from 'node:assert';
+import { ValidationPipe } from '@nestjs/common';
 import Decimal from 'decimal.js';
+import { ProposeInstallationMeasurementPieceDto } from './dto/installation-workflow.dto';
 import { InstallationWorkflowService } from './installation-workflow.service';
 import { InstallationWorkflowController } from './installation-workflow.controller';
 import { defaultPlan } from '@/payment-plans/payment-plan';
@@ -63,7 +65,9 @@ function fixture() {
     if (!row) return false;
     if (value && typeof value === 'object' && !Array.isArray(value)) {
       if ('in' in value) return value.in.includes(row[key]);
+      if (Array.isArray(value.not)) return JSON.stringify(row[key]) !== JSON.stringify(value.not);
       if ('not' in value) return row[key] !== value.not;
+      if (key === 'appliedAt' && 'gte' in value) return new Date(row[key]) >= new Date(value.gte);
       if ('lt' in value) return row[key] < value.lt;
       if ('gt' in value) return row[key] > value.gt;
       return matches(row[key], value);
@@ -88,10 +92,18 @@ function fixture() {
     payments: state.payments, appointments: state.appointments, permit: state.job.permit ?? null });
   const collection = (key: string, present: (row: any) => any = (row) => row) => ({
     findMany: async ({ where } = {} as any) => state[key].filter((row: any) => matches(row, where)).map(present),
-    findFirst: async ({ where, orderBy } = {} as any) => {
+    findFirst: async ({ where, orderBy, include } = {} as any) => {
       const rows = state[key].filter((row: any) => matches(row, where));
       if (orderBy?.version === 'desc') rows.sort((a: any, b: any) => b.version - a.version);
-      return present(rows[0]) ?? null;
+      const result = present(rows[0]) ?? null;
+      if (key === 'quotes' && result) {
+        // A copied line gets new IDs from its new quote, never from the source.
+        const select = include?.lines?.select;
+        if (select) result.lines = result.lines.map((line: any) =>
+          Object.fromEntries(Object.entries(line).filter(([field]) => select[field])));
+        if (include?.revision) result.revision = revision(state.revisions.find((r: any) => r.quoteId === result.id)) ?? null;
+      }
+      return result;
     },
     findUnique: async ({ where }: any) => present(state[key].find((row: any) => matches(row, where))) ?? null,
     findUniqueOrThrow: async ({ where }: any) => {
@@ -101,6 +113,7 @@ function fixture() {
     create: async ({ data }: any) => {
       const { items, lines, ...fields } = data;
       const row = { id: nextId++, ...copy(fields), createdAt: new Date(), updatedAt: new Date() };
+      if (key === 'quotes') row.needsRecalculation ??= false;
       state[key].push(row);
       if (items?.create) for (const item of items.create) state.items.push({ id: nextId++, revisionId: row.id, ...copy(item) });
       for (const line of lines?.createMany?.data ?? lines?.create ?? []) {
@@ -135,11 +148,20 @@ function fixture() {
   const db: any = {
     stripeProcessingCost: { findMany: async () => [] },
     energyRating: { findMany: jest.fn(async () => []) },
-    estimate: { findUnique: async () => estimate(), findUniqueOrThrow: async () => estimate(), findFirst: async () => estimate(),
+    estimate: { findUnique: async ({ select }: any) => {
+        const result = estimate();
+        const filter = select?.materialRevisions?.where;
+        if (filter) result.materialRevisions = result.materialRevisions.filter((row: any) => matches(row, filter));
+        return result;
+      }, findUniqueOrThrow: async () => estimate(), findFirst: async () => estimate(),
       update: async ({ data }: any) => Object.assign(state.estimate, copy(data)) },
     installationJob: { findUnique: async ({ where, select }: any) => {
       if (where.id && where.id !== state.job.id) return null;
       const value = job();
+      if (select?.quotes?.take) value.quotes = value.quotes.slice(0, select.quotes.take);
+      if (select?.revisions?.take) value.revisions = value.revisions.slice(0, select.revisions.take);
+      const items = select?.revisions?.include?.items;
+      if (items?.where) for (const rev of value.revisions) rev.items = rev.items.filter((item: any) => matches(item, items.where));
       if (select?.payments?.where) value.payments = state.payments.filter((row: any) => matches(row, select.payments.where));
       if (select?.appointments?.where) value.appointments = state.appointments.filter((row: any) => matches(row, select.appointments.where));
       return value;
@@ -359,6 +381,321 @@ describe('Installation quote decisions refer to the proposal that was reviewed',
   });
 });
 
+describe('Corrections to proposed replacements and removals', () => {
+  const staff = { user: admin } as never;
+  const proposed = newPiece({ mark: 'W2', idSyst: 2, idConf: 2, width: '42', height: '50',
+    idFC: 2, idCryst: 2, idTint: 2, dealerMarkup: 35 });
+  const reason = 'CUSTOMER_REQUEST';
+  const note = 'Bronze frame with new glass';
+  const replace = (f: Fixture, measurementId = 20, piece = proposed) =>
+    f.controller.proposeMeasurementPiece(40, measurementId, {
+      quoteId: f.job().quotes[0].id, action: 'REPLACE', reason, note, piece,
+    }, staff);
+  const remove = (f: Fixture, measurementId = 20) =>
+    f.controller.proposeMeasurementPiece(40, measurementId, {
+      quoteId: f.job().quotes[0].id, action: 'REMOVE', reason: 'OTHER', note: 'Opening closed',
+    }, staff);
+  const restore = (f: Fixture, measurementId = 20, quoteId = f.job().quotes[0].id) =>
+    f.controller.proposeMeasurementPiece(40, measurementId, { action: 'RESTORE', quoteId }, staff);
+
+  it('requires the displayed quote for RESTORE and a reason for REPLACE and REMOVE', async () => {
+    const pipe = new ValidationPipe({ transform: true, whitelist: true, transformOptions: { enableImplicitConversion: true } });
+    const parse = (body: object) => pipe.transform(body, { type: 'body', metatype: ProposeInstallationMeasurementPieceDto });
+    await expect(parse({ action: 'RESTORE', quoteId: 50 })).resolves.toMatchObject({ action: 'RESTORE', quoteId: 50 });
+    await expect(parse({ action: 'RESTORE' })).rejects.toMatchObject({ status: 400 });
+    await expect(parse({ action: 'RESTORE', quoteId: 0 })).rejects.toMatchObject({ status: 400 });
+    for (const action of ['REMOVE', 'REPLACE']) {
+      await expect(parse({ action, quoteId: 50 })).rejects.toMatchObject({ status: 400 });
+      await expect(parse({ action, reason, ...(action === 'REPLACE' ? { piece: proposed } : {}) }))
+        .resolves.toMatchObject({ action, reason });
+    }
+  });
+
+  it('applies corrected replacement specifications, price and markup only after both approvals', async () => {
+    const f = fixture();
+    const original = copy(f.state.pieces), payments = copy(f.state.payments);
+    await replace(f);
+    const snapshot = copy(f.state.items[0].originalSnapshot);
+    const beforePreview = copy(f.state);
+    const preview = await f.controller.calculateMeasurementPiece(40, 20, { ...proposed, width: '44' }, staff);
+    expect(copy(f.state)).toEqual(beforePreview);
+    expect(preview.customerPrice.toFixed(2)).toBe('445.50');
+    const updated = await f.controller.updateMeasurement(40, 20, { quoteId: 50, widthIn: 44 }, staff);
+    expect(updated.revisions[0].items[0]).toMatchObject({
+      action: 'REPLACE', reason, reasonNote: note, originalSnapshot: snapshot,
+      proposedPieceInput: { ...proposed, width: '44' },
+      calculatedSnapshot: { price: '330.00', customerPrice: preview.customerPrice.toFixed(2) },
+    });
+    expect(updated.revisions[0].revisedTotals).toMatchObject({ units: 1, customerTotalPayable: '476.69' });
+    const submitted = await f.controller.submit(40, {}, staff);
+    expect(submitted.quotes[0].lines).toContainEqual(expect.objectContaining({
+      origin: 'AUTO', measurementId: 20, sourceSystemId: 2, sourceConfigId: 2, adjustedAmount: '144',
+    }));
+    await decideCurrent(f, admin, 'APPROVED');
+    expect(f.state.pieces).toEqual(original);
+    await decideCurrent(f, owner, 'APPROVED');
+    expect(f.state.pieces).toMatchObject([{ idSyst: 2, idConf: 2, idFC: 2, idCryst: 2, idTint: 2,
+      qty: 1, width: '44', height: '50', dealerMarkup: '0.35', customerPrice: '445.5' }]);
+    expect(f.state.payments).toEqual(payments);
+  });
+
+  it('still requires review when the original dimensions and installation prices return but the glass differs', async () => {
+    const f = fixture();
+    // Frozen preliminary quote matches the services for the original width of 40.
+    Object.assign(f.state.quotes[0], { status: 'SUPERSEDED', total: '165' });
+    Object.assign(f.state.lines[0], { sourceSystemId: 1, sourceConfigId: 1, baseAmount: '140', adjustedAmount: '140' });
+    await replace(f, 20, newPiece({ mark: 'ORIGINAL', idCryst: 2, width: '42', height: '50' }));
+    await f.controller.updateMeasurement(40, 20, { widthIn: 40 }, staff);
+    const submitted = await f.controller.submit(40, {}, staff);
+    expect(submitted.quotes[0]).toMatchObject({ status: 'PENDING_ADMIN_APPROVAL', version: 2, total: '165.00' });
+    expect(submitted.revisions[0].items[0]).toMatchObject({
+      action: 'REPLACE', reason, reasonNote: note, proposedPieceInput: { width: '40', idCryst: 2 },
+    });
+    expect(f.state.pieces[0].idCryst).toBe(1);
+  });
+
+  it('keeps the replacement panel count even on a notes-only edit and ignores a conflicting fixed count', async () => {
+    const f = fixture();
+    f.db.config.findUnique = async ({ where }: any) => where.id === 3
+      ? { conf: 'OXO', fixedPanelCount: 3 } : { conf: 'O', fixedPanelCount: 1 };
+    const calculate = f.calculator.calculatePieceMetrics.bind(f.calculator);
+    f.calculator.calculatePieceMetrics = async (...args) =>
+      ({ ...await calculate(...args), panelCount: args[0].idConf === 3 ? 3 : 1 });
+    await replace(f, 20, { ...proposed, idConf: 3, panelCount: 3 });
+    const before = copy(f.state.items), count = f.calls.length;
+    await f.controller.updateMeasurement(40, 20, { notes: 'Check sill' }, staff);
+    expect(f.state.measurements[0]).toMatchObject({ panelCount: 3, notes: 'Check sill' });
+    expect(copy(f.state.items)).toEqual(before);
+    expect(f.calls).toHaveLength(count);
+    const updated = await f.controller.updateMeasurement(40, 20, { widthIn: 60, panelCount: 1 }, staff);
+    expect(updated.measurements[0].panelCount).toBe(3);
+    expect(updated.revisions[0].items[0]).toMatchObject({ action: 'REPLACE', reasonNote: note,
+      proposedPieceInput: { idConf: 3, panelCount: 3, width: '60' } });
+    expect(f.calls.at(-1).input.panelCount).toBe(3);
+  });
+
+  it('uses the proposed linear length when replacing a window', async () => {
+    const f = fixture();
+    await replace(f, 20, { ...proposed, idProd: 2, width: '96', height: null });
+    const updated = await f.controller.updateMeasurement(40, 20, { lengthIn: 100 }, staff);
+    expect(updated.revisions[0].items[0]).toMatchObject({ action: 'REPLACE', reasonNote: note,
+      proposedPieceInput: { idProd: 2, width: '100' }, calculatedSnapshot: { price: '750.00' } });
+    expect(updated.measurements[0].widthIn).toBeNull();
+    expect(String(updated.measurements[0].lengthIn)).toBe('100');
+  });
+
+  it('rolls back a failed replacement recalculation including the measurement and pending decision', async () => {
+    const f = fixture();
+    await replace(f);
+    await f.controller.submit(40, {}, staff);
+    const before = copy(f.state);
+    jest.spyOn(f.calculator, 'calculatePieceMetrics').mockRejectedValueOnce(new Error('Outside size limits'));
+    await expect(f.controller.updateMeasurement(40, 20, { widthIn: 150 }, staff)).rejects.toThrow('Outside size limits');
+    expect(copy(f.state)).toEqual(before);
+  });
+
+  it('only an explicit restore recovers the original unit and price after removing a replacement', async () => {
+    const f = fixture();
+    await replace(f);
+    await remove(f);
+    const before = copy(f.state);
+    await expect(f.controller.calculateMeasurementPiece(40, 20, proposed, staff)).rejects.toMatchObject({ status: 409 });
+    await expect(replace(f)).rejects.toMatchObject({ status: 409 });
+    await expect(f.controller.updateMeasurement(40, 20, { widthIn: 44 }, staff)).rejects.toMatchObject({ status: 409 });
+    expect(copy(f.state)).toEqual(before);
+    f.state.factor = 9;
+    const restored = await restore(f);
+    expect(restored.measurements[0].status).toBe('COMPLETED');
+    expect(String(restored.measurements[0].widthIn)).toBe('40');
+    expect(String(restored.measurements[0].heightIn)).toBe('50');
+    expect(restored.revisions[0].items[0]).toMatchObject({ action: 'UNCHANGED',
+      proposedPieceInput: { width: '40', idSyst: 1, idFC: 1, idCryst: 1, dealerMarkup: 25 } });
+    expect(restored.revisions[0].revisedTotals).toMatchObject({ units: 1, priceT: '300.00' });
+    expect(restored.quotes[0].needsRecalculation).toBe(true);
+    await expect(restore(f)).rejects.toMatchObject({ status: 409 });
+    const rebuilt = await f.controller.rebuild(40, staff);
+    expect(rebuilt.quotes[0].lines).toContainEqual(expect.objectContaining({
+      origin: 'AUTO', measurementId: 20, sourceSystemId: 1, adjustedAmount: '140',
+    }));
+  });
+
+  it('rejects stale measurements, replacements, removals and restorations without changing the draft', async () => {
+    const f = fixture();
+    await replace(f);
+    const before = copy(f.state);
+    await expect(f.controller.updateMeasurement(40, 20, { quoteId: 50, unitIndex: 2, notes: 'wrong unit' }, staff))
+      .rejects.toMatchObject({ status: 409 });
+    await expect(f.controller.updateMeasurement(40, 20, { quoteId: 49, notes: 'stale' }, staff))
+      .rejects.toMatchObject({ status: 409 });
+    for (const action of ['REPLACE', 'REMOVE'] as const) {
+      await expect(f.controller.proposeMeasurementPiece(40, 20, {
+        action, quoteId: 49, reason, ...(action === 'REPLACE' ? { piece: proposed } : {}),
+      }, staff)).rejects.toMatchObject({ status: 409 });
+    }
+    expect(copy(f.state)).toEqual(before);
+    await remove(f);
+    const removed = copy(f.state);
+    await expect(restore(f, 20, 49)).rejects.toMatchObject({ status: 409 });
+    expect(copy(f.state)).toEqual(removed);
+  });
+
+  async function threeUnits() {
+    const f = fixture();
+    Object.assign(f.state.pieces[0], { qty: 3, subtotal: '900', customerSubtotal: '1125', netProfit: '300', netProfitD: '225' });
+    Object.assign(f.state.estimate, f.calculator.calculateEstimateTotalsFromPersistedPieces(
+      f.state.pieces, d('.07') as never, d('.07') as never,
+    ));
+    for (const i of [1, 2]) f.state.measurements.push({ ...f.state.measurements[0], id: 20 + i, unitIndex: 1 + i });
+    await replace(f);
+    await replace(f, 21, { ...proposed, mark: 'W3', idSyst: 3, width: '45' });
+    await remove(f, 22);
+    return f;
+  }
+
+  function checkProposal(job: Awaited<ReturnType<InstallationWorkflowService['findJob']>>, width: string, addedId?: number) {
+    const quote = job.quotes[0];
+    const revision = job.revisions.find(r => r.quoteId === quote.id);
+    expect(quote).toMatchObject({ status: 'PENDING_ADMIN_APPROVAL', approvals: [] });
+    expect(revision?.items).toHaveLength(addedId ? 4 : 3);
+    expect(revision?.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ measurementId: 20, action: 'REPLACE', reason, reasonNote: note,
+        proposedPieceInput: expect.objectContaining({ idSyst: 2, width }) }),
+      expect.objectContaining({ measurementId: 21, action: 'REPLACE', reason, reasonNote: note,
+        proposedPieceInput: expect.objectContaining({ idSyst: 3, width: '45' }) }),
+      expect.objectContaining({ measurementId: 22, action: 'REMOVE', reason: 'OTHER', reasonNote: 'Opening closed' }),
+    ]));
+    if (addedId) expect(revision?.items).toContainEqual(expect.objectContaining({ action: 'ADD', measurementId: addedId }));
+    expect(revision?.revisedTotals).toMatchObject({ units: addedId ? 3 : 2 });
+    const lines = quote.lines.filter(line => line.origin === 'AUTO');
+    const expected = [[20, 2], [21, 3], ...(addedId ? [[addedId, 1]] : [])];
+    expect(lines).toHaveLength(expected.length);
+    expect(lines.map(line => [line.measurementId, line.sourceSystemId])).toEqual(expect.arrayContaining(expected));
+    expect(quote.lines.filter(line => line.origin === 'USER_SELECTED')).toHaveLength(1);
+  }
+
+  for (const stage of ['ADMIN', 'CUSTOMER'] as const) {
+    it(`preserves the other units and requires fresh approvals when correcting a pending ${stage} proposal`, async () => {
+      const f = await threeUnits();
+      const original = copy(f.state.pieces), payments = copy(f.state.payments);
+      await f.controller.submit(40, {}, staff);
+      if (stage === 'CUSTOMER') await decideCurrent(f, admin, 'APPROVED');
+      const previousItems = copy(f.state.items);
+      const current = await f.controller.updateMeasurement(40, 20, { quoteId: 50, widthIn: 44 }, staff);
+      expect(current.quotes[0]).toMatchObject({ status: 'DRAFT', version: 2 });
+      expect(current.revisions[0].items).toHaveLength(3);
+      expect(current.revisions[1].status).toBe('SUPERSEDED');
+      checkProposal(await f.controller.submit(40, {}, staff), '44');
+      expect(copy(f.state.items.filter((i: any) => i.revisionId === previousItems[0].revisionId))).toEqual(previousItems);
+      await decideCurrent(f, admin, 'APPROVED');
+      expect(f.state.pieces).toEqual(original);
+      await decideCurrent(f, owner, 'APPROVED');
+      expect(f.state.pieces).toMatchObject([{ qty: 1, idSyst: 2, width: '44' }, { qty: 1, idSyst: 3, width: '45' }]);
+      expect(f.state.estimate.units).toBe(2);
+      expect(f.state.payments).toEqual(payments);
+    });
+
+    it(`rebuilds services from a rejected ${stage} proposal including additions and removals`, async () => {
+      const f = await threeUnits();
+      await add(f);
+      const addedId = f.state.items.find((item: any) => item.action === 'ADD').measurementId;
+      await f.controller.updateMeasurement(40, addedId, { label: 'Added' }, staff);
+      await f.controller.submit(40, {}, staff);
+      if (stage === 'CUSTOMER') await decideCurrent(f, admin, 'APPROVED');
+      const before = copy(f.state);
+      await expect(restore(f, 22)).rejects.toMatchObject({ status: 409 });
+      expect(copy(f.state)).toEqual(before);
+      await decideCurrent(f, stage === 'CUSTOMER' ? owner : admin, 'REJECTED');
+      if (stage === 'ADMIN') await f.controller.addMeasurement(40, { label: 'Installation only', widthIn: 10 }, staff);
+      const draft = await f.controller.rebuild(40, staff);
+      expect(draft.revisions[0].quoteId).toBe(draft.quotes[0].id);
+      expect(draft.revisions[1].status).toBe('REJECTED');
+      checkProposal(await f.controller.submit(40, {}, staff), '42', addedId);
+    });
+  }
+
+  it('corrects a replacement directly after rejection and restores a removed unit during review', async () => {
+    const f = await threeUnits();
+    await f.controller.submit(40, {}, staff);
+    await decideCurrent(f, admin, 'REJECTED');
+    const corrected = await f.controller.updateMeasurement(40, 20, { quoteId: 50, widthIn: 44 }, staff);
+    expect(corrected.revisions[1].status).toBe('REJECTED');
+    checkProposal(await f.controller.submit(40, {}, staff), '44');
+    const restored = await restore(f, 22);
+    expect(restored.quotes[0]).toMatchObject({ version: 3, status: 'DRAFT' });
+    expect(restored.revisions[0].items).toContainEqual(expect.objectContaining({ measurementId: 22, action: 'UNCHANGED' }));
+    expect(restored.revisions[0].revisedTotals).toMatchObject({ units: 3 });
+    expect(restored.revisions[1].items).toContainEqual(expect.objectContaining({ measurementId: 22, action: 'REMOVE' }));
+  });
+
+  it('retains all pending units when adding an installation-only opening then submitting directly', async () => {
+    const f = await threeUnits();
+    await f.controller.submit(40, {}, staff);
+    await f.controller.addMeasurement(40, { label: 'Existing frame', widthIn: 36, heightIn: 48 }, staff);
+    checkProposal(await f.controller.submit(40, {}, staff), '42');
+  });
+
+  it.each(['submit', 'edit addition'])('recovers a rejected proposal in a legacy draft on first action: %s', async action => {
+    const f = await threeUnits();
+    let addedId: number | undefined;
+    if (action === 'edit addition') {
+      await add(f);
+      addedId = f.state.items.find((item: any) => item.action === 'ADD').measurementId as number;
+      await f.controller.updateMeasurement(40, addedId, { label: 'Added' }, staff);
+    }
+    await f.controller.submit(40, {}, staff);
+    await decideCurrent(f, admin, 'REJECTED');
+    const previous = f.state.quotes[0];
+    previous.status = 'SUPERSEDED';
+    f.state.quotes.push({ ...previous, id: 51, version: 2, status: 'DRAFT', submittedAt: null, needsRecalculation: false });
+    f.state.lines.push({ id: 65, quoteId: 51, origin: 'USER_SELECTED', serviceId: 2, adjustedAmount: '25' });
+    for (const measurement of f.state.measurements) f.state.lines.push({
+      id: measurement.id + 50, quoteId: 51, origin: 'AUTO', measurementId: measurement.id,
+      serviceId: 1, sourceSystemId: 1, sourceConfigId: 1, adjustedAmount: '140',
+    });
+    const before = copy(f.state);
+    const displayed = await f.controller.findOne(40, staff);
+    expect(displayed).toMatchObject({ measurementRevisionId: f.state.revisions[0].id });
+    expect(displayed.revisions[0].items).toContainEqual(expect.objectContaining({ measurementId: 22, action: 'REMOVE' }));
+    expect(copy(f.state)).toEqual(before);
+    if (addedId) {
+      expect(displayed.measurements.some(m => m.id === addedId)).toBe(true);
+      const draft = await f.controller.updateMeasurement(40, addedId, { quoteId: 51, widthIn: 32 }, staff);
+      expect(draft.revisions[0].items.find(i => i.measurementId === addedId)?.proposedPieceInput).toMatchObject({ width: '32' });
+    }
+    checkProposal(await f.controller.submit(40, {}, staff), '42', addedId);
+  });
+
+  it.each([
+    { change: 'material after submission', offset: 1000, changed: true, keep: false },
+    { change: 'material before submission', offset: -1000, changed: true, keep: true },
+    { change: 'only contact details after submission', offset: 1000, changed: false, keep: true },
+  ])('checks the rejected proposal against a separate revision of $change', async ({ offset, changed, keep }) => {
+    const f = fixture();
+    await replace(f);
+    await f.controller.submit(40, {}, staff);
+    await decideCurrent(f, admin, 'REJECTED');
+    const submittedAt = new Date(f.state.revisions[0].submittedAt);
+    f.state.materialRevisions.push({ id: 1, estimateId: 35, status: 'APPLIED', activeSlot: null,
+      items: changed ? [{ pieceId: 10, action: 'UPDATE' }] : [], appliedAt: new Date(submittedAt.getTime() + offset) });
+    expect(await f.controller.findOne(40, staff)).toMatchObject({ measurementRevisionId: keep ? f.state.revisions[0].id : null });
+    const draft = await f.controller.rebuild(40, staff);
+    expect(draft.revisions.some(r => r.quoteId === draft.quotes[0].id && r.items.some(i => i.action === 'REPLACE'))).toBe(keep);
+    expect(draft.quotes[0].lines).toContainEqual(expect.objectContaining({ origin: 'AUTO', sourceSystemId: keep ? 2 : 1 }));
+    expect(draft.revisions.at(-1)?.status).toBe('REJECTED');
+  });
+
+  it('does not allow restoration by the owner or after order creation', async () => {
+    const f = fixture();
+    await remove(f);
+    await expect(f.controller.proposeMeasurementPiece(40, 20, { action: 'RESTORE', quoteId: 50 }, { user: owner } as never))
+      .rejects.toThrow(/Only company staff/);
+    f.state.estimate.order = { id: 17 };
+    const before = copy(f.state);
+    await expect(restore(f)).rejects.toThrow(/order/i);
+    expect(copy(f.state)).toEqual(before);
+  });
+});
+
 describe('Remeasurement after installation cancellation', () => {
   type Stage = 'DRAFT' | 'PENDING_ADMIN_APPROVAL' | 'PENDING_CUSTOMER_APPROVAL';
 
@@ -441,6 +778,8 @@ describe('Remeasurement after installation cancellation', () => {
     'calculate a replacement': f => f.workflow.calculateMeasurementPiece(40, 20, newPiece(), admin),
     'replace a piece': f => f.workflow.proposeMeasurementPiece(40, 20,
       { action: 'REPLACE', reason: 'CUSTOMER_REQUEST', piece: newPiece() }, admin),
+    'restore a removed piece': f => f.workflow.proposeMeasurementPiece(40, 20,
+      { action: 'RESTORE', quoteId: f.job().quotes[0].id }, admin),
     'calculate an addition': f => f.workflow.calculateAddedPiece(40, { piece: newPiece() }, admin),
     'add a piece': f => add(f),
     'remove a proposed addition': f => f.workflow.removeAddedPiece(40,

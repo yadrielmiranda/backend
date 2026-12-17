@@ -8,6 +8,7 @@ import {
   IsDateString,
   IsDefined,
   IsEnum,
+  IsIn,
   IsInt,
   IsNumber,
   IsOptional,
@@ -15,11 +16,11 @@ import {
   Matches,
   MaxLength,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import {
   EstimateRevisionChangeReason,
-  EstimateRevisionItemAction,
   InstallationApprovalDecision,
   InstallationAppointmentType,
   InstallationLineOrigin,
@@ -217,14 +218,26 @@ export class AddInstallationMeasurementDto {
 
 export class UpdateInstallationMeasurementDto extends PartialType(
   AddInstallationMeasurementDto,
-) {}
+) {
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  quoteId?: number;
+}
 
 export class ProposeInstallationMeasurementPieceDto {
-  @IsEnum(EstimateRevisionItemAction)
-  action: EstimateRevisionItemAction;
+  // RESTORE es una operación explícita. El resultado guardado es UNCHANGED.
+  @IsIn(['REPLACE', 'REMOVE', 'RESTORE'])
+  action: 'REPLACE' | 'REMOVE' | 'RESTORE';
 
+  @ValidateIf(dto => dto.action === 'RESTORE' || dto.quoteId !== undefined)
+  @IsInt()
+  @Min(1)
+  quoteId?: number;
+
+  @ValidateIf(dto => dto.action !== 'RESTORE' || dto.reason !== undefined)
   @IsEnum(EstimateRevisionChangeReason)
-  reason: EstimateRevisionChangeReason;
+  reason?: EstimateRevisionChangeReason;
 
   @IsOptional()
   @ValidateNested()

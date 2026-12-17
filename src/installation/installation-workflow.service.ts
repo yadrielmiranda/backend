@@ -158,6 +158,11 @@ const appointmentJobSelect = {
 } as const;
 
 const PROPOSAL_NOT_PENDING = 'This appointment proposal is no longer awaiting a response.';
+const REVISION_CHANGED = 'The installation revision changed. Refresh it before saving.';
+const RESTORE_BEFORE_EDITING = 'Restore this unit before changing its measurements.';
+const REPLACEMENT_UNAVAILABLE = 'The replacement configuration is unavailable. Review the replacement before continuing.';
+
+type RevisionUnit = Prisma.EstimateRevisionItemGetPayload<{}>;
 
 function assertInstallationNotCanceled(job: Parameters<typeof isInstallationCanceled>[0]) {
   if (isInstallationCanceled(job)) {
@@ -486,15 +491,25 @@ export class InstallationWorkflowService {
       where: { id },
       include: jobInclude,
     });
-    return job ? this.currentRevisionMeasurements(job) : null;
+    return job ? this.currentRevisionMeasurements(job, tx) : null;
   }
 
-  private currentRevisionMeasurements(job: Prisma.InstallationJobGetPayload<{ include: typeof jobInclude }>) {
-    const revision = job.revisions.find((item) => item.quoteId === job.quotes[0]?.id);
+  private async currentRevisionMeasurements(job: InstallationReviewJob, tx: PrismaTransactionClient) {
+    const quote = job.quotes[0];
+    let revision = job.revisions.find((item) => item.quoteId === quote?.id);
+    // En borradores antiguos la última revisión rechazada aún no se había
+    // copiado. Mostrar el mismo origen que se usará al guardar, sin escribir.
+    const reopening = !job.estimate.order && !isInstallationCanceled(job) &&
+      (quote?.status === 'REJECTED' || (quote?.status === 'DRAFT' && quote.version > 1 && !revision));
+    if (reopening) {
+      revision = this.draftSourceRevision(job.id, job.quotes, job.revisions);
+      if (revision && await this.materialChangedSinceRejection(job.estimateId, revision, tx)) revision = undefined;
+    }
     const additions = new Set((revision?.items ?? [])
       .filter((item) => item.action === EstimateRevisionItemAction.ADD && item.originalPieceId == null)
       .map((item) => item.measurementId));
-    return { ...job, measurements: job.measurements.filter((measurement) =>
+    return { ...job, ...(reopening ? { measurementRevisionId: revision?.id ?? null } : {}),
+      measurements: job.measurements.filter((measurement) =>
       measurement.pieceId != null || measurement.isManual || additions.has(measurement.id)) };
   }
 
@@ -531,7 +546,7 @@ export class InstallationWorkflowService {
     });
     if (!job) return null;
     await this.assertAccess(job, user);
-    job = await this.refreshBlockedInstallation(this.currentRevisionMeasurements(job));
+    job = await this.refreshBlockedInstallation(await this.currentRevisionMeasurements(job, this.prisma));
     return this.presentJob(job, user);
   }
 
@@ -875,30 +890,20 @@ export class InstallationWorkflowService {
 
   private pieceInputFromMeasurement(
     piece: RevisionPieceRecord,
-    measurement: {
-      widthIn: Prisma.Decimal | null;
-      heightIn: Prisma.Decimal | null;
-      heightLeftIn: Prisma.Decimal | null;
-      heightRightIn: Prisma.Decimal | null;
-      legHeightIn: Prisma.Decimal | null;
-      sashHeightIn: Prisma.Decimal | null;
-      windowHeightIn: Prisma.Decimal | null;
-      doorWidthIn: Prisma.Decimal | null;
-      doorHeightIn: Prisma.Decimal | null;
-      leftSideliteWidthIn: Prisma.Decimal | null;
-      rightSideliteWidthIn: Prisma.Decimal | null;
-      leftPanels: number | null;
-      rightPanels: number | null;
-      panelCount: number | null;
-      horizontalHeights: Prisma.JsonValue | null;
-      lengthIn: Prisma.Decimal | null;
-    },
+    measurement: Prisma.InstallationMeasurementGetPayload<{}>,
   ): CreatePieceDto {
-    const input = this.pieceInputFromPersisted(piece, 1);
+    return this.applyMeasuredDimensions(this.pieceInputFromPersisted(piece, 1), piece.prod.kind, measurement);
+  }
+
+  private applyMeasuredDimensions(
+    input: CreatePieceDto,
+    kind: ProductKind,
+    measurement: Prisma.InstallationMeasurementGetPayload<{}>,
+  ): CreatePieceDto {
     const value = (dimension: Prisma.Decimal | null) => dimension?.toString();
 
     input.width =
-      piece.prod.kind === ProductKind.LINEAR_MATERIAL
+      kind === ProductKind.LINEAR_MATERIAL
         ? value(measurement.lengthIn)
         : value(measurement.widthIn);
     input.height = value(measurement.heightIn);
@@ -920,6 +925,31 @@ export class InstallationWorkflowService {
     return input;
   }
 
+  // Al cambiar de producto se eliminan las medidas que ya no corresponden a la unidad.
+  private unitDimensions(piece: CalculatedPieceCombined | RevisionPieceRecord, kind: ProductKind) {
+    const linear = kind === ProductKind.LINEAR_MATERIAL;
+    return {
+      widthIn: linear ? null : piece.width ?? null,
+      lengthIn: linear ? piece.width ?? null : null,
+      heightIn: piece.height ?? null,
+      heightLeftIn: piece.heightLeft ?? null,
+      heightRightIn: piece.heightRight ?? null,
+      legHeightIn: piece.legHeight ?? null,
+      sashHeightIn: piece.sashHeight ?? null,
+      windowHeightIn: piece.windowHeight ?? null,
+      doorWidthIn: piece.doorWidth ?? null,
+      doorHeightIn: piece.doorHeight ?? null,
+      leftSideliteWidthIn: piece.leftSideliteWidth ?? null,
+      rightSideliteWidthIn: piece.rightSideliteWidth ?? null,
+      leftPanels: piece.leftPanels ?? null,
+      rightPanels: piece.rightPanels ?? null,
+      panelCount: 'conf' in piece ? this.panelCountFromPiece(piece) : piece.panelCount ?? null,
+      horizontalHeights: Array.isArray(piece.horizontalHeights)
+        ? this.jsonValue(piece.horizontalHeights)
+        : Prisma.JsonNull,
+    } satisfies Prisma.InstallationMeasurementUpdateInput;
+  }
+
   private async promotionRevisionCache(estimateId: number, tx: PrismaTransactionClient, piece: RevisionPieceRecord) {
     const estimate = await tx.estimate.findUniqueOrThrow({where:{id:estimateId}});
     const cache = this.pieceCalculator.createCalculationCache();
@@ -937,6 +967,7 @@ export class InstallationWorkflowService {
     originalPiece: RevisionPieceRecord,
     input: CreatePieceDto,
     tx: PrismaTransactionClient,
+    previous?: RevisionUnit,
   ) {
     // Calculate y Submit usan la misma unidad, markup y promoción de origen.
     const replacementInput: CreatePieceDto = {
@@ -944,7 +975,11 @@ export class InstallationWorkflowService {
       mark: input.mark.trim() || originalPiece.mark,
       qty: 1,
     };
-    withStoredPieceDesign(replacementInput, originalPiece);
+    const stored = previous?.action === 'REPLACE' ? previous.proposedPieceInput as unknown as CreatePieceDto : null;
+    const pricing = previous?.calculatedSnapshot as RevisionPiecePricingSnapshot | null;
+    withStoredPieceDesign(replacementInput, stored && pricing
+      ? { ...stored, designSnapshot: pricing.designSnapshot, doorDesignSnapshot: pricing.doorDesignSnapshot }
+      : originalPiece);
     const calculated = await this.pieceCalculator.calculatePieceMetrics(
       replacementInput,
       await this.resolveEstimateOwnerMarkup(estimateId, tx),
@@ -952,6 +987,7 @@ export class InstallationWorkflowService {
       await this.promotionRevisionCache(estimateId, tx, originalPiece),
     );
     return { replacementInput: { ...replacementInput, idFC: calculated.idFC,
+      panelCount: calculated.panelCount,
       idDesign: calculated.idDesign ?? null, idDesignColor: calculated.idDesignColor ?? null,
       idDoorDesign: calculated.idDoorDesign ?? null,
       frameColorBeforeDesignId: calculated.frameColorBeforeDesignId ?? null,
@@ -1097,6 +1133,87 @@ export class InstallationWorkflowService {
     return new Decimal(estimate.ownerMarkupSnapshot.toString());
   }
 
+  // Una corrección pertenece a la propuesta que se está editando. Un borrador
+  // antiguo sin revisión solo puede continuar el rechazo inmediatamente anterior.
+  private draftSourceRevision<T extends Pick<InstallationReviewJob['revisions'][number],
+    'quoteId' | 'installationJobId' | 'version' | 'status' | 'approvedAt' | 'appliedAt'>>(
+    jobId: number,
+    quotes: Pick<InstallationReviewJob['quotes'][number], 'id' | 'jobId' | 'version' | 'status' | 'approvedAt'>[],
+    revisions: T[],
+  ): T | undefined {
+    const current = quotes[0];
+    if (!current || current.jobId !== jobId || current.approvedAt ||
+        current.status === 'APPROVED' || current.status === 'SUPERSEDED') return;
+    const own = revisions.find(r => r.quoteId === current.id);
+    const legacy = current.status === 'DRAFT' && !own;
+    const source = legacy ? quotes.find(q => q.version === current.version - 1) : current;
+    if (!source || source.jobId !== jobId || source.approvedAt || (legacy && source.status !== 'SUPERSEDED')) return;
+    const revision = own ?? revisions.find(r => r.quoteId === source.id);
+    if (!revision || revision.installationJobId !== jobId || revision.version !== source.version ||
+        revision.approvedAt || revision.appliedAt ||
+        revision.status !== (legacy ? 'REJECTED' : current.status)) return;
+    return revision;
+  }
+
+  // Una corrección exclusivamente de contacto no invalida las piezas propuestas.
+  private async materialChangedSinceRejection(
+    estimateId: number,
+    revision: Pick<InstallationReviewJob['revisions'][number], 'status' | 'submittedAt'>,
+    tx: PrismaTransactionClient,
+  ) {
+    return revision.status === 'REJECTED' && Boolean(await tx.materialRevision.findFirst({
+      where: {
+        estimateId, status: 'APPLIED', items: { not: [] },
+        ...(revision.submittedAt ? { appliedAt: { gte: revision.submittedAt } } : {}),
+      },
+      select: { id: true },
+    }));
+  }
+
+  private async measurementRevisionContext(jobId: number, tx: PrismaTransactionClient, measurementId?: number) {
+    const job = await tx.installationJob.findUnique({
+      where: { id: jobId },
+      select: {
+        status: true,
+        estimateId: true,
+        estimate: { select: { order: { select: { id: true } } } },
+        quotes: {
+          orderBy: { version: 'desc' }, take: 2,
+          select: { id: true, jobId: true, version: true, status: true, approvedAt: true },
+        },
+        revisions: {
+          orderBy: { version: 'desc' }, take: 1,
+          include: { items: {
+            where: measurementId == null ? undefined : { measurementId },
+            include: { measurement: {
+              select: { jobId: true, pieceId: true, unitIndex: true, isManual: true },
+            } },
+          } },
+        },
+      },
+    });
+    if (!job) throw new NotFoundException('Installation job not found.');
+    const hasOrder = Boolean(job.estimate.order);
+    const quote = job.quotes?.[0];
+    const context = { quote, hasOrder, status: job.status };
+    const revision = hasOrder ? undefined : this.draftSourceRevision(jobId, job.quotes ?? [], job.revisions ?? []);
+    if (!hasOrder && !revision && (quote?.status === 'PENDING_ADMIN_APPROVAL' ||
+        quote?.status === 'PENDING_CUSTOMER_APPROVAL') && job.revisions?.some(r => r.quoteId === quote.id)) {
+      throw new ConflictException(REVISION_CHANGED);
+    }
+    if (revision && await this.materialChangedSinceRejection(job.estimateId, revision, tx)) {
+      return { ...context, revision: undefined };
+    }
+    if (revision && (revision.estimateId !== job.estimateId || revision.items.some(item => {
+      const m = item.measurement;
+      return !m || m.jobId !== jobId || m.isManual || m.pieceId !== item.originalPieceId ||
+        m.unitIndex !== item.sourceUnitIndex || (item.originalPieceId == null) !== (item.action === 'ADD');
+    }))) {
+      throw new ConflictException(REVISION_CHANGED);
+    }
+    return { ...context, revision };
+  }
+
   private async ensureDraftRevision(
     jobId: number,
     quote: {
@@ -1106,6 +1223,7 @@ export class InstallationWorkflowService {
     },
     actorId: number,
     tx: PrismaTransactionClient,
+    source?: InstallationReviewJob['revisions'][number],
   ) {
     const existing = await tx.estimateRevision.findUnique({
       where: { quoteId: quote.id },
@@ -1129,17 +1247,6 @@ export class InstallationWorkflowService {
     });
     if (!job) throw new NotFoundException('Installation job not found.');
 
-    const previousRevision = await tx.estimateRevision.findFirst({
-      where: { installationJobId: jobId },
-      orderBy: { version: 'desc' },
-      include: { items: true },
-    });
-    const rejectedRevision =
-      previousRevision?.status === EstimateRevisionStatus.REJECTED &&
-      previousRevision.version < quote.version
-        ? previousRevision
-        : null;
-
     await tx.estimateRevision.updateMany({
       where: {
         installationJobId: jobId,
@@ -1158,14 +1265,14 @@ export class InstallationWorkflowService {
         status: EstimateRevisionStatus.DRAFT,
         reason: quote.approvalReason,
         originalTotals: totals,
-        revisedTotals: rejectedRevision
-          ? this.jsonValue(rejectedRevision.revisedTotals)
+        revisedTotals: source
+          ? this.jsonValue(source.revisedTotals)
           : totals,
         createdById: actorId,
-        ...(rejectedRevision
+        ...(source
           ? {
               items: {
-                create: rejectedRevision.items.map((item) => ({
+                create: source.items.map((item) => ({
                   measurementId: item.measurementId,
                   originalPieceId: item.originalPieceId,
                   sourceUnitIndex: item.sourceUnitIndex,
@@ -1333,6 +1440,53 @@ export class InstallationWorkflowService {
     });
   }
 
+  private async saveUnitReplacement(
+    revision: { id: number; estimateId: number },
+    measurement: { id: number; unitIndex: number },
+    original: RevisionPieceRecord,
+    input: CreatePieceDto,
+    reason: EstimateRevisionChangeReason,
+    reasonNote: string | null,
+    actorId: number,
+    tx: PrismaTransactionClient,
+    previous?: RevisionUnit,
+  ) {
+    const { replacementInput, calculated } = await this.calculateReplacementPiece(
+      revision.estimateId, original, input, tx, previous,
+    );
+    const product = await tx.product.findUnique({ where: { id: calculated.idProd }, select: { kind: true } });
+    if (!product) throw new ConflictException(REPLACEMENT_UNAVAILABLE);
+    const previousInput = previous?.action === 'REPLACE'
+      ? previous.proposedPieceInput as unknown as CreatePieceDto : null;
+    const previousPricing = previous?.calculatedSnapshot as RevisionPiecePricingSnapshot | null;
+    const pricing = await this.calculatedRevisionSnapshot(calculated, tx,
+      previousInput && previousPricing?.energy ? { ...previousInput, ...previousPricing.energy } : original);
+    await tx.installationMeasurement.update({
+      where: { id: measurement.id },
+      data: {
+        ...this.unitDimensions(calculated, product.kind),
+        status: InstallationMeasurementStatus.COMPLETED,
+        measuredById: actorId,
+        measuredAt: new Date(),
+      },
+    });
+    const key = { revisionId: revision.id, measurementId: measurement.id };
+    const data = {
+      originalPieceId: original.id,
+      sourceUnitIndex: measurement.unitIndex,
+      action: EstimateRevisionItemAction.REPLACE,
+      reason,
+      reasonNote,
+      proposedPieceInput: this.jsonValue(replacementInput),
+      calculatedSnapshot: this.jsonValue(pricing),
+    };
+    await tx.estimateRevisionItem.upsert({
+      where: { revisionId_measurementId: key },
+      create: { ...key, ...data, originalSnapshot: this.originalRevisionSnapshot(original) },
+      update: data,
+    });
+  }
+
   private async upsertMeasuredPieceRevision(
     jobId: number,
     measurementId: number,
@@ -1355,6 +1509,20 @@ export class InstallationWorkflowService {
     }
 
     const revision = await this.ensureDraftRevision(jobId, quote, actorId, tx);
+    const previous = revision.items.find(item => item.measurementId === measurementId);
+    if (previous?.action === 'REMOVE') throw new ConflictException(RESTORE_BEFORE_EDITING);
+    if (previous?.action === 'REPLACE') {
+      const stored = previous.proposedPieceInput as unknown as CreatePieceDto;
+      if (!stored?.idProd || !previous.calculatedSnapshot) throw new ConflictException(REPLACEMENT_UNAVAILABLE);
+      const product = await tx.product.findUnique({ where: { id: stored.idProd }, select: { kind: true } });
+      if (!product) throw new ConflictException(REPLACEMENT_UNAVAILABLE);
+      // La unidad sigue siendo un reemplazo aunque vuelva a las medidas originales.
+      const input = this.applyMeasuredDimensions({ ...stored }, product.kind, measurement);
+      await this.saveUnitReplacement(revision, measurement, measurement.piece, input,
+        previous.reason, previous.reasonNote, actorId, tx, previous);
+      await this.recomputeRevisionTotals(revision.id, tx);
+      return { revision, action: previous.action };
+    }
     const originalInput = this.pieceInputFromPersisted(measurement.piece, 1);
     const proposedInput = this.pieceInputFromMeasurement(measurement.piece, measurement);
     const action =
@@ -1483,6 +1651,7 @@ export class InstallationWorkflowService {
       orderBy: { version: 'desc' },
       include: {
         coverageSnapshot: true,
+        revision: { select: { id: true } },
         lines: { select: quoteLineSnapshotSelect, orderBy: { id: 'asc' } },
       },
     });
@@ -1490,9 +1659,23 @@ export class InstallationWorkflowService {
     if (!latest) {
       throw new BadRequestException('Installation quote was not initialized.');
     }
-    if (latest.status === InstallationQuoteStatus.DRAFT) return latest;
+    const pending = latest.status === InstallationQuoteStatus.PENDING_ADMIN_APPROVAL ||
+      latest.status === InstallationQuoteStatus.PENDING_CUSTOMER_APPROVAL;
+    const legacyDraft = latest.status === InstallationQuoteStatus.DRAFT && latest.version > 1 && !latest.revision;
+    const source = !applyingMaterialRevision && (pending || latest.status === InstallationQuoteStatus.REJECTED || legacyDraft)
+      ? (await this.measurementRevisionContext(jobId, tx)).revision
+      : undefined;
+    if (latest.status === InstallationQuoteStatus.DRAFT) {
+      if (source) {
+        await this.ensureDraftRevision(jobId, latest, actorId, tx, source);
+        // Un recálculo previo pudo haber usado las piezas originales.
+        await this.markQuoteForRecalculation(latest.id, tx);
+        latest.needsRecalculation = true;
+      }
+      return latest;
+    }
 
-    if ([InstallationQuoteStatus.PENDING_ADMIN_APPROVAL, InstallationQuoteStatus.PENDING_CUSTOMER_APPROVAL].includes(latest.status as never)) {
+    if (pending) {
       const submittedAddition = await tx.estimateRevisionItem.findFirst({ where: {
         action: EstimateRevisionItemAction.ADD, revision: { quoteId: latest.id },
       }, select: { id: true } });
@@ -1533,7 +1716,7 @@ export class InstallationWorkflowService {
           ? InstallationQuoteReason.DEALER_MEASUREMENTS
         : InstallationQuoteReason.REMEASUREMENT;
 
-    return tx.installationQuote.create({
+    const draft = await tx.installationQuote.create({
       data: {
         jobId,
         version: latest.version + 1,
@@ -1582,6 +1765,10 @@ export class InstallationWorkflowService {
         lines: { select: quoteLineSnapshotSelect, orderBy: { id: 'asc' } },
       },
     });
+    // Las líneas automáticas siempre deben calcularse sobre la misma propuesta
+    // que se enviará, incluso si el primer cambio es una abertura o un servicio.
+    if (source) await this.ensureDraftRevision(jobId, draft, actorId, tx, source);
+    return draft;
   }
 
   private async recalculateQuoteTotals(
@@ -2929,8 +3116,9 @@ export class InstallationWorkflowService {
     return job;
   }
 
-  private additionItem(job: Prisma.InstallationJobGetPayload<{ include: typeof jobInclude }>, measurementId: number) {
-    const revision = job.revisions.find((row) => row.quoteId === job.quotes[0]?.id);
+  private additionItem(job: InstallationReviewJob & { measurementRevisionId?: number | null }, measurementId: number) {
+    const revision = job.revisions.find((row) => job.measurementRevisionId !== undefined
+      ? row.id === job.measurementRevisionId : row.quoteId === job.quotes[0]?.id);
     const item = revision?.items.find((row) => row.measurementId === measurementId &&
       row.action === EstimateRevisionItemAction.ADD && row.originalPieceId == null);
     const measurement = job.measurements.find((row) => row.id === measurementId && !row.isManual && row.pieceId == null);
@@ -3203,7 +3391,7 @@ export class InstallationWorkflowService {
     dto: UpdateInstallationMeasurementDto,
     user: AuthUser,
   ) {
-    const job = await this.findJob(jobId, user);
+    await this.findJob(jobId, user);
     if (!isPrivileged(user)) {
       throw new BadRequestException(
         'Only company staff can record field measurements.',
@@ -3213,6 +3401,13 @@ export class InstallationWorkflowService {
     const remeasurementCompleted = await this.withAgreementJobTransaction(jobId, 
       async (tx) => {
         await this.assertRemeasurementCanBeRecorded(jobId, tx);
+        const context = await this.measurementRevisionContext(jobId, tx, measurementId);
+        if (dto.quoteId != null && dto.quoteId !== context.quote?.id) throw new ConflictException(REVISION_CHANGED);
+        const unit = context.revision?.items.find(item => item.measurementId === measurementId);
+        if (unit?.action === 'REMOVE') throw new ConflictException(RESTORE_BEFORE_EDITING);
+        if (unit && dto.unitIndex !== undefined && dto.unitIndex !== unit.sourceUnitIndex) {
+          throw new ConflictException(REVISION_CHANGED);
+        }
         const existing = await tx.installationMeasurement.findFirst({
           where: { id: measurementId, jobId },
           include: {
@@ -3229,13 +3424,17 @@ export class InstallationWorkflowService {
         const pendingAddition = !existing.isManual && existing.pieceId == null
           ? await this.findDraftAddition(jobId, measurementId, user, tx)
           : null;
-        const additionConfig = pendingAddition
-          ? await tx.config.findUnique({ where: { id: Number((pendingAddition.item.proposedPieceInput as Prisma.JsonObject).idConf) } })
-          : null;
-        const usesFixedPanelCount =
-          !existing.isManual && (existing.piece?.conf.fixedPanelCount ?? additionConfig?.fixedPanelCount) != null;
+        const proposed = unit?.action === 'REPLACE' ? unit : pendingAddition?.item;
+        const configId = (proposed?.proposedPieceInput as Prisma.JsonObject | null)?.idConf;
+        const config = proposed
+          ? (typeof configId === 'number'
+            ? await tx.config.findUnique({ where: { id: configId }, select: { fixedPanelCount: true } })
+            : null)
+          : existing.piece?.conf;
+        if (proposed && !config) throw new ConflictException(REPLACEMENT_UNAVAILABLE);
+        const usesFixedPanelCount = !existing.isManual && config?.fixedPanelCount != null;
         const fixedPanelCount = usesFixedPanelCount
-          ? existing.piece ? this.panelCountFromPiece(existing.piece) : additionConfig!.fixedPanelCount
+          ? proposed ? this.positivePanelCount(config.fixedPanelCount) : this.panelCountFromPiece(existing.piece)
           : null;
 
         if (usesFixedPanelCount && fixedPanelCount === null) {
@@ -3244,9 +3443,10 @@ export class InstallationWorkflowService {
           );
         }
 
-        if (!existing.isManual && job.estimate.order && didInstallationMeasurementPricingInputChange(existing, {
+        const dimensionsChanged = didInstallationMeasurementPricingInputChange(existing, {
           ...dto, ...(fixedPanelCount !== null ? { panelCount: fixedPanelCount } : {}),
-        })) {
+        });
+        if (!existing.isManual && context.hasOrder && dimensionsChanged) {
           throw new ConflictException('Use Revise order to approve the new material dimensions before confirming this measurement. An existing order cannot be changed through the original remeasurement flow.');
         }
 
@@ -3312,10 +3512,6 @@ export class InstallationWorkflowService {
           },
         });
 
-        const dimensionsChanged = didInstallationMeasurementPricingInputChange(existing, {
-          ...dto,
-          ...(fixedPanelCount !== null ? { panelCount: fixedPanelCount } : {}),
-        });
         if (pendingAddition) {
           await this.refreshAddedPieceMeasurement(pendingAddition, savedMeasurement, tx);
           if (dimensionsChanged) await this.markQuoteForRecalculation(pendingAddition.quote.id, tx);
@@ -3326,7 +3522,7 @@ export class InstallationWorkflowService {
           }
           // También se recalcula al deshacer un cambio de medidas.
           await this.markQuoteForRecalculation(quote.id, tx);
-        } else if (![InstallationJobStatus.QUOTE_DRAFT, ...REMEASUREMENT_IN_PROGRESS_STATUSES].includes(job.status)) {
+        } else if (![InstallationJobStatus.QUOTE_DRAFT, ...REMEASUREMENT_IN_PROGRESS_STATUSES].includes(context.status)) {
           // Un cambio de etiqueta no reabre una cotización que ya está lista.
           return false;
         }
@@ -3392,11 +3588,15 @@ export class InstallationWorkflowService {
         );
       }
 
+      const context = await this.measurementRevisionContext(jobId, tx, measurementId);
+      const previous = context.revision?.items.find(item => item.measurementId === measurementId);
+      if (previous?.action === 'REMOVE') throw new ConflictException(RESTORE_BEFORE_EDITING);
       const { calculated } = await this.calculateReplacementPiece(
         job.estimateId,
         measurement.piece,
         dto,
         tx,
+        previous,
       );
       return {
         ...calculated,
@@ -3442,169 +3642,81 @@ export class InstallationWorkflowService {
         'Estimate material cannot be revised after the Order is created.',
       );
     }
-    if (
-      dto.action !== EstimateRevisionItemAction.REPLACE &&
-      dto.action !== EstimateRevisionItemAction.REMOVE
-    ) {
-      throw new BadRequestException(
-        'Use REPLACE or REMOVE for a technician-proposed Piece change.',
-      );
+    if (!['REPLACE', 'REMOVE', 'RESTORE'].includes(dto.action)) {
+      throw new BadRequestException('Invalid measurement action.');
     }
-    if (
-      dto.reason === EstimateRevisionChangeReason.OTHER &&
-      !dto.note?.trim()
-    ) {
-      throw new BadRequestException(
-        'Explain the reason when Other is selected.',
-      );
+    if (dto.action !== 'RESTORE' && !dto.reason) {
+      throw new BadRequestException('Select a reason for this change.');
     }
-    if (dto.action === EstimateRevisionItemAction.REPLACE && !dto.piece) {
-      throw new BadRequestException(
-        'Configure the complete replacement Piece before saving.',
-      );
+    if (dto.reason === EstimateRevisionChangeReason.OTHER && !dto.note?.trim()) {
+      throw new BadRequestException('Explain the reason when Other is selected.');
+    }
+    if (dto.action === 'REPLACE' && !dto.piece) {
+      throw new BadRequestException('Configure the complete replacement Piece before saving.');
     }
 
-    const remeasurementCompleted = await this.withAgreementJobTransaction(jobId, 
+    const remeasurementCompleted = await this.withAgreementJobTransaction(jobId,
       async (tx) => {
         await this.assertRemeasurementCanBeRecorded(jobId, tx);
+        const context = await this.measurementRevisionContext(jobId, tx, measurementId);
+        if (context.hasOrder) {
+          throw new ConflictException('Estimate material cannot be revised after the Order is created.');
+        }
+        if ((dto.action === 'RESTORE' || dto.quoteId != null) && dto.quoteId !== context.quote?.id) {
+          throw new ConflictException(REVISION_CHANGED);
+        }
+        const previous = context.revision?.items.find(item => item.measurementId === measurementId);
+        if (dto.action === 'RESTORE') {
+          if (!dto.quoteId || previous?.action !== 'REMOVE' || context.status === InstallationJobStatus.COMPLETED) {
+            throw new ConflictException(REVISION_CHANGED);
+          }
+        } else if (previous?.action === 'REMOVE') {
+          throw new ConflictException(RESTORE_BEFORE_EDITING);
+        }
+
         const measurement = await tx.installationMeasurement.findFirst({
-          where: { id: measurementId, jobId, isManual: false },
+          where: { id: measurementId, jobId, isManual: false, piece: { idEst: job.estimateId } },
           include: { piece: { include: revisionPieceInclude } },
         });
         if (!measurement?.piece) {
-          throw new NotFoundException(
-            'The selected Estimate Piece occurrence was not found.',
-          );
+          throw new NotFoundException('The selected Estimate Piece occurrence was not found.');
         }
 
         const quote = await this.ensureDraftQuote(jobId, user.id, tx);
-        const revision = await this.ensureDraftRevision(
-          jobId,
-          quote,
-          user.id,
-          tx,
-        );
-
-        if (dto.action === EstimateRevisionItemAction.REMOVE) {
-          await tx.installationMeasurement.update({
-            where: { id: measurementId },
-            data: {
-              status: InstallationMeasurementStatus.COMPLETED,
-              measuredById: user.id,
-              measuredAt: new Date(),
-            },
-          });
-          await tx.estimateRevisionItem.upsert({
-            where: {
-              revisionId_measurementId: {
-                revisionId: revision.id,
-                measurementId,
-              },
-            },
-            create: {
-              revisionId: revision.id,
-              measurementId,
-              originalPieceId: measurement.pieceId,
-              sourceUnitIndex: measurement.unitIndex,
-              action: EstimateRevisionItemAction.REMOVE,
-              reason: dto.reason,
-              reasonNote: dto.note?.trim() || null,
-              originalSnapshot: this.originalRevisionSnapshot(
-                measurement.piece,
-              ),
-            },
-            update: {
-              originalPieceId: measurement.pieceId,
-              sourceUnitIndex: measurement.unitIndex,
-              action: EstimateRevisionItemAction.REMOVE,
-              reason: dto.reason,
-              reasonNote: dto.note?.trim() || null,
-              originalSnapshot: this.originalRevisionSnapshot(
-                measurement.piece,
-              ),
-              proposedPieceInput: Prisma.JsonNull,
-              calculatedSnapshot: Prisma.JsonNull,
-            },
-          });
+        const revision = await this.ensureDraftRevision(jobId, quote, user.id, tx);
+        const original = measurement.piece;
+        const key = { revisionId: revision.id, measurementId };
+        if (dto.action === 'REPLACE') {
+          await this.saveUnitReplacement(revision, measurement, original, dto.piece!,
+            dto.reason!, dto.note?.trim() || null, user.id, tx, previous);
         } else {
-          const { replacementInput, calculated } =
-            await this.calculateReplacementPiece(
-              revision.estimateId,
-              measurement.piece,
-              dto.piece!,
-              tx,
-            );
-          const pricing = await this.calculatedRevisionSnapshot(calculated, tx, measurement.piece);
-          const product = await tx.product.findUnique({
-            where: { id: calculated.idProd },
-            select: { kind: true },
-          });
-
+          const restore = dto.action === 'RESTORE';
+          // Una restauración explícita recupera la unidad del estimado con sus precios guardados.
+          // Nunca modifica la Piece antes de que se apruebe la revisión.
+          const snapshot = this.originalRevisionSnapshot(original) as Prisma.InputJsonObject;
           await tx.installationMeasurement.update({
             where: { id: measurementId },
             data: {
-              widthIn:
-                product?.kind === ProductKind.LINEAR_MATERIAL
-                  ? null
-                  : calculated.width,
-              heightIn: calculated.height,
-              heightLeftIn: calculated.heightLeft,
-              heightRightIn: calculated.heightRight,
-              legHeightIn: calculated.legHeight,
-              sashHeightIn: calculated.sashHeight,
-              windowHeightIn: calculated.windowHeight,
-              doorWidthIn: calculated.doorWidth,
-              doorHeightIn: calculated.doorHeight,
-              leftSideliteWidthIn: calculated.leftSideliteWidth,
-              rightSideliteWidthIn: calculated.rightSideliteWidth,
-              leftPanels: calculated.leftPanels,
-              rightPanels: calculated.rightPanels,
-              panelCount: calculated.panelCount,
-              horizontalHeights: Array.isArray(calculated.horizontalHeights)
-                ? this.jsonValue(calculated.horizontalHeights)
-                : Prisma.JsonNull,
-              lengthIn:
-                product?.kind === ProductKind.LINEAR_MATERIAL
-                  ? calculated.width
-                  : null,
+              ...(restore ? this.unitDimensions(original, original.prod.kind) : {}),
               status: InstallationMeasurementStatus.COMPLETED,
               measuredById: user.id,
               measuredAt: new Date(),
             },
           });
+          const data = {
+            originalPieceId: original.id,
+            sourceUnitIndex: measurement.unitIndex,
+            action: restore ? EstimateRevisionItemAction.UNCHANGED : EstimateRevisionItemAction.REMOVE,
+            reason: restore ? EstimateRevisionChangeReason.REMEASUREMENT : dto.reason!,
+            reasonNote: restore ? null : dto.note?.trim() || null,
+            originalSnapshot: snapshot,
+            proposedPieceInput: restore ? snapshot.pieceInput! : Prisma.JsonNull,
+            calculatedSnapshot: restore ? snapshot.pricing! : Prisma.JsonNull,
+          };
           await tx.estimateRevisionItem.upsert({
-            where: {
-              revisionId_measurementId: {
-                revisionId: revision.id,
-                measurementId,
-              },
-            },
-            create: {
-              revisionId: revision.id,
-              measurementId,
-              originalPieceId: measurement.pieceId,
-              sourceUnitIndex: measurement.unitIndex,
-              action: EstimateRevisionItemAction.REPLACE,
-              reason: dto.reason,
-              reasonNote: dto.note?.trim() || null,
-              originalSnapshot: this.originalRevisionSnapshot(
-                measurement.piece,
-              ),
-              proposedPieceInput: this.jsonValue(replacementInput),
-              calculatedSnapshot: this.jsonValue(pricing),
-            },
-            update: {
-              originalPieceId: measurement.pieceId,
-              sourceUnitIndex: measurement.unitIndex,
-              action: EstimateRevisionItemAction.REPLACE,
-              reason: dto.reason,
-              reasonNote: dto.note?.trim() || null,
-              originalSnapshot: this.originalRevisionSnapshot(
-                measurement.piece,
-              ),
-              proposedPieceInput: this.jsonValue(replacementInput),
-              calculatedSnapshot: this.jsonValue(pricing),
-            },
+            where: { revisionId_measurementId: key },
+            create: { ...key, ...data },
+            update: data,
           });
         }
 
@@ -3862,6 +3974,12 @@ export class InstallationWorkflowService {
         if (!depositPaid || !visitCompleted) {
           throw new BadRequestException('Deposit payment and completed remeasurement are required before submitting the final quote.');
         }
+      }
+      if (!current.estimate.order && status === 'DRAFT' &&
+          !current.revisions.some(r => r.quoteId === current.quotes[0].id) &&
+          this.draftSourceRevision(jobId, current.quotes, current.revisions)) {
+        await this.ensureDraftQuote(jobId, user.id, tx);
+        current = (await this.getJobRecord(jobId, tx))!;
       }
       const pendingMeasurements = current.measurements.filter((measurement) =>
         measurement.status === InstallationMeasurementStatus.PENDING).length;
