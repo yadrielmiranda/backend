@@ -1,7 +1,7 @@
 import { InstallationAddressDto } from './installation-address.dto';
 import { Equals } from 'class-validator';
 import { PartialType } from '@nestjs/mapped-types';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
@@ -12,6 +12,7 @@ import {
   IsNumber,
   IsOptional,
   IsString,
+  Matches,
   MaxLength,
   Min,
   ValidateNested,
@@ -251,6 +252,24 @@ export class InstallationApprovalDto {
   @IsString()
   @MaxLength(1000)
   comment?: string;
+}
+
+export class ChangePermitResponsibilityDto {
+  // Con conversión implícita, el texto "false" activaría un permiso de pago.
+  @Transform(({ obj, key }) => obj[key])
+  @IsBoolean()
+  permitRequested: boolean;
+
+  @Transform(({ obj, key }) => obj[key])
+  @IsInt()
+  @Min(1)
+  expectedQuoteId: number;
+
+  @Transform(({ obj, key }) => obj[key])
+  @IsString()
+  @Matches(/\S/)
+  @MaxLength(120)
+  reason: string;
 }
 
 export class UpdateInstallationPermitDto {

@@ -20,6 +20,7 @@ import {
   AddInstallationLineDto,
   AddInstallationMeasurementDto,
   CancelInstallationDto,
+  ChangePermitResponsibilityDto,
   InstallationApprovalDto,
   InstallationRevisionPieceDto,
   ProposeInstallationMeasurementPieceDto,
@@ -245,6 +246,16 @@ export class InstallationWorkflowController {
     @Req() req: Request,
   ) {
     return this.workflow.customerDecision(id, dto, req.user as AuthUser);
+  }
+
+  @Roles('admin')
+  @Patch('installations/:id/permit-responsibility')
+  changePermitResponsibility(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ChangePermitResponsibilityDto,
+    @Req() req: Request,
+  ) {
+    return this.workflow.changePermitResponsibility(id, dto, req.user as AuthUser);
   }
 
   @Roles('admin', 'operator')

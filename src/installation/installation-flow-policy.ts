@@ -1,5 +1,8 @@
 import {
+  type EstimateRevisionStatus,
   type InstallationJob,
+  type InstallationMeasurementStatus,
+  type InstallationPermit,
   InstallationJobStatus,
   InstallationPermitStatus,
   InstallationQuoteReason,
@@ -9,7 +12,8 @@ import {
   PaymentType,
 } from "@prisma/client";
 import Decimal from "decimal.js";
-import { isMaterialPaymentLocked } from "@/estimates/estimate-lifecycle-policy";
+import { hasEstimatePaymentHistory, isMaterialPaymentLocked } from "@/estimates/estimate-lifecycle-policy";
+import { decimalAmount, paidPrincipal, paymentIsCovered } from "@/payments/payment-accounting";
 
 export function canViewAllInstallations(
   roleName: string | null | undefined,
@@ -243,6 +247,39 @@ type InstallationPayment = Pick<Payment, "type" | "status"> & { stripeSessionId?
 // Earlier permit edits could overwrite CANCELED without clearing the cancellation date.
 export function isInstallationCanceled(job: Pick<InstallationJob, "status" | "canceledAt"> | null) {
   return job?.status === InstallationJobStatus.CANCELED || job?.canceledAt != null;
+}
+
+// Una vez aceptada la remedición, solo se puede cambiar quién tramita el
+// permiso. La solicitud, la cotización aprobada y el depósito siguen bloqueados.
+export function canChangePermitResponsibility(job: Pick<InstallationJob,
+  'id' | 'status' | 'canceledAt' | 'completedAt' | 'dealerMeasurementsAcceptedAt'> & {
+  estimate: {
+    status: { name: string }; order: unknown; paymentPlanSnapshot: unknown;
+    payments: Payment[];
+  };
+  quotes: { status: InstallationQuoteStatus; needsRecalculation: boolean }[];
+  revisions: { status: EstimateRevisionStatus }[];
+  measurements: { status: InstallationMeasurementStatus }[];
+  permit: InstallationPermit | null;
+}) {
+  const { estimate, permit } = job;
+  const quote = job.quotes[0];
+  if (estimate.status?.name !== 'Active' || estimate.order || isInstallationCanceled(job) ||
+      job.completedAt || job.dealerMeasurementsAcceptedAt ||
+      quote?.status !== InstallationQuoteStatus.APPROVED || quote.needsRecalculation ||
+      job.status !== resolveApprovedPreOrderStage(permit, Boolean(estimate.paymentPlanSnapshot))) return false;
+  if (permit && (permit.status !== InstallationPermitStatus.PAYMENT_PENDING ||
+      permit.paidAt || permit.submittedAt || permit.approvedAt || permit.cityFee != null)) return false;
+  if (job.measurements.some(m => m.status === 'PENDING') ||
+      job.revisions.some(r => ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'].includes(r.status))) return false;
+
+  const payments = estimate.payments;
+  if (payments.some(p => p.refundReviewPending || (p.status === PaymentStatus.PENDING && p.stripeSessionId) ||
+      (p.stripePaymentIntentId && !p.stripeSessionId))) return false;
+  const deposit = payments.find(p => p.installationJobId === job.id && p.type === PaymentType.INSTALLATION_DEPOSIT);
+  return Boolean(deposit && deposit.status === PaymentStatus.PAID && paymentIsCovered(deposit) &&
+    paidPrincipal(deposit).gt(0) && decimalAmount(deposit.refundedAmount).isZero() &&
+    !hasEstimatePaymentHistory(payments.filter(p => p !== deposit)));
 }
 
 // Read the same facts from the detail and again under the estimate lock on cancellation.

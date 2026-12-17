@@ -1261,6 +1261,67 @@ describe('Agreement acceptance, access and history', () => {
     });
   });
 
+  describe.each(['detailed', 'total'] as const)('Permit responsibility on a signed %s estimate', mode => {
+    it.each([
+      { width: 48, pendingLink: false, kind: 'CHANGE_ORDER' },
+      { width: 50, pendingLink: false, kind: 'AGREEMENT' },
+      { width: 50, pendingLink: true, kind: 'AGREEMENT' },
+    ])('requires one $kind after remeasurement to $width inches and removal of permit management (pending link: $pendingLink)', async ({
+      width, pendingLink, kind,
+    }) => {
+      const e = installation();
+      const link = mode === 'total' ? e.publicTotalToken : e.publicToken;
+      e.units = 1;
+      e.paymentPlanSnapshot = { version: 1, planId: 1, name: 'Default', definition: defaultPlan };
+      e.installationJob.status = 'DEPOSIT_PAYMENT_PENDING';
+      e.installationJob.quotes[0].status = 'DRAFT';
+      const first = await ready(mode);
+      await service.sign(link, first.id, input(first), {});
+      const original = await service.publicDocument(link, first.id, 'signed');
+
+      e.payments = [{ type: 'INSTALLATION_DEPOSIT', installationJobId: 5, status: 'PAID', baseAmount: '250.00' }];
+      await withAgreementTransaction(f.db, 1, async () => {
+        e.pieces[0].width = width;
+        e.installationJob.status = 'MATERIAL_PAYMENT_PENDING';
+        e.installationJob.quotes[0].status = 'APPROVED';
+      });
+      const unsigned = pendingLink ? await ready(mode) : null;
+      await withAgreementTransaction(f.db, 1, async () => {
+        e.installationJob.permit = null;
+      });
+      if (unsigned) {
+        expect(unsigned.state).toBe('AWAITING_SIGNATURE');
+        await expect(service.sign(link, unsigned.id, input(unsigned), {})).rejects.toThrow('changed');
+      }
+      expect((await service.estimateInfo(1, mode, dealer)).nextSignatureKind).toBe(kind);
+      const updated = await ready(mode);
+      expect(updated.id).not.toBe(unsigned?.id);
+      expect(updated.kind).toBe(kind);
+      expect(updated.baseAgreementId).toBe(kind === 'CHANGE_ORDER' ? first.id : null);
+      expect(await service.publicSnapshot(link, updated.id)).toMatchObject({
+        pieces: [{ width }],
+        installationSummary: { permitIncluded: false, permitFee: null, cityFee: null },
+        paymentSchedule: { total: '2070.00', depositPaid: '250.00', balance: '1820.00', cityFeePending: false },
+      });
+      const info = await service.publicInfo(link, updated.id);
+      if (kind === 'CHANGE_ORDER') {
+        expect(info.changeOrder).toMatchObject({ difference: '-1500.00', newTotal: '2070.00', newIncomplete: false });
+      } else {
+        expect(info.changeOrder).toBeNull();
+      }
+
+      const { payments, create } = paymentHarness(PaymentType.INSTALLMENT, 820);
+      const checkout = () => payments.createCheckoutSessionForPublicToken({ token: link, agreementId: updated.id });
+      await expect(checkout()).rejects.toThrow('Review and sign');
+      expect(create).not.toHaveBeenCalled();
+      await service.sign(link, updated.id, input(updated), {});
+      await expect(checkout()).resolves.toEqual({ url: 'https://checkout.stripe.com/test' });
+      expect(create).toHaveBeenCalledTimes(1);
+      expect((await service.estimateInfo(1, mode, dealer)).history.map(item => item!.id)).toEqual([updated.id, first.id]);
+      expect(await service.publicDocument(link, first.id, 'signed')).toEqual(original);
+    });
+  });
+
   it.each(['detailed', 'total'] as const)(
     'creates a %s City Fee change order against the last signed charges',
     async (mode) => {

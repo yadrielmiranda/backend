@@ -8,7 +8,7 @@ import { networkSnapshot, networkPieceTotals, billingAccountId, canAccessOwner, 
 import { assertNetworkEstimateCanProceed } from '@/dealer-network/network-access';
 import { fulfillmentChanged } from '@/deliveries/estimate-fulfillment-policy';
 import { assertNoOpenMaterialCheckout, assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
-import { CANCELED_ESTIMATE, assertEstimateNotCanceled, estimatePaymentLockSelect, hasEstimatePaymentHistory, isMaterialPaymentLocked } from '@/estimates/estimate-lifecycle-policy';
+import { CANCELED_ESTIMATE, assertEstimateNotCanceled, estimatePaymentLockSelect, hasEstimatePaymentHistory, isMaterialPaymentLocked, paymentReceiptCount } from '@/estimates/estimate-lifecycle-policy';
 import { randomUUID } from 'crypto';
 import { PromotionsService } from '@/promotions/promotions.service';
 import { installationAddress } from './installation-address';
@@ -82,6 +82,7 @@ import type { CreatePieceDto } from '@/pieces/dto/create-piece.dto';
 import { pieceMarkWithSuffix } from '@/pieces/piece.constants';
 import {
   calculateInstallationBalance,
+  canChangePermitResponsibility,
   canOwnerEditInstallationEstimate,
   canEditUnpaidWaivedInstallation,
   isInstallationRequestLocked,
@@ -98,6 +99,7 @@ import {
   AddInstallationLineDto,
   AddInstallationMeasurementDto,
   CancelInstallationDto,
+  ChangePermitResponsibilityDto,
   InstallationAppointmentResponse,
   InstallationApprovalDto,
   InstallationRevisionPieceDto,
@@ -533,6 +535,8 @@ export class InstallationWorkflowService {
     const paymentSchedule = await getPaymentSchedule(this.prisma, job.estimateId);
     return {
       ...job,
+      canChangePermitResponsibility: user.role?.name === 'admin' &&
+        await this.permitChangeAvailable(job, this.prisma),
       ...paidInstallationCancellationAccess(
         job,
         isPrivileged(user) && job.estimate.status?.name !== CANCELED_ESTIMATE,
@@ -2079,18 +2083,7 @@ export class InstallationWorkflowService {
       );
     }
 
-    let permitFee: Prisma.Decimal | null = null;
-    if (dto.permitRequested) {
-      const parameter = await tx.globalParameter.findUnique({
-        where: { key: GlobalParameterKey.INSTALLATION_PERMIT_FEE },
-      });
-      if (!parameter || new Decimal(parameter.value.toString()).lte(0)) {
-        throw new BadRequestException(
-          'Configure a positive Installation Permit Fee before requesting a permit.',
-        );
-      }
-      permitFee = parameter.value;
-    }
+    const permitFee = dto.permitRequested ? await this.configuredPermitFee(tx) : null;
 
     const job = await tx.installationJob.create({
       data: {
@@ -2537,19 +2530,11 @@ export class InstallationWorkflowService {
       }
 
       if (dto.permitRequested && !job.permit) {
-        const parameter = await tx.globalParameter.findUnique({
-          where: { key: GlobalParameterKey.INSTALLATION_PERMIT_FEE },
-        });
-        if (!parameter || new Decimal(parameter.value.toString()).lte(0)) {
-          throw new BadRequestException(
-            'Configure a positive Installation Permit Fee before requesting a permit.',
-          );
-        }
         await tx.installationPermit.create({
           data: {
             jobId,
             status: InstallationPermitStatus.PAYMENT_PENDING,
-            permitFeeSnapshot: parameter.value,
+            permitFeeSnapshot: await this.configuredPermitFee(tx),
           },
         });
       } else if (!dto.permitRequested && job.permit) {
@@ -4680,6 +4665,75 @@ export class InstallationWorkflowService {
       actorId: user.id,
     });
     return result;
+  }
+
+  private async permitChangeAvailable(
+    job: Prisma.InstallationJobGetPayload<{ include: typeof jobInclude }>,
+    db: PrismaTransactionClient,
+  ) {
+    if (!canChangePermitResponsibility(job)) return false;
+    // Consultar recibos y revisiones solo para candidatos. Un intento cancelado
+    // puede conservar un abono anterior aunque ya no haya sesión activa.
+    const estimate = await db.estimate.findUnique({
+      where: { id: job.estimateId },
+      select: {
+        materialRevisions: { where: { activeSlot: 1 }, select: { id: true }, take: 1 },
+        payments: { where: { type: { not: PaymentType.INSTALLATION_DEPOSIT } }, select: paymentReceiptCount },
+      },
+    });
+    return Boolean(estimate && !estimate.materialRevisions?.length &&
+      !estimate.payments.some(p => p._count?.receipts > 0));
+  }
+
+  private async configuredPermitFee(tx: PrismaTransactionClient) {
+    const parameter = await tx.globalParameter.findUnique({
+      where: { key: GlobalParameterKey.INSTALLATION_PERMIT_FEE },
+    });
+    if (!parameter || new Decimal(parameter.value.toString()).lte(0)) {
+      throw new BadRequestException('Configure a positive Installation Permit Fee before requesting a permit.');
+    }
+    return parameter.value;
+  }
+
+  async changePermitResponsibility(jobId: number, dto: ChangePermitResponsibilityDto, user: AuthUser) {
+    if (user.role?.name !== 'admin') throw new ForbiddenException('Only administrators can change permit responsibility.');
+    const reason = dto.reason?.trim();
+    if (!reason || reason.length > 120) throw new BadRequestException('Enter a reason for changing permit responsibility.');
+
+    // La firma, los pagos y las revisiones toman el mismo bloqueo del estimado.
+    // El cierre de esta transacción sincroniza las cuotas y los acuerdos vigentes.
+    await this.withAgreementJobTransaction(jobId, async tx => {
+      const job = await this.getJobRecord(jobId, tx);
+      if (!job) throw new NotFoundException('Installation job not found.');
+      if (job.quotes[0]?.id !== dto.expectedQuoteId || dto.permitRequested !== !job.permit ||
+          !await this.permitChangeAvailable(job, tx)) {
+        throw new ConflictException('Permit responsibility cannot be changed at this stage. Refresh the installation.');
+      }
+
+      // Sin permiso de la empresa, se utiliza el mismo estado que al elegir
+      // gestión independiente en la solicitud original.
+      let permit = null;
+      if (job.permit) {
+        await tx.installationPermit.delete({ where: { jobId } });
+      } else {
+        permit = await tx.installationPermit.create({ data: {
+          jobId, status: InstallationPermitStatus.PAYMENT_PENDING,
+          permitFeeSnapshot: await this.configuredPermitFee(tx),
+        } });
+      }
+      const status = resolveApprovedPreOrderStage(permit, Boolean(job.estimate.paymentPlanSnapshot));
+      if (status !== job.status) await tx.installationJob.update({ where: { id: jobId }, data: { status } });
+      await tx.eventLog.create({ data: {
+        action: 'UPDATE', entityType: 'InstallationJob', entityId: jobId, userId: user.id,
+        message: `Permit responsibility: ${permit ? 'customer to company' : 'company to customer'}. ${reason}`,
+        tempLog: { create: {
+          before: { permitFee: job.permit?.permitFeeSnapshot.toString() ?? null, notes: job.permit?.notes ?? null },
+          after: { permitFee: permit?.permitFeeSnapshot.toString() ?? null },
+          meta: { quoteId: dto.expectedQuoteId },
+        } },
+      } });
+    });
+    return this.findJob(jobId, user);
   }
 
   async updatePermit(
