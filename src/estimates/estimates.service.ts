@@ -10,6 +10,7 @@ import {
   assertNoEstimatePaymentHistory, hasEstimatePaymentHistory, isMaterialPaymentLocked,
   estimatePaymentLockSelect, paymentBlockingEstimateExpiry, paymentReceiptCount,
 } from './estimate-lifecycle-policy';
+import { firstPaymentExpiresAt } from './estimate-payment-expiry';
 import { canDeleteEstimateInstallation } from './estimate-deletion-policy';
 import { canViewEstimateFulfillment, fulfillmentState, reportFulfillmentSummary } from '@/deliveries/estimate-fulfillment-policy';
 import { isUUID } from 'class-validator';
@@ -167,6 +168,7 @@ type PieceWithRelations = Piece & {
 export type EstimateWithRelations = Estimate & {
   fulfillmentSummary?: ReturnType<typeof reportFulfillmentSummary>;
   materialPaymentLocked?: boolean;
+  firstPaymentExpiresAt?: Date | null;
   installationAllowsMaterialEdit?: boolean;
   networkProfitBreakdown?: NetworkProfitBreakdown | null;
   dealerEarnings?: DealerEarningsSummary | null;
@@ -440,6 +442,7 @@ export class EstimatesService {
     const { customerCharges: _customerCharges, ...estimateResult } = estimate;
     return {
       ...estimateResult,
+      firstPaymentExpiresAt: firstPaymentExpiresAt(estimate),
       ...estimatePaymentState(estimate.payments),
       ...await buildDetailProfitReport(tx, estimate),
       dealerNetwork: networkPresentation(estimate),
@@ -1036,6 +1039,7 @@ export class EstimatesService {
 
     return {
       ...(estimateResult as any),
+      firstPaymentExpiresAt: firstPaymentExpiresAt(estimate),
       ...(fulfillmentSummary && { fulfillmentSummary }),
       ...(operatorView && {
         installationAllowsMaterialEdit: !installationJob ||
@@ -1098,6 +1102,7 @@ export class EstimatesService {
       }
       return {
         ...result,
+        firstPaymentExpiresAt: firstPaymentExpiresAt(estimate),
         ...estimatePaymentState(estimate.payments),
         ...paymentLinkReadiness,
         ...buildMaterialEarningsReportForRead(estimate),
@@ -2932,7 +2937,11 @@ export class EstimatesService {
         meta: { source: reactivating ? 'EstimatesService.reactivateEstimate' : 'EstimatesService.recalculateEstimate' },
       }, tx);
 
-      return { ...refreshedEstimate, materialPaymentLocked: isMaterialPaymentLocked(beforeEstimate.payments) };
+      return {
+        ...refreshedEstimate,
+        firstPaymentExpiresAt: refreshedEstimate.expiresAt,
+        materialPaymentLocked: isMaterialPaymentLocked(beforeEstimate.payments),
+      };
     }, { allowCanceled: reactivating, timeout: 30_000 });
 
     return result as EstimateWithRelations;

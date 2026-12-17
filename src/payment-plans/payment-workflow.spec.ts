@@ -486,6 +486,103 @@ describe('First payment fulfillment through the payment controller', () => {
   });
 });
 
+const expiredEstimateError = {
+  status: 409,
+  response: {
+    code: 'ESTIMATE_EXPIRED',
+    message: 'This estimate has expired. Recalculate it before starting a new payment.',
+  },
+};
+const fiveMinutesAgo = () => new Date(Date.now() - 5 * 60_000);
+
+describe('Estimate deadline through the payment controller', () => {
+  const admin = { user: { id: 1, role: { name: 'admin' } } } as any;
+  const cash = { reference: 'FIRST-1', method: PaymentMethod.CASH, fundsVerified: true as const };
+
+  describe.each(['private', 'public', 'manual'] as const)('%s first payment', entry => {
+    it.each([
+      [PaymentType.INSTALLMENT, 'Active'],
+      [PaymentType.MATERIAL, 'Active'],
+      [PaymentType.INSTALLATION_DEPOSIT, 'Active'],
+      [PaymentType.INSTALLATION_DEPOSIT, 'Expired'],
+    ] as const)('blocks %s on an expired estimate still marked %s', async (type, status) => {
+      const deposit = type === PaymentType.INSTALLATION_DEPOSIT;
+      const f = fixture({ mode: entry === 'public' ? 'INTERNAL' : 'EXTERNAL',
+        material: 980, threshold: 1000, installation: deposit ? 2000 : 0, deposit: 0 });
+      const controller = new PaymentsController(f.service);
+      f.estimate.status.name = status;
+      f.estimate.expiresAt = status === 'Expired' ? null : fiveMinutesAgo();
+      if (type === PaymentType.MATERIAL) f.estimate.paymentPlanSnapshot = null;
+      if (deposit) Object.assign(f.estimate.installationJob, {
+        status: 'DEPOSIT_PAYMENT_PENDING', depositAmountSnapshot: decimal(250),
+        installationAddressConfirmedAt: new Date(), quotes: [{ status: 'DRAFT', total: decimal(2000) }],
+      });
+      const dto = { type, sequence: 1, fulfillmentRevision: f.estimate.fulfillment?.revision,
+        installationDepositTermsAccepted: deposit };
+      const start = () => entry === 'public'
+        ? controller.createPublicCheckoutSession(f.estimate.publicToken, dto)
+        : entry === 'manual'
+          ? controller.recordManualPayment({ ...dto, ...cash, estimateId: 1 }, admin)
+          : controller.createCheckoutSession({ ...dto, estimateId: 1 }, { user: f.actor } as any);
+      await expect(start()).rejects.toMatchObject(expiredEstimateError);
+      if (entry === 'public') {
+        await expect(controller.getPublicPaymentContext(f.estimate.publicToken)).resolves.toMatchObject({
+          enabled: true, status: 'expired', payment: null, expirationReason: 'estimate',
+        });
+      }
+      expect(f.createSession).not.toHaveBeenCalled();
+      expect(f.tx.payment.upsert).not.toHaveBeenCalled();
+      expect(f.tx.installationJob.update).not.toHaveBeenCalled();
+      expect(f.tx.estimate.update).not.toHaveBeenCalled();
+      expect(f.ledger.receipts).toHaveLength(0);
+      expect(f.estimate.order).toBeNull();
+    });
+  });
+
+  it.each([false, true])('keeps an otherwise payable public estimate available (dated=%s)', async dated => {
+    const f = fixture({ mode: 'INTERNAL', installation: 0, deposit: 0 });
+    f.estimate.expiresAt = dated ? new Date(Date.now() + 60_000) : null;
+    const controller = new PaymentsController(f.service);
+    await controller.createPublicCheckoutSession(f.estimate.publicToken, {
+      type: PaymentType.INSTALLMENT, sequence: 1, fulfillmentRevision: pickupRevision,
+    });
+    expect(f.createSession).toHaveBeenCalledTimes(1);
+    expect(f.estimate.payments[0].baseAmount.toFixed(2)).toBe('4000.00');
+  });
+
+  it('keeps an expired promotion distinct from the ordinary estimate deadline', async () => {
+    const f = fixture({ mode: 'INTERNAL', installation: 0, deposit: 0 });
+    f.estimate.expiresAt = f.estimate.promotionExpiresAt = fiveMinutesAgo();
+    const context = await new PaymentsController(f.service).getPublicPaymentContext(f.estimate.publicToken);
+    expect(context).toMatchObject({ status: 'expired', payment: null });
+    expect(context).not.toMatchObject({ expirationReason: 'estimate' });
+  });
+
+  it('keeps a paid deposit credited to its active installation after the deadline', async () => {
+    const f = fixture({ mode: 'INTERNAL' });
+    f.estimate.payments[0].installationJobId = f.estimate.installationJob.id;
+    f.estimate.expiresAt = fiveMinutesAgo();
+    const controller = new PaymentsController(f.service);
+    await controller.createPublicCheckoutSession(f.estimate.publicToken, { type: PaymentType.INSTALLMENT, sequence: 1 });
+    expect(f.estimate.payments[1].baseAmount.toFixed(2)).toBe('4750.00');
+  });
+
+  it('allows the rest of a partial payment and the later order balance after the deadline', async () => {
+    const f = fixture({ installation: 0, deposit: 0 });
+    const controller = new PaymentsController(f.service);
+    const dto = { ...cash, estimateId: 1, type: PaymentType.INSTALLMENT, fulfillmentRevision: pickupRevision };
+    await controller.recordManualPayment({ ...dto, expectedBalance: 8000, customAmount: 1000 }, admin);
+    expect(f.estimate.order).toBeNull();
+    f.estimate.expiresAt = fiveMinutesAgo();
+    await controller.recordManualPayment({ ...dto, sequence: 1, reference: 'FIRST-2' }, admin);
+    expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    f.estimate.order.status.name = 'Ready to pick up';
+    await controller.recordManualPayment({ ...dto, sequence: 2, reference: 'FINAL' }, admin);
+    expect(f.ledger.receipts.map(row => row.baseAmount.toFixed(2))).toEqual(['1000.00', '3000.00', '4000.00']);
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe('0.00');
+  });
+});
+
 describe('Material-only threshold through payment collection', () => {
   it.each([false, true])('collects the full initial installment with an arbitrary threshold (public=%s)', async internal => {
     const f = fixture({ material: 240, installation: 0, deposit: 0, threshold: 275.50, mode: internal ? 'INTERNAL' : 'EXTERNAL' });
@@ -1039,6 +1136,21 @@ describe('Canceled installation after a paid remeasurement deposit', () => {
     expect(buildPaymentSchedule(f.estimate)).toMatchObject({
       total, paid: initial, balance: remaining, canRelease: remaining === '0.00',
     });
+  });
+
+  it('enforces the estimate deadline when only the retained remeasurement deposit was paid', async () => {
+    const f = await paidDeposit();
+    await f.cancel();
+    f.estimate.expiresAt = fiveMinutesAgo();
+    const controller = new PaymentsController(f.service);
+    await expect(controller.getPublicPaymentContext(f.estimate.publicToken)).resolves.toMatchObject({
+      status: 'expired', payment: null, expirationReason: 'estimate',
+    });
+    await expect(f.manual(1)).rejects.toMatchObject(expiredEstimateError);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '0.00', balance: '1000.00' });
+    expect(f.ledger.receipts).toHaveLength(1);
+    expect(f.ledger.refunds).toHaveLength(0);
+    expect(f.estimate.order).toBeNull();
   });
 
   it('requires all remaining material after a partial payment below the threshold', async () => {
@@ -2480,6 +2592,86 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     return { ...f, sessions, retrieve, expire, checkout, confirm };
   }
 
+  it('preserves checkout if the estimate deadline passes while verifying the session for a manual payment', async () => {
+    const f = cardFixture(false, 1000);
+    f.estimate.expiresAt = new Date(Date.now() + 60_000);
+    await f.checkout(500, 1000);
+    const clock = jest.spyOn(Date, 'now');
+    f.retrieve.mockImplementationOnce(async id => {
+      clock.mockReturnValue(+f.estimate.expiresAt);
+      return f.sessions.get(id);
+    });
+    try {
+      await expect(manualCustom(f, 500, 1000)).rejects.toMatchObject(expiredEstimateError);
+      expect(f.retrieve).toHaveBeenCalledWith('cs_custom_1');
+      expect(f.expire).not.toHaveBeenCalled();
+      expect(f.ledger.receipts).toHaveLength(0);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  describe.each([false, true])('Estimate deadline during checkout (public=%s)', internal => {
+    async function started() {
+      const f = cardFixture(internal, 1000);
+      const controller = new PaymentsController(f.service);
+      const selection = { type: PaymentType.INSTALLMENT, expectedBalance: 1000, fulfillmentRevision: pickupRevision };
+      const pay = (customAmount: number) => internal
+        ? controller.createPublicCheckoutSession(f.estimate.publicToken, { ...selection, customAmount })
+        : controller.createCheckoutSession({ ...selection, estimateId: 1, customAmount }, { user: f.actor } as any);
+      f.estimate.expiresAt = new Date(Date.now() + 60_000);
+      await pay(500);
+      f.estimate.expiresAt = fiveMinutesAgo();
+      return { ...f, controller, selection, pay, session: f.sessions.get('cs_custom_1') };
+    }
+
+    it('resumes only the same open checkout and never closes it for a replacement or manual payment', async () => {
+      const f = await started();
+      await expect(f.pay(500)).resolves.toMatchObject({ url: f.session.url });
+      await expect(f.pay(300)).rejects.toMatchObject(expiredEstimateError);
+      await expect(f.controller.recordManualPayment({
+        ...f.selection, estimateId: 1, customAmount: 500, reference: 'MANUAL-1',
+        method: PaymentMethod.CASH, fundsVerified: true,
+      }, { user: admin } as any)).rejects.toMatchObject(expiredEstimateError);
+      expect(f.expire).not.toHaveBeenCalled();
+      expect(f.createSession).toHaveBeenCalledTimes(1);
+      expect(f.estimate.payments).toMatchObject([{ status: 'PENDING', stripeSessionId: f.session.id }]);
+      expect(f.ledger.receipts).toHaveLength(0);
+    });
+
+    it('does not recreate a checkout that has already expired at Stripe', async () => {
+      const f = await started();
+      f.session.status = 'expired';
+      await expect(f.pay(500)).rejects.toMatchObject(expiredEstimateError);
+      expect(f.createSession).toHaveBeenCalledTimes(1);
+      expect(f.ledger.receipts).toHaveLength(0);
+    });
+
+    it('rejects an advance on the second installment while the original checkout is still open', async () => {
+      const f = await started();
+      const advance = internal
+        ? f.controller.createPublicCheckoutSession(f.estimate.publicToken, {
+            items: [{ type: PaymentType.INSTALLMENT, sequence: 2 }], expectedBalance: 500, fulfillmentRevision: pickupRevision,
+          })
+        : f.controller.createCheckoutSession({ ...f.selection, estimateId: 1, payFullBalance: true }, { user: f.actor } as any);
+      await expect(advance).rejects.toMatchObject(expiredEstimateError);
+      expect(f.expire).not.toHaveBeenCalled();
+      expect(f.createSession).toHaveBeenCalledTimes(1);
+      expect(f.estimate.payments).toMatchObject([{ sequence: 1, status: 'PENDING', stripeSessionId: f.session.id }]);
+    });
+
+    it('reconciles a completed checkout without creating another charge', async () => {
+      const f = await started();
+      Object.assign(f.session, { status: 'complete', payment_status: 'paid' });
+      await f.pay(500);
+      expect(f.createSession).toHaveBeenCalledTimes(1);
+      expect(f.expire).not.toHaveBeenCalled();
+      expect(f.ledger.receipts).toMatchObject([{ stripeSessionId: f.session.id }]);
+      expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+      expect(buildPaymentSchedule(f.estimate)?.paid).toBe('500.00');
+    });
+  });
+
   function materialAccess(f: ReturnType<typeof cardFixture>) {
     f.estimate.pieces = [{ id: 11, mark: 'A', qty: 2, dealerMarkup: decimal(0) }];
     if (f.estimate.dealerModeSnapshot === 'INTERNAL') {
@@ -2721,6 +2913,23 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     await f.checkout(300, 9141.28); await f.confirm('cs_custom_2');
     expect(f.ledger.receipts.map(receipt => receipt.paymentMethod)).toEqual(['CARD', 'CHECK', 'CARD']);
     expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '1800.00', balance: '8841.28' });
+    expect(f.estimate.order).toBeNull();
+  });
+
+  it('keeps refund review and replacement collection available past the estimate deadline', async () => {
+    const f = cardFixture(false, 1000);
+    await f.checkout(100, 1000);
+    await f.confirm('cs_custom_1');
+    const charge = (await f.stripe.paymentIntents.retrieve('pi_cs_custom_1') as any).latest_charge;
+    await reconcileChargeRefunds(f.tx, charge, [{ id: 're_full', charge: charge.id, amount: charge.amount_captured,
+      currency: 'usd', status: 'succeeded', created: 1700000200 } as any]);
+    f.estimate.expiresAt = fiveMinutesAgo();
+    await expect(manualCustom(f, 100, 1000)).rejects.toThrow('not available');
+    await f.service.reviewRefund(1, 're_full', { note: 'Collect the remaining principal',
+      allocations: f.ledger.allocations.map(allocation => ({ id: allocation.id, creditAmount: 0 })) }, admin);
+    await manualCustom(f, 100, 1000);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '100.00', balance: '900.00' });
+    expect(f.ledger.receipts).toHaveLength(2);
     expect(f.estimate.order).toBeNull();
   });
 

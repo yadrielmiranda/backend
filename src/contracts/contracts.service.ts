@@ -17,8 +17,7 @@ import {
 import { Prisma } from '@prisma/client';
 import { MaterialRevisionsService } from '@/estimates/material-revisions/material-revisions.service';
 import { CANCELED_ESTIMATE } from '@/estimates/estimate-lifecycle-policy';
-import { hasRetainedInstallationDeposit } from '@/payment-plans/payment-plan';
-import { paidPrincipal, paymentIsCovered } from '@/payments/payment-accounting';
+import { hasConfirmedProjectPayment } from '@/estimates/estimate-payment-expiry';
 import { promotionExpired } from '@/promotions/promotion-pricing';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -77,23 +76,6 @@ const staleMessage =
 type AgreementEstimate = Prisma.EstimateGetPayload<{
   include: typeof agreementEstimateInclude;
 }>;
-
-function hasConfirmedProjectPayment(estimate: AgreementEstimate) {
-  const job = estimate.installationJob;
-  return estimate.payments.some((payment) => {
-    if (payment.refundReviewPending || !paidPrincipal(payment).gt(0)) return false;
-    // A new checkout can leave a partially paid installment in PENDING.
-    if (payment.type === 'MATERIAL' || payment.type === 'INSTALLMENT') return true;
-    return (
-      payment.type === 'INSTALLATION_DEPOSIT' &&
-      job != null &&
-      job.status !== 'CANCELED' &&
-      payment.installationJobId === job.id &&
-      !hasRetainedInstallationDeposit(estimate) &&
-      paymentIsCovered(payment)
-    );
-  });
-}
 
 @Injectable()
 export class ContractsService {

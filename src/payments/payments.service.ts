@@ -3,7 +3,10 @@ import { networkSnapshot, billingAccountId, billingEstimate } from '@/dealer-net
 import { estimateNewBusinessBlocked } from '@/dealer-network/network-access';
 import { assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
 import { CANCELED_ESTIMATE, assertNoEstimatePaymentHistory } from '@/estimates/estimate-lifecycle-policy';
-import { canCollectInstallmentBalance, cents, hasRefundHistory, paidPrincipal, paymentIsCovered, remainingRefundBalance } from './payment-accounting';
+import {
+  assertNewPaymentAllowed, estimateExpiredError, firstPaymentExpired, firstPaymentExpiresAt, hasPendingCheckout,
+} from '@/estimates/estimate-payment-expiry';
+import { type AccountedPayment, canCollectInstallmentBalance, cents, hasRefundHistory, paidPrincipal, paymentIsCovered, remainingRefundBalance } from './payment-accounting';
 import { reconcileChargeRefunds, recordManualReceipt, recordStripeReceipt, refreshPaymentAccounting } from './payment-ledger';
 import { stripePaymentMethod } from './stripe-payment-method';
 import { reconcileStripeProcessingCost } from './processing-costs';
@@ -69,6 +72,7 @@ const MATERIAL_ACCEPTANCE_TEXT =
 
 type UnavailablePublicPaymentContext = {
   enabled: boolean; status: 'not_applicable' | 'expired' | 'canceled' | 'unavailable'; payment: null;
+  expirationReason?: 'estimate';
   payments?: never; fullBalance?: never; checkouts?: never;
   installmentCheckouts?: never; schedule?: never; agreement?: never;
   materialRevisionPending?: never;
@@ -1167,6 +1171,8 @@ export class PaymentsService {
       if (await estimateNewBusinessBlocked(tx, estimate))
         return { enabled: true, status: 'unavailable', payment: null } as UnavailablePublicPaymentContext;
       if (promotionExpired(estimate)) return { enabled: true, status: 'expired', payment: null } as UnavailablePublicPaymentContext;
+      if (firstPaymentExpired(estimate) && !hasPendingCheckout(estimate))
+        return { enabled: true, status: 'expired', expirationReason: 'estimate', payment: null } as UnavailablePublicPaymentContext;
       const agreement = await getAgreementPaymentRequirement(tx, estimate.id, token);
       const schedule = await getPaymentSchedule(tx, estimate.id);
       const options = await this.publicPaymentOptions(tx, estimate, schedule);
@@ -1188,6 +1194,7 @@ export class PaymentsService {
         ...publicFulfillment(estimate, token),
         installmentCheckouts: checkouts.filter(c => c.items.every(p => p.type === PaymentType.INSTALLMENT))
           .map(({ items, ...rest }) => ({ ...rest, sequences: items.map(p => p.sequence) })),
+        firstPaymentExpiresAt: firstPaymentExpiresAt(estimate),
         promotionExpiresAt: estimate.promotionExpiresAt, expiresAt: estimate.expiresAt, promotionLockedAt: estimate.promotionLockedAt,
         payment,
       };
@@ -1218,6 +1225,7 @@ export class PaymentsService {
     }
     if (params.sequence !== undefined && params.type === undefined) throw new BadRequestException('Payment type is required with a sequence.');
     const publicContext = await this.getPublicPaymentContext(params.token);
+    if (publicContext.status === 'expired' && publicContext.expirationReason === 'estimate') throw estimateExpiredError();
     if (!publicContext.enabled || !publicContext.payment) {
       throw new ConflictException('There is no payment due on this link.');
     }
@@ -1422,6 +1430,7 @@ export class PaymentsService {
       }
       if (session.status === 'open') {
         await this.requireDeliveryReviewBeforeCheckout(tx, contexts, request);
+        assertNewPaymentAllowed(contexts[0].estimate);
         try {
           await this.stripe.checkout.sessions.expire(sessionId);
         } catch (error) {
@@ -1618,6 +1627,7 @@ export class PaymentsService {
         throw new ConflictException(`${type} payment is already paid.`);
       }
 
+      assertNewPaymentAllowed(context.estimate);
       await this.requireDeliveryReviewBeforeCheckout(tx, contexts, params);
       await this.retainInstallationChoice(tx, context);
       if (contexts.some(selected => selected.processingComponents?.installationShare?.basis)) {
@@ -1719,6 +1729,8 @@ export class PaymentsService {
         payments.push(payment);
       }
 
+      // The previous session lookup and local writes can cross the deadline.
+      assertNewPaymentAllowed(context.estimate);
       const session = await this.stripe.checkout.sessions.create({
         mode: 'payment',
         ui_mode: 'hosted_page',
@@ -1903,14 +1915,15 @@ export class PaymentsService {
   }
 
   private async closeStripeCheckoutBeforePaymentChange(
-    payment: {
+    payment: AccountedPayment & {
       id: number;
       status: PaymentStatus;
       stripeSessionId: string | null;
     },
-    requireConfirmedClosure = false,
-    allowRefundRecovery = false,
+    options: { requireConfirmedClosure?: boolean; manualEstimate?: SelectedPaymentContext['estimate'] },
   ) {
+    const { requireConfirmedClosure, manualEstimate } = options;
+    const allowRefundRecovery = manualEstimate && hasRefundHistory(payment) && !payment.refundReviewPending;
     if (payment.status === PaymentStatus.PAID && !allowRefundRecovery) {
       throw new ConflictException('This charge is already paid.');
     }
@@ -1955,6 +1968,7 @@ export class PaymentsService {
       );
     }
     if (session.status === 'open') {
+      if (manualEstimate) assertNewPaymentAllowed(manualEstimate);
       try {
         await this.stripe.checkout.sessions.expire(session.id);
       } catch (error) {
@@ -1991,7 +2005,7 @@ export class PaymentsService {
         continue;
       // Reutiliza el cierre seguro: un pago confirmado o en procesamiento
       // impide continuar. No se elimina ni se modifica un pago realizado.
-      await this.closeStripeCheckoutBeforePaymentChange(payment, true);
+      await this.closeStripeCheckoutBeforePaymentChange(payment, { requireConfirmedClosure: true });
       await this.closeUnpaidCheckoutSession(
         payment.stripeSessionId,
         PaymentStatus.CANCELED,
@@ -2074,6 +2088,8 @@ export class PaymentsService {
     } satisfies AuthUser;
 
     const previews = await this.prisma.$transaction(tx => this.selectedPaymentContexts(tx, params, ownerUser, true));
+    // A manual payment must never replace an in-flight card payment after expiry.
+    assertNewPaymentAllowed(previews[0].estimate);
     assertCheckoutFulfillment(previews[0].estimate, params);
     if (previews.some(c => c.requiresCityFeeAcceptance) && params.cityFeeAccepted !== true) {
       throw new BadRequestException('Confirm customer acceptance of the City Fee adjustment.');
@@ -2087,7 +2103,7 @@ export class PaymentsService {
         // checkout. Its next installment balance is revalidated under lock below.
         if (params.type === PaymentType.INSTALLMENT && preview.installmentBalance?.gt(0) &&
           canCollectInstallmentBalance(existingPayment, hasRetainedInstallationDeposit(preview.estimate))) continue;
-        await this.closeStripeCheckoutBeforePaymentChange(existingPayment, false, hasRefundHistory(existingPayment) && !existingPayment.refundReviewPending);
+        await this.closeStripeCheckoutBeforePaymentChange(existingPayment, { manualEstimate: preview.estimate });
         if (existingPayment.stripeSessionId) await this.closeUnpaidCheckoutSession(
           existingPayment.stripeSessionId, PaymentStatus.CANCELED,
         );
@@ -2112,6 +2128,7 @@ export class PaymentsService {
         priorPayments.set(context.paymentSequence, current);
       }
       const before = await readInstallmentNoticeEligibility(tx, params.estimateId, [], { includePreOrder: true });
+      assertNewPaymentAllowed(contexts[0].estimate);
       const paymentIds: number[] = [];
       let collectionSource: string | undefined;
       for (const context of contexts) {

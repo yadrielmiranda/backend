@@ -3,6 +3,7 @@ import { fulfillmentInclude } from '@/deliveries/estimate-fulfillment-policy';
 import { assertNetworkEstimateCanProceed } from '@/dealer-network/network-access';
 import { assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
 import { assertEstimateNotCanceled } from '@/estimates/estimate-lifecycle-policy';
+import { assertNewPaymentAllowed, hasPendingCheckout } from '@/estimates/estimate-payment-expiry';
 import { decimalAmount, hasRefundHistory, paidPrincipal, remainingRefundBalance } from '@/payments/payment-accounting';
 import { advanceProcessingComponents, buildInstallationProcessingShare, withInstallationProcessingShare, installmentProcessingComponents, refundedProcessingComponents, singleProcessingComponent, type ProcessingComponents } from '@/payments/processing-cost-snapshot';
 import { installmentContext, scheduleAmounts } from '@/payment-plans/payment-schedule';
@@ -80,6 +81,7 @@ export async function getCheckoutPaymentContext(
   if (!options.preview && [PaymentType.MATERIAL, PaymentType.INSTALLMENT, PaymentType.INSTALLATION, PaymentType.PERMIT].includes(type as any))
     await assertNoPendingMaterialRevision(tx, estimateId);
   if (promotionExpired(estimate)) throw new BadRequestException(expiredPromotionMessage);
+  if (!hasPendingCheckout(estimate)) assertNewPaymentAllowed(estimate);
 
   const job =
     estimate.installationJob?.status === InstallationJobStatus.CANCELED
