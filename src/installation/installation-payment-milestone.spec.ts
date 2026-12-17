@@ -56,8 +56,12 @@ function fixture(releasePaid = true) {
         job.appointments.push(appointment);
         return appointment;
       }),
-      update: jest.fn(async ({ where, data }) => Object.assign(job.appointments.find(ap => ap.id === where.id), data)),
-      updateMany: jest.fn(async () => ({ count: 0 })),
+      updateMany: jest.fn(async ({ where, data }) => {
+        const matches = job.appointments.filter(ap =>
+          Object.entries(where).every(([key, value]) => ap[key] === value));
+        matches.forEach(ap => Object.assign(ap, data));
+        return { count: matches.length };
+      }),
     },
     installationPermit: { findUnique: jest.fn(async () => job.permit) },
     orderStatus: { findUnique: jest.fn(async () => ({ id: 6, name: 'Installation in progress' })) },
@@ -91,6 +95,7 @@ describe('Installation scheduling follows the payment plan', () => {
     await f.workflow.proposeAppointment(20, { type: 'INSTALLATION', startsAt: '2026-09-25T13:00:00Z' }, admin);
     expect(f.job.status).toBe('SCHEDULING');
     await f.workflow.respondAppointment(31, { response: InstallationAppointmentResponse.ACCEPT }, { id: 7, role: { name: 'client' } } as AuthUser);
+    expect(f.job.appointments[0].status).toBe('ACCEPTED');
     expect(f.job.status).toBe('SCHEDULED');
     await f.workflow.startJob(20, admin);
     expect(f.job.status).toBe('IN_PROGRESS');

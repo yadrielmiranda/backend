@@ -133,6 +133,42 @@ const REMEASUREMENT_IN_PROGRESS_STATUSES = new Set<InstallationJobStatus>([
   InstallationJobStatus.MEASUREMENT_PENDING,
 ]);
 
+const appointmentStages: Record<InstallationAppointmentType, InstallationJobStatus[]> = {
+  REMEASUREMENT: [
+    InstallationJobStatus.MEASUREMENT_SCHEDULING,
+    InstallationJobStatus.MEASUREMENT_SCHEDULED,
+  ],
+  INSTALLATION: [
+    InstallationJobStatus.INSTALLATION_PAID,
+    InstallationJobStatus.SCHEDULING,
+    InstallationJobStatus.SCHEDULED,
+  ],
+};
+
+const appointmentJobSelect = {
+  estimateId: true,
+  status: true,
+  canceledAt: true,
+  estimate: {
+    select: { idUser: true, number: true, status: { select: { name: true } } },
+  },
+} as const;
+
+const PROPOSAL_NOT_PENDING = 'This appointment proposal is no longer awaiting a response.';
+
+function assertAppointmentStage(
+  job: Prisma.InstallationJobGetPayload<{ select: typeof appointmentJobSelect }>,
+  type: InstallationAppointmentType,
+) {
+  assertEstimateNotCanceled(job.estimate);
+  if (isInstallationCanceled(job)) {
+    throw new ConflictException('This appointment is no longer available because the installation was canceled.');
+  }
+  if (!appointmentStages[type].includes(job.status)) {
+    throw new ConflictException('This appointment is no longer available at the current installation stage.');
+  }
+}
+
 function preserveRemeasurementStage(
   status: InstallationJobStatus,
 ): InstallationJobStatus {
@@ -4851,46 +4887,7 @@ export class InstallationWorkflowService {
       );
     }
     const job = await this.findJob(jobId, user);
-    const installationStatuses: InstallationJobStatus[] = [
-      InstallationJobStatus.INSTALLATION_PAID,
-      InstallationJobStatus.SCHEDULING,
-      InstallationJobStatus.SCHEDULED,
-    ];
-    const measurementStatuses: InstallationJobStatus[] = [
-      InstallationJobStatus.MEASUREMENT_SCHEDULING,
-      InstallationJobStatus.MEASUREMENT_SCHEDULED,
-    ];
-    if (
-      dto.type === InstallationAppointmentType.REMEASUREMENT &&
-      !measurementStatuses.includes(job.status)
-    ) {
-      throw new BadRequestException(
-        'The installation deposit must be paid before scheduling remeasurement.',
-      );
-    }
-    if (
-      dto.type === InstallationAppointmentType.INSTALLATION &&
-      !installationStatuses.includes(job.status)
-    ) {
-      throw new BadRequestException(
-        'Installation must be paid before scheduling its appointment.',
-      );
-    }
-    if (dto.type === InstallationAppointmentType.INSTALLATION) {
-      await assertScheduleMilestone(this.prisma, job.estimateId, 'INSTALL');
-      const unpaidDeliveryOverride = job.estimate.order?.deliveries.find(
-        (delivery) =>
-          delivery.type === DeliveryType.INSTALLATION_OVERRIDE &&
-          delivery.status !== DeliveryStatus.CANCELED &&
-          delivery.status !== DeliveryStatus.COMPLETED &&
-          !paymentIsCovered(delivery.payment),
-      );
-      if (unpaidDeliveryOverride) {
-        throw new BadRequestException(
-          'The delivery charge must be paid before scheduling installation.',
-        );
-      }
-    }
+    const installation = dto.type === InstallationAppointmentType.INSTALLATION;
 
     const startsAt = new Date(dto.startsAt);
     const endsAt = dto.endsAt ? new Date(dto.endsAt) : null;
@@ -4898,11 +4895,50 @@ export class InstallationWorkflowService {
       throw new BadRequestException('Appointment end must be after its start.');
     }
 
-    const appointment = await this.prisma.$transaction(async (tx) => {
+    await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${job.estimateId} FOR UPDATE`;
-      assertEstimateNotCanceled(await tx.estimate.findUnique({ where: { id: job.estimateId }, include: { status: true } }));
-      if (dto.type === InstallationAppointmentType.INSTALLATION) {
+      // Cancellation takes the same lock and can leave the estimate active.
+      const current = await tx.installationJob.findUnique({
+        where: { id: jobId },
+        select: {
+          ...appointmentJobSelect,
+          estimate: {
+            select: {
+              ...appointmentJobSelect.estimate.select,
+              order: installation && {
+                select: { deliveries: { select: { type: true, status: true, payment: true } } },
+              },
+            },
+          },
+        },
+      });
+      if (!current || current.estimateId !== job.estimateId) {
+        throw new NotFoundException('Installation job not found.');
+      }
+      await this.assertAccess(current, user);
+      if (!isInstallationCanceled(current) && current.status === job.status) {
+        if (!installation && current.status === InstallationJobStatus.DEPOSIT_PAYMENT_PENDING) {
+          throw new BadRequestException('The installation deposit must be paid before scheduling remeasurement.');
+        }
+        if (installation && current.status === InstallationJobStatus.INSTALLATION_PAYMENT_PENDING) {
+          throw new BadRequestException('Installation must be paid before scheduling its appointment.');
+        }
+      }
+      assertAppointmentStage(current, dto.type);
+      if (installation) {
         await assertScheduleMilestone(tx, job.estimateId, 'INSTALL');
+        const unpaidDeliveryOverride = current.estimate.order?.deliveries.some(
+          (delivery) =>
+            delivery.type === DeliveryType.INSTALLATION_OVERRIDE &&
+            delivery.status !== DeliveryStatus.CANCELED &&
+            delivery.status !== DeliveryStatus.COMPLETED &&
+            !paymentIsCovered(delivery.payment),
+        );
+        if (unpaidDeliveryOverride) {
+          throw new BadRequestException(
+            'The delivery charge must be paid before scheduling installation.',
+          );
+        }
       }
       const activeAppointments = await tx.installationAppointment.findMany({
         where: {
@@ -4960,22 +4996,17 @@ export class InstallationWorkflowService {
               : InstallationJobStatus.SCHEDULING,
         },
       });
-      return createdAppointment;
-    });
-    const result = await this.findJob(jobId, user);
-    const appointmentLabel =
-      dto.type === InstallationAppointmentType.REMEASUREMENT
-        ? 'Remeasurement'
-        : 'Installation';
-    await this.notifyInstallationOwner({
-      ownerId: result.estimate.idUser,
-      actorId: user.id,
-      jobId,
-      message: `${appointmentLabel} date proposed for Estimate #${result.estimate.number}.`,
-      actionLabel: 'Respond to schedule',
-      dedupeKey: `installation:${jobId}:appointment:${appointment.id}:proposed:owner`,
-    });
-    return result;
+      const appointmentLabel = installation ? 'Installation' : 'Remeasurement';
+      await this.notifications.createAndSend({
+        recipientId: current.estimate.idUser,
+        actorId: user.id,
+        message: `${appointmentLabel} date proposed for Estimate #${current.estimate.number}.`,
+        actionUrl: `/installations/${jobId}`,
+        actionLabel: 'Respond to schedule',
+        dedupeKey: `installation:${jobId}:appointment:${createdAppointment.id}:proposed:owner`,
+      }, tx);
+    }, INSTALLATION_TRANSACTION_OPTIONS);
+    return this.findJob(jobId, user);
   }
 
   async respondAppointment(
@@ -4985,23 +5016,39 @@ export class InstallationWorkflowService {
   ) {
     const appointment = await this.prisma.installationAppointment.findUnique({
       where: { id: appointmentId },
-      include: { job: { include: { estimate: true } } },
+      select: {
+        jobId: true,
+        job: { select: { estimateId: true, estimate: { select: { idUser: true } } } },
+      },
     });
     if (!appointment || appointment.job.estimate.idUser !== user.id) {
       throw new NotFoundException('Installation appointment not found.');
     }
-    if (appointment.status !== InstallationAppointmentStatus.PROPOSED) {
-      throw new BadRequestException(
-        'This appointment proposal is no longer awaiting a response.',
-      );
-    }
 
+    const { jobId, job: { estimateId } } = appointment;
     await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${appointment.job.estimateId} FOR UPDATE`;
-      assertEstimateNotCanceled(await tx.estimate.findUnique({ where: { id: appointment.job.estimateId }, include: { status: true } }));
-      const accepted = dto.response === InstallationAppointmentResponse.ACCEPT;
-      await tx.installationAppointment.update({
+      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
+      const current = await tx.installationAppointment.findUnique({
         where: { id: appointmentId },
+        select: {
+          jobId: true,
+          type: true,
+          status: true,
+          proposedById: true,
+          job: { select: appointmentJobSelect },
+        },
+      });
+      if (!current || current.jobId !== jobId || current.job.estimateId !== estimateId ||
+          current.job.estimate.idUser !== user.id) {
+        throw new NotFoundException('Installation appointment not found.');
+      }
+      assertAppointmentStage(current.job, current.type);
+      if (current.status !== InstallationAppointmentStatus.PROPOSED) {
+        throw new ConflictException(PROPOSAL_NOT_PENDING);
+      }
+      const accepted = dto.response === InstallationAppointmentResponse.ACCEPT;
+      const response = await tx.installationAppointment.updateMany({
+        where: { id: appointmentId, jobId, status: InstallationAppointmentStatus.PROPOSED },
         data: {
           status: accepted
             ? InstallationAppointmentStatus.ACCEPTED
@@ -5011,39 +5058,37 @@ export class InstallationWorkflowService {
           respondedAt: new Date(),
         },
       });
+      if (response.count !== 1) throw new ConflictException(PROPOSAL_NOT_PENDING);
+      const remeasurement = current.type === InstallationAppointmentType.REMEASUREMENT;
       await tx.installationJob.update({
-        where: { id: appointment.jobId },
+        where: { id: jobId },
         data: {
           status: accepted
-            ? appointment.type === InstallationAppointmentType.REMEASUREMENT
+            ? remeasurement
               ? InstallationJobStatus.MEASUREMENT_SCHEDULED
               : InstallationJobStatus.SCHEDULED
-            : appointment.type === InstallationAppointmentType.REMEASUREMENT
+            : remeasurement
               ? InstallationJobStatus.MEASUREMENT_SCHEDULING
               : InstallationJobStatus.SCHEDULING,
         },
       });
-    });
-    const result = await this.findJob(appointment.jobId, user);
-    await this.notifications.createAndSend({
-      recipientId: appointment.proposedById,
-      actorId: user.id,
-      message: `The project owner ${dto.response === InstallationAppointmentResponse.ACCEPT ? 'accepted' : 'requested a new date for'} the ${appointment.type === InstallationAppointmentType.REMEASUREMENT ? 'remeasurement' : 'installation'} appointment for Estimate #${result.estimate.number}.`,
-      actionUrl: `/installations/${appointment.jobId}`,
-      actionLabel: 'Review response',
-      dedupeKey: `installation:${appointment.jobId}:appointment:${appointment.id}:response:${dto.response}`,
-    });
-    await this.notifications.createAndSendToRoles(
-      ['admin'],
-      {
-        message: `The project owner ${dto.response === InstallationAppointmentResponse.ACCEPT ? 'accepted' : 'requested a new date for'} the ${appointment.type === InstallationAppointmentType.REMEASUREMENT ? 'remeasurement' : 'installation'} appointment for Estimate #${result.estimate.number}.`,
-        actionUrl: `/installations/${appointment.jobId}`,
+
+      const notice = {
+        message: `The project owner ${accepted ? 'accepted' : 'requested a new date for'} the ${remeasurement ? 'remeasurement' : 'installation'} appointment for Estimate #${current.job.estimate.number}.`,
+        actionUrl: `/installations/${jobId}`,
         actionLabel: 'Review response',
-        dedupeKey: `installation:${appointment.jobId}:appointment:${appointment.id}:response:${dto.response}:admin`,
-      },
-      { excludeUserIds: [appointment.proposedById, user.id] },
-    );
-    return result;
+        dedupeKey: `installation:${jobId}:appointment:${appointmentId}:response:${dto.response}`,
+      };
+      await this.notifications.createAndSend({
+        ...notice, recipientId: current.proposedById, actorId: user.id,
+      }, tx);
+      await this.notifications.createAndSendToRoles(
+        ['admin'],
+        { ...notice, dedupeKey: `${notice.dedupeKey}:admin` },
+        { excludeUserIds: [current.proposedById, user.id], db: tx },
+      );
+    }, INSTALLATION_TRANSACTION_OPTIONS);
+    return this.findJob(jobId, user);
   }
 
   async startJob(jobId: number, user: AuthUser) {
