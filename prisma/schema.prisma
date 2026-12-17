@@ -3395,6 +3395,7 @@ model InstallationJob {
   payments           Payment[]
   appointments       InstallationAppointment[]
   revisions          EstimateRevision[]
+  depositReference   InstallationDepositReference?
   warehouseMovements WarehouseMovement[]
 
   requestedAt DateTime  @default(now())
@@ -3407,6 +3408,18 @@ model InstallationJob {
   @@index([dealerMeasurementsAcceptedById])
   @@index([status])
   @@map("installation_jobs")
+}
+
+// Private immutable reference for the first customer agreement after a deposit.
+// Kept outside the job so regular installation responses never include it.
+model InstallationDepositReference {
+  jobId     Int             @id
+  job       InstallationJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  paymentId Int
+  snapshot  Json
+  createdAt DateTime        @default(now())
+
+  @@map("installation_deposit_references")
 }
 
 model InstallationMeasurement {

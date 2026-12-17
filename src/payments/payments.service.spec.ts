@@ -18,6 +18,7 @@ import {
   Prisma,
 } from '@prisma/client';
 import Stripe from 'stripe';
+import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
 import { PaymentsService } from './payments.service';
 import * as paymentSchedule from '@/payment-plans/payment-schedule';
 import { recordManualReceipt } from './payment-ledger';
@@ -926,6 +927,140 @@ describe('PaymentsService reconciliation', () => {
       const f = receiptHarness(); await f.confirm([payment]);
       expect(notifications.createAndSend).not.toHaveBeenCalled();
       expect(notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('Customer quote at installation deposit collection', () => {
+    function depositHarness(alreadyPaid = false) {
+      const base = materialPayment();
+      const amount = new Prisma.Decimal(250);
+      const quote = { id: 12, status: 'DRAFT', total: '500', lines: [], serviceMinimumsSnapshot: [] };
+      const job = {
+        id: 6, status: 'DEPOSIT_PAYMENT_PENDING', depositAmountSnapshot: amount,
+        permit: { permitFeeSnapshot: '1500', cityFee: null }, quotes: [quote],
+      };
+      const estimate = {
+        ...base.estimate, user: { ...base.estimate.user, dealerMode: DealerMode.INTERNAL },
+        dealerModeSnapshot: DealerMode.INTERNAL, installationJob: job, payments: [], customerCharges: [],
+        customerFirstName: 'Final', customerLastName: 'Customer',
+        customerEmail: 'final@example.com', customerPhone: '+13055550123',
+        units: 1, customerPriceT: '1000', customerTotalPayable: '1070',
+        pieces: [{ id: 52, qty: 1, width: 64, height: 80, prod: { name: 'Door' },
+          price: '852.36', customerPrice: '1000', dealerMarkup: '0.1732' }],
+      };
+      const payment = {
+        ...base, type: PaymentType.INSTALLATION_DEPOSIT, installationJobId: job.id,
+        status: alreadyPaid ? PaymentStatus.PAID : PaymentStatus.PENDING,
+        paidAt: alreadyPaid ? base.paidAt : null, payerType: PaymentPayerType.CUSTOMER,
+        stripeSessionId: 'cs_deposit', baseAmount: amount, amount,
+      };
+      // The payment query returns the job as it was before markPaymentPaid.
+      // The later reference query sees the frozen, superseded draft.
+      const payments = new Map<number, typeof payment | typeof base>([[payment.id, payment]]);
+      const readPayment = (id: number) => ({
+        ...payments.get(id), estimate: { ...estimate, installationJob: { ...job } },
+      });
+      const tx = {
+        $queryRaw: jest.fn().mockResolvedValue([]),
+        payment: {
+          findMany: jest.fn(async () => [...payments.keys()].map(readPayment)),
+          findUnique: jest.fn(async ({ where }) => where.id ? readPayment(where.id) : null),
+          findUniqueOrThrow: jest.fn(async ({ where }) => readPayment(where.id)),
+          update: jest.fn(async ({ where, data }) => Object.assign(payments.get(where.id), data)),
+          upsert: jest.fn(async ({ create }) => Object.assign(payment, create, { stripeSessionId: null })),
+        },
+        order: { findUnique: jest.fn().mockResolvedValue(null) },
+        orderExtraCharge: { findUnique: jest.fn().mockResolvedValue({ status: 'PAYMENT_DUE' }), update: jest.fn() },
+        eventLog: { create: jest.fn() },
+        estimate: { findUnique: jest.fn(async ({ include }) => include?.pieces ? estimate : null) },
+        estimateAgreement: { findFirst: jest.fn().mockResolvedValue(null) },
+        installationJob: {
+          findUnique: jest.fn(async () => ({ ...job })),
+          update: jest.fn(async ({ data }) => Object.assign(job, data)),
+        },
+        installationQuote: {
+          findFirst: jest.fn(async () => ({ ...quote })),
+          update: jest.fn(async ({ data }) => Object.assign(quote, data)),
+        },
+        installationDepositReference: { createMany: jest.fn().mockResolvedValue({ count: 1 }) },
+      };
+      const prisma = {
+        estimate: { findUnique: jest.fn().mockResolvedValue(estimate) },
+        payment: {
+          findUnique: jest.fn().mockResolvedValue(null),
+          findMany: jest.fn(async ({ where }) => where.AND ? [{ id: payment.id }] : []),
+        },
+        paymentRefund: { findMany: jest.fn().mockResolvedValue([]) },
+        stripeProcessingCost: { findMany: jest.fn().mockResolvedValue([]) },
+        $transaction: jest.fn(async callback => callback(tx)),
+      };
+      const workflow = Object.create(InstallationWorkflowService.prototype);
+      workflow.getPaymentContext = jest.fn().mockResolvedValue({ estimate, job, paymentSequence: 1, baseAmount: amount });
+      const secret = 'whsec_synthetic_deposit';
+      const testConfig = { get: key => key === 'STRIPE_WEBHOOK_SECRET' ? secret : config.get(key) };
+      const service = new PaymentsService(prisma as never, testConfig as never, workflow, notifications as never);
+      const webhook = () => {
+        const total = [...payments.values()].reduce((sum, item) => sum + 100 * Number(item.amount), 0);
+        const payload = JSON.stringify({ type: 'checkout.session.completed', data: { object: {
+          id: payment.stripeSessionId, payment_status: 'paid', payment_intent: `pi_test_${total}`,
+          amount_total: total, currency: 'usd',
+        } } });
+        const stripe = (service as unknown as { stripe: Stripe }).stripe;
+        const signature = stripe.webhooks.generateTestHeaderString({ payload, secret });
+        return service.handleStripeWebhook(Buffer.from(payload), signature);
+      };
+      return { tx, service, webhook, payment, payments, quote, job, estimate };
+    }
+
+    it.each(['Stripe webhook', 'verified check'])('freezes the customer quote exactly once for a new %s', async source => {
+      const { service, tx, webhook, payment, quote, job, estimate } = depositHarness();
+      if (source === 'Stripe webhook') {
+        await webhook();
+        estimate.pieces[0].width = 68;
+        await webhook();
+      } else {
+        await service.recordManualPayment({
+          estimateId: estimate.id, type: PaymentType.INSTALLATION_DEPOSIT,
+          method: PaymentMethod.CHECK, reference: 'CHK-DEPOSIT', fundsVerified: true,
+          confirmedAmountCents: 25000, confirmedItems: [{ sequence: 1, amountCents: 25000 }],
+          actor: { id: estimate.idUser, role: { name: 'dealer' } },
+        });
+        expect(recordManualReceipt).toHaveBeenCalledTimes(1);
+      }
+      expect(payment.status).toBe(PaymentStatus.PAID);
+      expect(payment.payerType).toBe(PaymentPayerType.CUSTOMER);
+      expect(job.status).toBe('MEASUREMENT_SCHEDULING');
+      expect(quote.status).toBe('SUPERSEDED');
+      expect(tx.installationDepositReference.createMany).toHaveBeenCalledTimes(1);
+      const saved = tx.installationDepositReference.createMany.mock.calls[0][0];
+      expect(saved).toMatchObject({
+        skipDuplicates: true, data: [{ jobId: 6, paymentId: 41, snapshot: {
+          total: '3070.00', material: '1070.00', incomplete: true,
+          pieces: [{ width: 64, customerPrice: '1000.00' }],
+          lines: expect.arrayContaining([expect.objectContaining({ description: 'Permit Fee', amount: '1500.00' })]),
+        } }],
+      });
+      expect(JSON.stringify(saved)).not.toMatch(/852\.36|0\.1732|dealerMarkup|final@example/);
+    });
+
+    it.each(['Stripe replay', 'scheduled repair'])('repairs an old paid deposit without creating a reference on %s', async source => {
+      const { service, tx, webhook, job } = depositHarness(true);
+      if (source === 'Stripe replay') await webhook();
+      else await service.reconcilePendingCheckoutSessions();
+      expect(job.status).toBe('MEASUREMENT_SCHEDULING');
+      expect(tx.installationDepositReference.createMany).not.toHaveBeenCalled();
+    });
+
+    it('does not backfill a paid deposit when another allocation is newly confirmed in the same session', async () => {
+      const { webhook, tx, job, payments, payment } = depositHarness(true);
+      payments.set(42, materialPayment({
+        id: 42, type: PaymentType.EXTRA, extraChargeId: 3, status: PaymentStatus.PENDING, paidAt: null,
+        stripeSessionId: payment.stripeSessionId, baseAmount: new Prisma.Decimal(50), amount: new Prisma.Decimal(50),
+      }));
+      await webhook();
+      expect(tx.orderExtraCharge.update).toHaveBeenCalledTimes(1);
+      expect(job.status).toBe('MEASUREMENT_SCHEDULING');
+      expect(tx.installationDepositReference.createMany).not.toHaveBeenCalled();
     });
   });
 

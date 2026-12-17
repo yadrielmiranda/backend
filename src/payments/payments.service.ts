@@ -25,6 +25,7 @@ import { getPaymentSchedule, refreshScheduledInstallation, scheduleInclude } fro
 import { estimateDiscountConfig } from '@/estimates/discounts/estimate-discount';
 import { checkoutPromotionExpiry, promotionExpired, promotionTerms } from '@/promotions/promotion-pricing';
 import { getAgreementPaymentRequirement, requireSignedAgreementForPayment } from '@/contracts/agreement-payment';
+import { rememberCustomerDeposit } from '@/contracts/customer-change-reference';
 import {
   BadRequestException,
   ConflictException,
@@ -276,6 +277,7 @@ export class PaymentsService {
   private async ensurePaidPaymentEffects(
     tx: Prisma.TransactionClient,
     payment: PaymentWithEstimate,
+    newDeposit = false,
   ) {
     let installmentRemaining: string | null = null;
     if (payment.type === PaymentType.INSTALLMENT) {
@@ -322,8 +324,11 @@ export class PaymentsService {
         (await this.ensureOrderForInitialPayment(tx, payment)) || changed;
     }
 
-    changed =
-      (await this.installationWorkflow.markPaymentPaid(tx, payment)) || changed;
+    const advanced = await this.installationWorkflow.markPaymentPaid(tx, payment);
+    if (advanced && newDeposit && payment.type === PaymentType.INSTALLATION_DEPOSIT) {
+      await rememberCustomerDeposit(tx, payment);
+    }
+    changed = advanced || changed;
 
     const advancedToPreparing = await this.advanceAwaitingReleaseOrder(
       tx,
@@ -342,6 +347,7 @@ export class PaymentsService {
     estimateId: number,
     paymentIds: number[],
     before: InstallmentNoticeEligibility | null | undefined,
+    newDepositId?: number,
   ) {
     const collection: PaymentWithEstimate[] = [];
     let change: AutomaticOrderStatusChange | undefined;
@@ -349,7 +355,9 @@ export class PaymentsService {
       const confirmed = await tx.payment.findUniqueOrThrow({ where: { id }, include: {
         estimate: { include: paymentEstimateInclude },
       } });
-      const effect = await this.ensurePaidPaymentEffects(tx, confirmed);
+      const effect = newDepositId === id && confirmed.type === PaymentType.INSTALLATION_DEPOSIT
+        ? await this.ensurePaidPaymentEffects(tx, confirmed, true)
+        : await this.ensurePaidPaymentEffects(tx, confirmed);
       if (typeof effect === 'object') change = effect;
       collection.push(confirmed);
     }
@@ -552,8 +560,10 @@ export class PaymentsService {
     // Ignore only this checkout's temporary pending flag in the baseline. A
     // partial capture alone must not reannounce a currently due installment.
     const before = newlyConfirmed ? await readInstallmentNoticeEligibility(tx, payments[0].idEst, payments, { includePreOrder: true }) : undefined;
+    let newDepositId: number | undefined;
     for (const payment of payments) {
       if ([PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(payment.status as any)) continue;
+      if (payment.type === PaymentType.INSTALLATION_DEPOSIT) newDepositId = payment.id;
       await tx.payment.update({ where: { id: payment.id }, data: {
         status: PaymentStatus.PAID,
         ...method,
@@ -573,7 +583,7 @@ export class PaymentsService {
       await this.applyStripeRefunds(tx, charge);
     }
     // Aplica los efectos cuando todos los conceptos ya están pagados, con datos actuales.
-    const collection = await this.applyCollectedPaymentEffects(tx, payments[0].idEst, payments.map(payment => payment.id), before);
+    const collection = await this.applyCollectedPaymentEffects(tx, payments[0].idEst, payments.map(payment => payment.id), before, newDepositId);
     if (charge && recordedAmountCents > 0) {
       await reconcileCompanyProfit(tx, payments[0].idEst, { stripeChargeId: charge.id, effectiveAt: paidAt });
     }
@@ -2069,7 +2079,8 @@ export class PaymentsService {
 
       }
       const hadOrder = Boolean(contexts[0].estimate.order);
-      const collection = await this.applyCollectedPaymentEffects(tx, params.estimateId, paymentIds, before);
+      const collection = await this.applyCollectedPaymentEffects(tx, params.estimateId, paymentIds, before,
+        params.type === PaymentType.INSTALLATION_DEPOSIT ? paymentIds[0] : undefined);
       if (collectionSource) await this.notifyPaymentCollection(tx, collection, collectionSource);
       const recorded = await tx.payment.findUniqueOrThrow({
         where: { id: paymentIds[0] },

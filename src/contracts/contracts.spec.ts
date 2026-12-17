@@ -24,7 +24,8 @@ import { buildPublicEstimateData } from '@/estimates/public-share/public-estimat
 import { defaultPlan } from '@/payment-plans/payment-plan';
 import { installmentContext } from '@/payment-plans/payment-schedule';
 import type { AuthUser } from '@/auth/types/auth-user.type';
-import { ContractsController } from './contracts.controller';
+import { ContractsController, PublicContractsController } from './contracts.controller';
+import { rememberCustomerDeposit } from './customer-change-reference';
 import { ROLES_KEY } from '@/auth/roles.decorator';
 
 jest.mock('@/estimates/reporting/estimate-piece-diagram-metadata', () => ({
@@ -476,6 +477,16 @@ function databaseFixture() {
     });
   }
   const db: any = { $queryRaw: jest.fn().mockResolvedValue([{ id: 1 }]) };
+  db.installationJob = {
+    findUnique: jest.fn(async () => {
+      const { installationJob, payments } = state.estimate[0];
+      return installationJob && { ...installationJob, payments: payments.filter(p => p.type === 'INSTALLATION_DEPOSIT') };
+    }),
+  };
+  db.installationDepositReference = {
+    createMany: jest.fn(async ({ data }) => { state.deposit ??= structuredClone(data[0]); }),
+    findUnique: jest.fn(async () => structuredClone(state.deposit ?? null)),
+  };
   for (const model of Object.keys(state)) {
     const rows = (args: any = {}) => {
       let found = state[model].filter((row: any) => matches(row, args.where));
@@ -1184,6 +1195,241 @@ describe('Agreement acceptance, access and history', () => {
     return e;
   }
 
+  describe('View changes on a public contract', () => {
+    const info = async (agreement: any) => {
+      const link = agreement.pricingMode === 'total' ? 'total_' + token : token;
+      const res = { set: jest.fn() };
+      const response = await new PublicContractsController(service).info(link, agreement.id, res as any);
+      expect(res.set).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
+      return response;
+    };
+    async function deposit(internal = true, fields = {}, jobFields = {}) {
+      const e = installation(internal);
+      Object.assign(e.installationJob, {
+        status: 'DEPOSIT_PAYMENT_PENDING', depositAmountSnapshot: '250', ...jobFields,
+      });
+      const payment = {
+        id: 82, idEst: e.id, installationJobId: 5, status: 'PAID', type: 'INSTALLATION_DEPOSIT',
+        baseAmount: '250', paidAt: new Date(), payerType: 'CUSTOMER', ...fields,
+      };
+      e.payments = [payment];
+      await rememberCustomerDeposit(f.db, { ...payment, estimate: e } as any);
+      e.installationJob.status = 'MATERIAL_PAYMENT_PENDING';
+      return e;
+    }
+    it.each(['detailed', 'total'] as const)('compares the customer deposit with all subsequent changes in %s', async mode => {
+      const e = await deposit();
+      const saved = structuredClone(f.state().deposit);
+      expect(saved).toMatchObject({ jobId: 5, paymentId: 82, snapshot: { total: '3570.00' } });
+      expect(JSON.stringify(saved)).not.toMatch(/email|Jane|Rivera|markup|netProfit|dealer|branding|paymentSchedule|example.test/i);
+      expect((await info(await ready(mode))).customerChanges).toBeNull();
+      e.pieces[0].width = 49;
+      await ready(mode); // a revision prepared but never signed
+      e.pieces[0].width = 50;
+      e.installationJob.permit = null;
+      e.pieces.push({ ...e.pieces[0], prod: { name: 'Mullion' }, id: 4, mark: null, width: 65,
+        height: null, qty: 4, customerPrice: '100', customerSubtotal: '400' });
+      e.customerTotalPayable = '1498';
+      const next = await ready(mode);
+      const changes = (await info(next)).customerChanges;
+      expect(changes).toMatchObject({
+        basis: 'DEPOSIT', previousTotal: '3570.00', newTotal: '2498.00', difference: '-1072.00',
+        previousQty: 1, newQty: 5, previousIncomplete: true, newIncomplete: false,
+        pieces: [
+          { action: 'UPDATE', before: { specs: expect.arrayContaining(['Size: 48 × 60 in']) },
+            after: { specs: expect.arrayContaining(['Size: 50 × 60 in']) } },
+          { action: 'ADD', after: { qty: 4, specs: expect.arrayContaining(['Width: 65 in']) } },
+        ],
+      });
+      expect(changes.charges).toContainEqual({
+        description: 'Permit management', before: { amount: mode === 'total' ? null : '1500.00' }, after: null,
+      });
+      if (mode === 'total') expect(JSON.stringify(changes)).not.toMatch(/unitPrice|1500|1000|1070|1498/);
+      else expect(changes.pieces[1].after.unitPrice).toBe('100.00');
+      expect(f.state().deposit).toEqual(saved);
+      expect(f.db.installationDepositReference.createMany).toHaveBeenCalledTimes(1);
+      expect(await service.publicSnapshot(mode === 'total' ? 'total_' + token : token, next.id))
+        .not.toHaveProperty('customerChanges');
+    });
+
+    it.each([
+      ['external dealer', false, { payerType: 'ACCOUNT_OWNER' }, {}],
+      ['external with inconsistent payer', false, {}, {}],
+      ['account payment', true, { payerType: 'ACCOUNT_OWNER' }, {}],
+      ['waived deposit', true, {}, { dealerMeasurementsAcceptedAt: new Date() }],
+      ['zero required', true, {}, { depositAmountSnapshot: '0' }],
+      ['zero confirmation', true, { baseAmount: '0' }, {}],
+      ['refund review', true, { refundReviewPending: true }, {}],
+      ['pending payment', true, { status: 'PENDING' }, {}],
+      ['another installation', true, { installationJobId: 6 }, {}],
+    ] as const)('does not use a %s as a customer reference', async (_label, internal, payment, job) => {
+      const e = await deposit(internal, payment, job);
+      e.pieces[0].width = 56;
+      expect((await info(await ready())).customerChanges).toBeNull();
+      expect(f.db.installationDepositReference.createMany).not.toHaveBeenCalled();
+    });
+
+    it.each(['legacy', 'waived', 'wrong payment', 'canceled', 'refund', 'network account', 'invalid reference'])(
+      'rechecks eligibility without guessing a deposit baseline (%s)', async reason => {
+        const e = await deposit();
+        e.pieces[0].width = 55;
+        if (reason === 'legacy') delete f.state().deposit;
+        if (reason === 'waived') e.installationJob.dealerMeasurementsAcceptedAt = new Date();
+        if (reason === 'wrong payment') f.state().deposit.paymentId++;
+        if (reason === 'canceled') e.installationJob.status = 'CANCELED';
+        if (reason === 'refund') e.payments[0].netPaidBaseAmount = '0';
+        if (reason === 'invalid reference') delete f.state().deposit.snapshot.total;
+        if (reason === 'network account') e.dealerNetworkSnapshot = {
+          version: 1, payerType: 'ACCOUNT_OWNER', billingIndex: 1, billingAccountId: 7,
+          nodes: [{ id: 3, mode: 'INTERNAL' }, { id: 7, mode: 'EXTERNAL' }], billingTaxRate: '.07',
+        };
+        expect((await info(await ready())).customerChanges).toBeNull();
+      });
+
+    it('does not turn editable drafts into a history for the first viewer', async () => {
+      const e = f.state().estimate[0];
+      for (const width of [48, 51, 52, 50]) {
+        e.pieces[0].width = width;
+        expect((await info(await ready())).customerChanges).toBeNull();
+      }
+    });
+
+    it('keeps a draft remeasurement private until both approvals, including when just the permit changes', async () => {
+      const e = await deposit();
+      e.installationJob.permit = null;
+      const updated = await ready();
+      for (const status of ['MEASUREMENT_PENDING', 'QUOTE_DRAFT', 'ADMIN_APPROVAL_PENDING', 'CUSTOMER_APPROVAL_PENDING']) {
+        e.installationJob.status = status;
+        expect((await info(updated)).customerChanges).toBeNull();
+      }
+      e.installationJob.status = 'MATERIAL_PAYMENT_PENDING';
+      expect((await info(updated)).customerChanges).toMatchObject({
+        basis: 'DEPOSIT', difference: '-1500.00', pieces: [],
+        charges: expect.arrayContaining([{ description: 'Permit management', before: { amount: '1500.00' }, after: null }]),
+      });
+      f.state().deposit.snapshot.lines = [];
+      expect((await info(updated)).customerChanges).toBeNull();
+    });
+
+    it('does not invent surcharge changes when a permit adjustment switches the report layout', async () => {
+      const e = installation();
+      e.installationJob.quotes[0].installationSurcharge = '300';
+      e.customerCharges = [{ id: 9, source: 'PERMIT', sourceKey: 'PERMIT', origin: 'SYSTEM',
+        pricingMode: 'AMOUNT', pricingValue: '5', usedInCustomerQuote: true, sortOrder: 90 }];
+      const first = await ready();
+      await service.sign(token, first.id, input(first), {});
+      e.installationJob.permit = null;
+      e.customerCharges = [];
+      e.pieces[0].width = 50;
+      const changes = (await info(await ready())).customerChanges;
+      expect(changes.difference).toBe('-1505.00');
+      expect(changes.charges.map(c => c.description)).toEqual(['City Fee', 'Permit management']);
+    });
+
+    it('matches unchanged charges with the same label and keeps only the removed amount', async () => {
+      const e = f.state().estimate[0];
+      e.customerCharges = [100, 200].map(id => ({ id, origin: 'DEALER', source: 'CUSTOM',
+        description: 'Labor', pricingMode: 'FINAL', pricingValue: String(id), sortOrder: id }));
+      const first = await ready();
+      await service.sign(token, first.id, input(first), {});
+      e.customerCharges.shift();
+      e.pieces[0].height = 63;
+      const changes = (await info(await ready())).customerChanges;
+      expect(changes.charges).toEqual([{ description: 'Labor', before: { amount: '100.00' }, after: null }]);
+    });
+
+    it('keeps an already re-signed contract valid, including PDF, payment authorization and receipt', async () => {
+      const e = await deposit();
+      const first = await ready();
+      await service.sign(token, first.id, input(first), {});
+      e.pieces[0].width = 49;
+      const second = await ready();
+      await service.sign(token, second.id, input(second), {});
+      const pdfBefore = await service.publicDocument(token, second.id, 'signed');
+      const records = structuredClone(f.state().estimateAgreement);
+      const result = await info(second);
+      expect(result).toMatchObject({ current: { state: 'SIGNED', id: second.id }, customerChanges: null });
+      expect((await ready()).id).toBe(second.id);
+      expect(await getAgreementPaymentRequirement(f.db, 1, token)).toMatchObject({ required: true, satisfied: true });
+      expect(f.state().estimateAgreement).toEqual(records);
+      expect(await service.publicDocument(token, second.id, 'signed')).toEqual(pdfBefore);
+      e.pieces[0].width = 50;
+      const latest = await ready();
+      expect((await info(latest)).customerChanges).toMatchObject({
+        basis: 'SIGNED', pieces: [{ before: { specs: expect.arrayContaining(['Size: 49 × 60 in']) } }],
+      });
+      expect((await info(second)).customerChanges).toBeNull();
+      e.status.name = 'Canceled';
+      expect((await info(latest)).customerChanges).toBeNull();
+    });
+
+    it.each([
+      ['detailed', 'detailed'], ['total', 'total'], ['detailed', 'total'], ['total', 'detailed'],
+    ] as const)('uses only customer terms for a signed external %s → %s materials-only quote', async (oldMode, mode) => {
+      const e = f.state().estimate[0];
+      const first = await ready(oldMode);
+      await service.sign(oldMode === 'total' ? 'total_' + token : token, first.id, input(first), {});
+      e.pieces[0].dealerMarkup = '0.4925';
+      e.priceT = '793.88';
+      e.manualDiscount = { scope: 'MATERIAL', type: 'AMOUNT', value: '81.16', materialDiscountBasis: 'BEFORE_TAX' };
+      expect((await ready(oldMode)).id).toBe(first.id);
+      e.pieces[0].width = 53;
+      const next = await ready(mode);
+      const changes = (await info(next)).customerChanges;
+      expect(changes).toMatchObject({ basis: 'SIGNED', previousTotal: '1070.00', newTotal: '1070.00',
+        difference: '0.00', charges: [], pieces: [{ action: 'UPDATE' }] });
+      expect(JSON.stringify(changes)).not.toMatch(/markup|793\.88|81\.16|0\.4925|discount|payment|profit|dealer/i);
+      if (oldMode === 'total' || mode === 'total') expect(JSON.stringify(changes)).not.toMatch(/unitPrice|1000\.00/);
+      else expect(changes.pieces[0].before.unitPrice).toBe('1000.00');
+      await expect(service.publicInfo(mode === 'total' ? token : 'total_' + token, next.id)).rejects.toThrow('not found');
+    });
+
+    it('compares the pending material proposal without applying it to the original estimate', async () => {
+      const e = f.state().estimate[0];
+      const first = await ready();
+      await service.sign(token, first.id, input(first), {});
+      const revision = {
+        id: 9, estimateId: e.id, status: 'AWAITING_SIGNATURE', activeSlot: 1,
+        proposal: { pieces: [{ ...e.pieces[0], width: 52 }], totals: {}, installation: null },
+        originalSummary: { customerProjectTotal: '1070.00' },
+        revisedSummary: { customerProjectTotal: '1070.00' },
+      };
+      e.materialRevisions = [revision];
+      f.db.materialRevision = { findFirst: jest.fn(async () => revision) };
+
+      const result = await info(await ready());
+      expect(result.materialChange).toMatchObject({ difference: '0.00' });
+      expect(result.customerChanges).toMatchObject({
+        basis: 'SIGNED', difference: '0.00',
+        pieces: [{
+          action: 'UPDATE', before: { specs: expect.arrayContaining(['Size: 48 × 60 in']) },
+          after: { specs: expect.arrayContaining(['Size: 52 × 60 in']) },
+        }],
+      });
+      expect(Number(e.pieces[0].width)).toBe(48);
+    });
+
+    it('withholds comparisons when only private charges change, the recipient changes or history is incomplete', async () => {
+      const e = installation(false);
+      e.customerCharges = [{ id: 6, origin: 'SYSTEM', source: 'PERMIT', sourceKey: 'PERMIT',
+        pricingMode: 'FINAL', pricingValue: '700', usedInCustomerQuote: false, sortOrder: 90 }];
+      const first = await ready();
+      await service.sign(token, first.id, input(first), {});
+      e.installationJob.permit.permitFeeSnapshot = '3999.99';
+      e.expiresAt = new Date('2099-11-01');
+      expect((await info(await ready())).customerChanges).toBeNull();
+      e.pieces[0].width = 51;
+      const updated = (await info(await ready())).customerChanges;
+      expect(updated.basis).toBe('SIGNED');
+      expect(JSON.stringify(updated)).not.toMatch(/3999|1500|700\.00|Permit/);
+      e.customerEmail = 'different@example.test';
+      expect((await info(await ready())).customerChanges).toBeNull();
+      e.customerEmail = 'jane@example.test';
+      delete f.state().estimateAgreement[0].snapshot.customerTotalPayable;
+      expect((await info(await ready())).customerChanges).toBeNull();
+    });
+  });
+
   describe('Agreement signatures after the original estimate deadline', () => {
     const deadline = new Date('2026-10-13T12:00:00Z');
     const deposit = {
@@ -1305,9 +1551,11 @@ describe('Agreement acceptance, access and history', () => {
       });
       const info = await service.publicInfo(link, updated.id);
       if (kind === 'CHANGE_ORDER') {
+        expect(info.customerChanges).toBeNull();
         expect(info.changeOrder).toMatchObject({ difference: '-1500.00', newTotal: '2070.00', newIncomplete: false });
       } else {
         expect(info.changeOrder).toBeNull();
+        expect(info.customerChanges).toMatchObject({ basis: 'SIGNED', difference: '-1500.00', pieces: [{ action: 'UPDATE' }] });
       }
 
       const { payments, create } = paymentHarness(PaymentType.INSTALLMENT, 820);
@@ -1474,6 +1722,9 @@ describe('Agreement acceptance, access and history', () => {
       const full = await ready();
       expect(full.kind).toBe('AGREEMENT');
       expect(full.baseAgreementId).toBeNull();
+      expect((await service.publicInfo(token, full.id)).customerChanges).toMatchObject({
+        basis: 'SIGNED', previousTotal: '3870.00', newTotal: '4270.00', difference: '400.00',
+      });
       expect(pdf.quote).toHaveBeenCalledTimes(2);
       expect(await service.publicSnapshot(token, full.id)).toHaveProperty(
         'installationSummary.installationTotal',

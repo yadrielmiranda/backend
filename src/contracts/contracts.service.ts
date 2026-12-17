@@ -4,6 +4,7 @@ import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 import { canAccessOwner } from '@/dealer-network/dealer-network';
 import { canShareEstimate } from '@/estimates/public-share/estimate-share-access';
 import { materialChangePreview } from './material-change-preview';
+import { publicCustomerChanges } from './customer-change-reference';
 import { changeOrderPaymentPreview } from './change-order-payment-preview';
 import {
   BadRequestException,
@@ -565,8 +566,15 @@ export class ContractsService {
     const { estimate, pricingMode } = await this.publicAccess(token);
     return this.transaction(estimate.id, async (db) => {
       await invalidateChangedAgreements(db, estimate.id);
-      const currentEstimate = await db.estimate.findUnique({ where: { id: estimate.id }, select: { status: { select: { name: true } } } });
+      const currentEstimate = await db.estimate.findUnique({
+        where: { id: estimate.id },
+        select: { status: { select: { name: true } }, installationJob: { select: { status: true } } },
+      });
       const estimateCanceled = currentEstimate?.status?.name === CANCELED_ESTIMATE;
+      // Draft installation pricing may already have changed while the old
+      // pieces are still on the estimate. Wait for the combined approval.
+      const revisionPending = ['MEASUREMENT_PENDING', 'QUOTE_DRAFT', 'ADMIN_APPROVAL_PENDING', 'CUSTOMER_APPROVAL_PENDING']
+        .includes(currentEstimate?.installationJob?.status);
       const selected = await db.estimateAgreement.findFirst({
         where: { id: agreementId, estimateId: estimate.id, pricingMode },
         select: { ...agreementSummarySelect, consentText: true },
@@ -600,6 +608,7 @@ export class ContractsService {
         estimateCanceled,
         current: this.agreementInfo(selected),
         history,
+        customerChanges: estimateCanceled || revisionPending ? null : await publicCustomerChanges(db, estimate, selected),
         changeOrder: (document?.snapshot as any)?.changeOrder ?? null,
         changeOrderPaymentPreview: !estimateCanceled && selected.baseAgreementId && !selected.materialRevisionId &&
           !selected.invalidatedAt && !selected.signedAt
