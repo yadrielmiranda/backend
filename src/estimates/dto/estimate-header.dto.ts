@@ -119,6 +119,12 @@ export class CreateEstimateHeaderDto {
   @IsNumber()
   @Type(() => Number)
   customerTaxRate?: number;
+
+  @ApiPropertyOptional({ description: 'Customer tax as a percentage, instead of customerTaxRate.', example: '7.14' })
+  @IsOptional()
+  @Transform(({ obj, key }) => obj[key])
+  @IsString()
+  customerTaxPercent?: string;
 }
 
 export class UpdateEstimateHeaderDto extends PartialType(

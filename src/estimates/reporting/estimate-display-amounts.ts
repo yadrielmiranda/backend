@@ -3,6 +3,7 @@ import type { AuthUser } from '@/auth/types/auth-user.type';
 import { billingEstimate, type NetworkSnapshot } from '@/dealer-network/dealer-network';
 import type { EstimateDiscountSummary } from '../discounts/estimate-discount';
 import type { EstimateInstallationReportSummary } from './estimate-installation-summary';
+import { estimatePieceSummary } from './estimate-piece-summary';
 
 type PromotionPiece = {
   qty?: unknown;
@@ -108,6 +109,11 @@ export function addEstimateDisplayAmounts(output: unknown, viewer?: AuthUser, li
     if (role !== 'client') piece.regularCustomerSubtotal = regularCustomerSubtotal;
   };
   if ('idUser' in output && 'priceT' in output && Array.isArray(output.pieces)) {
+    output.pieceSummary = estimatePieceSummary(output.pieces);
+    if (['admin', 'operator', 'dealer'].includes(role) && (output.dealerModeSnapshot || output.dealerNetwork)
+        && output.customerTaxRate != null) {
+      output.customerTaxPercent = new Decimal(String(output.customerTaxRate)).times(100).toString();
+    }
     output.pieces.forEach(addPromotion);
   } else {
     // The piece calculator and both revision previews return a single piece.

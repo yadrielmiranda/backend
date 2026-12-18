@@ -137,7 +137,9 @@ describe('project amounts at the estimate HTTP boundary', () => {
     const controller = new PublicContractsController({ publicSnapshot: async () => snapshot } as any);
     const response = await controller.snapshot('sample', 'test', { set: jest.fn() } as any);
     const payload = presentApiResponse(response);
-    if (mode === 'total') expect(payload).toEqual(snapshot);
+    const pieceSummary = { totalUnits: 2, groups: [{ name: null, qty: 2 }] };
+    expect(payload.pieceSummary).toEqual(pieceSummary);
+    if (mode === 'total') expect(payload).toEqual({ ...snapshot, pieceSummary });
     else expect(payload).toMatchObject({
       reportAmounts: { customerProjectTotal: 124.01 },
       pieces: [{ customerSubtotal: '110.66', regularCustomerSubtotal: '140.18' }],

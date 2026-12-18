@@ -1,14 +1,24 @@
-import { IsOptional, IsString, IsNotEmpty, IsNumberString } from 'class-validator';
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { Transform } from 'class-transformer';
+import { IsOptional, IsString, IsNumberString, ValidateIf } from 'class-validator';
+import { ApiPropertyOptional } from '@nestjs/swagger';
 
 export class UpdateGlobalParameterDto {
-  @ApiProperty({
-    description: 'The new numeric value for the parameter.',
+  @ApiPropertyOptional({
+    description: 'Stored value, expressed as a fraction for rates. Omit when sending percent.',
     example: '0.075',
   })
-  @IsNumberString() 
-  @IsNotEmpty()
-  value: string;
+  @ValidateIf((_, value) => value !== undefined)
+  @IsNumberString()
+  value?: string;
+
+  @ApiPropertyOptional({
+    description: 'Exact percentage entered for SALES_TAX or CARD_SURCHARGE_PERCENT. Omit when sending value.',
+    example: '7.50',
+  })
+  @Transform(({ obj, key }) => obj[key])
+  @ValidateIf((_, value) => value !== undefined)
+  @IsNumberString()
+  percent?: string;
 
   @ApiPropertyOptional({
     description: 'An optional description of what this parameter is for.',

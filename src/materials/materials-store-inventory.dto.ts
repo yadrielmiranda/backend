@@ -1,3 +1,4 @@
+import { PickType } from '@nestjs/mapped-types';
 import { Transform, Type } from 'class-transformer';
 import { ArrayMaxSize, ArrayMinSize, IsArray, IsInt, IsString, Length, Max, Min, ValidateNested } from 'class-validator';
 import { MaterialRequestDto } from './materials.dto';
@@ -26,3 +27,5 @@ export class MaterialStoreCountDto extends MaterialRequestDto {
   @ValidateNested({ each: true }) @Type(() => MaterialStoreCountProductDto)
   products: MaterialStoreCountProductDto[];
 }
+
+export class MaterialStoreCountPreviewDto extends PickType(MaterialStoreCountDto, ['products'] as const) {}

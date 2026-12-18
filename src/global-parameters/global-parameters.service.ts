@@ -1,23 +1,46 @@
 import { Injectable, NotFoundException, BadRequestException } from '@nestjs/common';
+import { isNumberString } from 'class-validator';
 import { PrismaService } from '@/prisma/prisma.service';
 import { GlobalParameter, GlobalParameterKey, Prisma } from '@prisma/client';
 import { UpdateGlobalParameterDto } from './dto/update-global-parameter.dto';
 import { DELIVERY_PARAMETER_KEYS } from '@/warehouse-delivery/warehouse-delivery.constants';
 
+const isRate = (key: GlobalParameterKey) =>
+  key === GlobalParameterKey.SALES_TAX || key === GlobalParameterKey.CARD_SURCHARGE_PERCENT;
+
+function forEditor(parameter: GlobalParameter): GlobalParameter & { percent?: string } {
+  return isRate(parameter.key)
+    ? { ...parameter, percent: parameter.value.mul(100).toFixed(2) }
+    : parameter;
+}
+
+function parameterValue(key: GlobalParameterKey, { value, percent }: UpdateGlobalParameterDto) {
+  if (percent !== undefined) {
+    if (!isRate(key) || value !== undefined || !isNumberString(percent))
+      throw new BadRequestException('Invalid numeric value.');
+    // Round the exact input once. Two percentage decimals correspond to four in storage.
+    return new Prisma.Decimal(percent).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP).div(100);
+  }
+  if (!isNumberString(value)) throw new BadRequestException('Invalid numeric value.');
+  const decimal = new Prisma.Decimal(value);
+  return isRate(key) ? decimal.toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP) : decimal;
+}
+
 @Injectable()
 export class GlobalParametersService {
   constructor(private prisma: PrismaService) {}
 
-  async findAll(includeInternal = false): Promise<GlobalParameter[]> {
-    return this.prisma.globalParameter.findMany({
+  async findAll(includeInternal = false) {
+    const parameters = await this.prisma.globalParameter.findMany({
       ...(includeInternal ? {} : {
         where: { key: { not: GlobalParameterKey.MATERIAL_ONLY_UPFRONT_THRESHOLD } },
       }),
       orderBy: { key: 'asc' },
     });
+    return includeInternal ? parameters.map(forEditor) : parameters;
   }
 
-  async update(key: GlobalParameterKey, dto: UpdateGlobalParameterDto): Promise<GlobalParameter> {
+  async update(key: GlobalParameterKey, dto: UpdateGlobalParameterDto) {
     if (DELIVERY_PARAMETER_KEYS.includes(key)) {
       throw new BadRequestException('Manage delivery pricing in Settings > Warehouse & Delivery.');
     }
@@ -30,12 +53,7 @@ export class GlobalParametersService {
       throw new NotFoundException(`Parameter with key "${key}" not found.`);
     }
 
-    let dec: Prisma.Decimal;
-    try {
-      dec = new Prisma.Decimal(dto.value);
-    } catch {
-      throw new BadRequestException('Invalid numeric value.');
-    }
+    const dec = parameterValue(key, dto);
 
     const isMaterialOnlyThreshold =
       key === GlobalParameterKey.MATERIAL_ONLY_UPFRONT_THRESHOLD;
@@ -73,7 +91,7 @@ export class GlobalParametersService {
     }
 
     try {
-      return await this.prisma.globalParameter.update({
+      const saved = await this.prisma.globalParameter.update({
         where: { key },
         data: {
           description: dto.description,
@@ -81,6 +99,7 @@ export class GlobalParametersService {
           value: dec,
         },
       });
+      return forEditor(saved);
     } catch (e: any) {
       if (e?.code === 'P2025') {
         throw new NotFoundException(`Parameter with key "${key}" not found.`);

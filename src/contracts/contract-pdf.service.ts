@@ -1,6 +1,7 @@
 import { Injectable, ServiceUnavailableException } from '@nestjs/common';
 import puppeteer from 'puppeteer';
 import { EstimatePdfHtmlBuilder } from '@/estimates/pdf/estimate-pdf-html.builder';
+import { estimatePieceSummary } from '@/estimates/reporting/estimate-piece-summary';
 
 export type SignaturePoint = { x: number; y: number };
 export type SignatureStrokes = SignaturePoint[][];
@@ -105,10 +106,7 @@ export function agreementQuoteReport(snapshot: any) {
     taxRate: 0,
     taxAmount: '0.00',
     totalPayable: '0.00',
-    units: snapshot.pieces.reduce(
-      (sum: number, piece: any) => sum + piece.qty,
-      0,
-    ),
+    units: estimatePieceSummary(snapshot.pieces).totalUnits,
     user: {
       role: { name: 'dealer' },
       dealerMode: snapshot.customerPromotionsVisible ? 'INTERNAL' : 'EXTERNAL',

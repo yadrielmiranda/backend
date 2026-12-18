@@ -4,7 +4,7 @@ import { plainToInstance } from 'class-transformer';
 import { validateSync } from 'class-validator';
 import { MaterialsInventoryService } from './materials-inventory.service';
 import { MaterialsStoreInventoryService } from './materials-store-inventory.service';
-import { MaterialStoreCountDto } from './materials-store-inventory.dto';
+import { MaterialStoreCountDto, MaterialStoreCountPreviewDto } from './materials-store-inventory.dto';
 
 const admin = { id: 7, role: { name: 'admin' } } as const;
 const operator = { id: 8, role: { name: 'operator' } } as const;
@@ -145,6 +145,75 @@ describe('Materials store inventory snapshot', () => {
     expect(f.prisma.$transaction).not.toHaveBeenCalled();
     await expect(f.service.getInventory(0, admin)).rejects.toBeInstanceOf(BadRequestException);
     await expect(f.service.getInventory(99, admin)).rejects.toBeInstanceOf(NotFoundException);
+  });
+});
+
+describe('Read-only store count review', () => {
+  it('reads one consistent batch and reports physical differences even when the total stays the same', async () => {
+    const f = fixture();
+    f.db().reservations.push({ productId: 1, presentationId: 11, storeId: 3, quantity: 120, status: 'CONFIRMED' });
+    const input = f.payload([
+      { productId: 1, version: 4, counts: [{ presentationId: 11, quantity: 12 }, { presentationId: 12, quantity: 9 }] },
+      { productId: 2, version: 4, counts: [{ presentationId: 21, quantity: 0 }] },
+    ]);
+    const before = clone(f.db());
+    const review = await f.service.preview(3, { products: input.products }, admin);
+    expect(review).toEqual({
+      storeId: 3, reviewerId: admin.id, countedProducts: 2, countedPresentations: 3,
+      changes: [
+        { productId: 1, presentationId: 11, productName: 'Material 1', presentationName: 'Tube', isBase: true,
+          baseUnit: 'Tube', before: 0, after: 12, delta: 12, deltaBaseUnits: 12 },
+        { productId: 1, presentationId: 12, productName: 'Material 1', presentationName: 'Box', isBase: false,
+          baseUnit: 'Tube', before: 10, after: 9, delta: -1, deltaBaseUnits: -12 },
+      ],
+    });
+    expect(f.prisma.$transaction).toHaveBeenCalledTimes(1);
+    expect(f.prisma.$transaction).toHaveBeenCalledWith(expect.any(Function), expect.objectContaining({ isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead }));
+    for (const table of ['materialProduct', 'materialPresentation', 'materialStock', 'materialSaleLine'])
+      expect(f.tx[table].findMany).toHaveBeenCalledTimes(1);
+    expect(f.tx.$queryRaw).not.toHaveBeenCalled();
+    expect(f.tx.materialOperation.create).not.toHaveBeenCalled();
+    expect(f.db()).toEqual(before);
+    await f.service.count(3, input, admin);
+    expect(f.db().movements).toHaveLength(1);
+    expect(f.db().movements[0].deltaBaseUnits).toBe(0);
+    expect(f.db().movements[0].details.changes).toEqual(review.changes.map(({ presentationId, before, after }) => ({ presentationId, before, after })));
+  });
+
+  it('detects newly reserved packages both at review and at confirmation without a version change', async () => {
+    const f = fixture();
+    const input = f.payload([{ productId: 1, version: 4, counts: [{ presentationId: 11, quantity: 12 }, { presentationId: 12, quantity: 9 }] }]);
+    await f.service.preview(3, { products: input.products }, admin);
+    f.db().reservations.push({ productId: 1, presentationId: 12, storeId: 3, quantity: 10, status: 'CONFIRMED' });
+    await expect(f.service.preview(3, { products: input.products }, admin)).rejects.toBeInstanceOf(ConflictException);
+    await expect(f.service.count(3, input, admin)).rejects.toBeInstanceOf(ConflictException);
+    expect(f.tx.materialStock.upsert).not.toHaveBeenCalled();
+    expect(f.db().operations).toEqual({});
+  });
+
+  it('omits blanks, accepts explicit zero, rejects stale versions and inactive stores', async () => {
+    const f = fixture();
+    const input = { products: [{ productId: 1, version: 4, counts: [{ presentationId: 12, quantity: 0 }] }] };
+    expect((await f.service.preview(3, input, admin)).changes).toEqual([expect.objectContaining({ delta: -10, deltaBaseUnits: -120 })]);
+    f.db().products[0].version++;
+    await expect(f.service.preview(3, input, admin)).rejects.toThrow('Stock changed');
+    f.db().store.isActive = false;
+    await expect(f.service.preview(3, input, admin)).rejects.toThrow('inactive');
+    expect(f.tx.materialOperation.create).not.toHaveBeenCalled();
+  });
+
+  it('accepts nested counts without a reason or request key and rejects blank counted values', () => {
+    const products = fixture().payload().products;
+    const dto = (quantity: unknown) => plainToInstance(MaterialStoreCountPreviewDto,
+      { products: [{ ...products[0], counts: [{ presentationId: 12, quantity }] }] }, { enableImplicitConversion: true });
+    expect(validateSync(dto(0))).toHaveLength(0);
+    for (const quantity of ['', '0', null, -1, 1000001]) expect(validateSync(dto(quantity)).length).toBeGreaterThan(0);
+  });
+
+  it.each([operator, client, { id: 10, role: { name: 'technician' } }, { id: 20, role: { name: 'dealer' } }])('refuses preview before reading stock for %j', async actor => {
+    const f = fixture();
+    await expect(f.service.preview(3, f.payload(), actor as any)).rejects.toBeInstanceOf(ForbiddenException);
+    expect(f.prisma.$transaction).not.toHaveBeenCalled();
   });
 });
 

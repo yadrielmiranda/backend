@@ -3,7 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { MaterialsInventoryService } from './materials-inventory.service';
-import { MaterialStoreCountDto } from './materials-store-inventory.dto';
+import { MaterialStoreCountDto, MaterialStoreCountPreviewDto } from './materials-store-inventory.dto';
 import { materialAvailability, materialWithdrawalMaximum, MaterialStockError, MaterialStockState } from './materials-stock';
 import { allowsMaterialDailyOperation } from './materials-operation-policy';
 import { assertMaterialsTechnician } from './materials-technician-access';
@@ -130,12 +130,8 @@ export class MaterialsStoreInventoryService {
     };
   }
 
-  private validate(dto: MaterialStoreCountDto) {
-    if (!dto || typeof dto.requestKey !== 'string' || !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(dto.requestKey))
-      throw new BadRequestException('A valid count request is required.');
-    if (typeof dto.note !== 'string' || !dto.note.trim() || dto.note.length > 1000)
-      throw new BadRequestException('Enter a count reason, up to 1000 characters.');
-    if (!Array.isArray(dto.products) || !dto.products.length || dto.products.length > 5000)
+  private validateProducts(dto: MaterialStoreCountPreviewDto) {
+    if (!Array.isArray(dto?.products) || !dto.products.length || dto.products.length > 5000)
       throw new BadRequestException('Enter counts for between 1 and 5000 products.');
     const productIds = new Set<number>();
     const presentationIds = new Set<number>();
@@ -156,10 +152,72 @@ export class MaterialsStoreInventoryService {
     }
   }
 
+  private async prepareCount(tx: Tx, storeId: number, products: MaterialStoreCountDto['products']) {
+    const store = await tx.warehouseStore.findUnique({ where: { id: storeId }, select: { id: true, name: true, isActive: true } });
+    if (!store) throw new NotFoundException('Store not found.');
+    if (!store.isActive) throw new ConflictException('This store is inactive.');
+    const ids = products.map(product => product.productId);
+    const current = await tx.materialProduct.findMany({ where: { id: { in: ids } }, select: productSelect });
+    const byId = new Map(current.map(product => [product.id, product]));
+    const snapshot = await this.snapshot(tx, storeId, ids);
+    // Validate the combined box and loose-unit correction against reservations, never an intermediate state.
+    const prepared = products.map(product => {
+      const live = byId.get(product.productId);
+      if (!live) throw new NotFoundException('Material product not found.');
+      if (!live.isActive) throw new ConflictException(`${live.name} is inactive and cannot be counted.`);
+      if (live.version !== product.version) throw new ConflictException(`Stock changed for ${live.name}. Reload and count again.`);
+      const presentations = new Map((snapshot.presentations.get(product.productId) ?? []).map(presentation => [presentation.id, presentation]));
+      for (const count of product.counts) {
+        const presentation = presentations.get(count.presentationId);
+        if (!presentation?.isActive) throw new BadRequestException('Select active presentations belonging to the counted product.');
+      }
+      const before = this.state(product.productId, snapshot);
+      const counts = new Map(product.counts.map(count => [count.presentationId, count.quantity]));
+      const after = { ...before, packs: before.packs.map(pack => ({ ...pack, quantity: counts.get(pack.id) ?? pack.quantity })) };
+      const availability = materialAvailability(after);
+      const changes = after.packs.flatMap((pack, index) => {
+        const prior = before.packs[index].quantity;
+        const delta = pack.quantity - prior;
+        if (!delta) return [];
+        const presentation = presentations.get(pack.id)!;
+        return [{
+          productId: live.id, presentationId: pack.id, productName: live.name,
+          presentationName: presentation.name, isBase: presentation.isBase, baseUnit: live.baseUnit.name,
+          before: prior, after: pack.quantity, delta, deltaBaseUnits: delta * pack.baseUnits,
+        }];
+      });
+      return { product, before, after, total: availability.totalBaseQuantity, changes };
+    });
+    return { store, prepared, countedProducts: products.length,
+      countedPresentations: products.reduce((sum, product) => sum + product.counts.length, 0) };
+  }
+
+  async preview(storeId: number, dto: MaterialStoreCountPreviewDto, actor: AuthUser) {
+    this.inventory.staff(actor, true);
+    this.storeId(storeId);
+    this.validateProducts(dto);
+    try {
+      return await this.prisma.$transaction(async tx => {
+        const { prepared, countedProducts, countedPresentations } = await this.prepareCount(tx, storeId, dto.products);
+        return {
+          storeId, reviewerId: actor.id, countedProducts, countedPresentations,
+          changes: prepared.flatMap(item => item.changes),
+        };
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 20000 });
+    } catch (error) {
+      if (error instanceof MaterialStockError) throw new ConflictException(error.message);
+      throw error;
+    }
+  }
+
   async count(storeId: number, dto: MaterialStoreCountDto, actor: AuthUser) {
     this.inventory.staff(actor, true);
     this.storeId(storeId);
-    this.validate(dto);
+    if (!dto || typeof dto.requestKey !== 'string' || !/^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(dto.requestKey))
+      throw new BadRequestException('A valid count request is required.');
+    if (typeof dto.note !== 'string' || !dto.note.trim() || dto.note.length > 1000)
+      throw new BadRequestException('Enter a count reason, up to 1000 characters.');
+    this.validateProducts(dto);
     // Stable ordering makes the operation and its lock order independent of table sorting/filtering.
     const products = dto.products.map(product => ({ ...product, counts: [...product.counts].sort((a, b) => a.presentationId - b.presentationId) }))
       .sort((a, b) => a.productId - b.productId);
@@ -167,33 +225,11 @@ export class MaterialsStoreInventoryService {
     const result = await this.inventory.operation(dto.requestKey, { storeId, note, products }, actor.id, 'STORE_COUNT', async tx => {
       await this.inventory.lockProducts(tx, products.map(product => product.productId));
       await this.inventory.lockStores(tx, [storeId]);
-      const store = await tx.warehouseStore.findUnique({ where: { id: storeId }, select: { id: true, name: true, isActive: true } });
-      if (!store?.isActive) throw new ConflictException('This store is inactive.');
-      const current = await tx.materialProduct.findMany({ where: { id: { in: products.map(product => product.productId) } }, select: productSelect });
-      const byId = new Map(current.map(product => [product.id, product]));
-      const snapshot = await this.snapshot(tx, storeId, products.map(product => product.productId));
-      // Validate every final product state first. A box and loose-unit correction is one count,
-      // so a valid redistribution must not fail against a temporary, half-applied state.
-      const prepared = products.map(product => {
-        const live = byId.get(product.productId);
-        if (!live) throw new NotFoundException('Material product not found.');
-        if (!live.isActive) throw new ConflictException(`${live.name} is inactive and cannot be counted.`);
-        if (live.version !== product.version) throw new ConflictException(`Stock changed for ${live.name}. Reload and count again.`);
-        const presentations = new Map((snapshot.presentations.get(product.productId) ?? []).map(presentation => [presentation.id, presentation]));
-        for (const count of product.counts) {
-          const presentation = presentations.get(count.presentationId);
-          if (!presentation?.isActive) throw new BadRequestException('Select active presentations belonging to the counted product.');
-        }
-        const before = this.state(product.productId, snapshot);
-        const counts = new Map(product.counts.map(count => [count.presentationId, count.quantity]));
-        const after = { ...before, packs: before.packs.map(pack => ({ ...pack, quantity: counts.get(pack.id) ?? pack.quantity })) };
-        const availability = materialAvailability(after);
-        const changed = after.packs.some((pack, index) => pack.quantity !== before.packs[index].quantity);
-        return { product, before, after, total: availability.totalBaseQuantity, changed };
-      });
+      // Re-read after locking. A sale can reserve packages after review without changing the product version.
+      const { store, prepared, countedProducts, countedPresentations } = await this.prepareCount(tx, storeId, products);
       const movementIds: number[] = [];
       for (const item of prepared) {
-        if (!item.changed) continue;
+        if (!item.changes.length) continue;
         const movement = await this.inventory.applyStock(tx, item.product.productId, storeId, item.before, item.after, {
           operationKey: dto.requestKey, kind: 'COUNT_ADJUSTMENT', presentationId: item.before.basePresentationId,
           quantity: item.total, actorId: actor.id, note,
@@ -202,8 +238,7 @@ export class MaterialsStoreInventoryService {
         movementIds.push(movement.id);
       }
       return {
-        storeId, storeName: store.name, countedProducts: products.length,
-        countedPresentations: products.reduce((sum, product) => sum + product.counts.length, 0),
+        storeId, storeName: store.name, countedProducts, countedPresentations,
         adjustedProducts: movementIds.length, movementIds, countedAt: new Date().toISOString(),
         // Persist unchanged counts too, without manufacturing stock movements or version changes.
         audit: { note, countedItems: products },

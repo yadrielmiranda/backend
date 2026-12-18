@@ -180,6 +180,9 @@ describe('EstimatePublicShareService customer pricing modes', () => {
     const { service } = buildService(estimate);
     const detailed = presentApiResponse(await service.findPublicEstimateByToken('detailed-token'));
     const total = presentApiResponse(await service.findPublicEstimateByToken('total-token'));
+    for (const report of [detailed, total]) {
+      expect(report.pieceSummary).toEqual({ totalUnits: 1, groups: [{ name: 'Single Hung', qty: 1 }] });
+    }
     expect(detailed).not.toHaveProperty('idUser');
     expect(total).not.toHaveProperty('reportAmounts');
     expect(detailed.reportAmounts.customerProjectTotal).toBe(total.publicProjectTotal);

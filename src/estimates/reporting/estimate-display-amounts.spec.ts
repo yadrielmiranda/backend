@@ -20,6 +20,46 @@ const estimate = {
   manualDiscountSummary: discount, installationSummary: job,
 };
 
+describe('piece summary on estimate responses', () => {
+  it.each([admin, operator, dealer, { ...dealer, id: 8, parentDealerId: 1 }, client])(
+    'uses only the displayed version and quantities for $role.name, including save responses',
+    viewer => {
+      const raw = {
+        id: 1, idUser: dealer.id, priceT: '200.00', units: 999,
+        pieces: [
+          { qty: 2, prod: { name: ' Fixed Window ' }, panelCount: 2, dealerMarkup: 0.1 },
+          { qty: '4', prod: { name: 'Mullion', kind: 'LINEAR_MATERIAL' }, price: 16 },
+          { qty: 1, prod: { name: 'Fixed Window' }, panelCount: 3 },
+          { qty: 1, prod: { name: '  ' } },
+          { qty: 2, prod: null },
+        ],
+        editorRevision: { units: 42 }, originalSnapshot: { pieces: [{ qty: 18 }] },
+      };
+      for (const detail of [false, true]) {
+        const response = presentApiResponse(raw, viewer, detail);
+        expect(response.pieceSummary).toEqual({
+          totalUnits: 10,
+          groups: [{ name: 'Fixed Window', qty: 3 }, { name: 'Mullion', qty: 4 }, { name: null, qty: 3 }],
+        });
+        expect(response.originalSnapshot).not.toHaveProperty('pieceSummary');
+      }
+      expect(raw).not.toHaveProperty('pieceSummary');
+    },
+  );
+
+  it('keeps product order and an empty estimate distinct from an unavailable summary', () => {
+    const pieces = ['12', '5', '__proto__', '5'].map(name => ({ prod: { name }, qty: 1 }));
+    const report = { ...estimate, pieces };
+    expect(presentApiResponse(report, dealer).pieceSummary.groups).toEqual([
+      { name: '12', qty: 1 }, { name: '5', qty: 2 }, { name: '__proto__', qty: 1 },
+    ]);
+    expect(presentApiResponse({ ...estimate, pieces: [] }, client).pieceSummary)
+      .toEqual({ totalUnits: 0, groups: [] });
+    expect(presentApiResponse([report], dealer)[0]).not.toHaveProperty('pieceSummary');
+    expect(presentApiResponse(report, { id: 6, role: { name: 'technician' } })).not.toHaveProperty('pieceSummary');
+  });
+});
+
 describe('amounts on filtered estimate and order lists', () => {
   it.each([admin, operator])('applies an owner discount only once for $role.name', viewer => {
     const totals = { material: '980.00', tax: '68.60', services: '1328.47' };
@@ -87,6 +127,21 @@ describe('amounts on filtered estimate and order lists', () => {
   };
   const payer = { ...dealer, id: 2, parentDealerId: 1 };
   const owner = { ...dealer, id: 3, parentDealerId: 2 };
+  it('keeps the customer percentage separate from the network payer rate across all three levels', () => {
+    const raw = {
+      ...saved, customerTaxRate: new Prisma.Decimal('0.0714'),
+      pieces: [{ qty: 3, prod: { name: 'Mullion' }, dealerMarkup: '0.35', price: '480' }],
+    };
+    for (const viewer of [admin, operator, dealer, payer, owner]) {
+      const result = presentApiResponse(raw, viewer);
+      expect(result.customerTaxPercent).toBe('7.14');
+      expect(result.pieceSummary).toEqual({ totalUnits: 3, groups: [{ name: 'Mullion', qty: 3 }] });
+    }
+    expect(presentApiResponse(raw, client)).not.toHaveProperty('customerTaxPercent');
+    expect(presentApiResponse({ ...raw, dealerModeSnapshot: null, dealerNetworkSnapshot: null }, admin))
+      .not.toHaveProperty('customerTaxPercent');
+    expect(raw.dealerNetworkSnapshot.billingTaxRate).toBe('0.065');
+  });
   it.each([
     [null, '1200.00', '78.00'],
     [{ scope: 'INSTALLATION', type: 'AMOUNT', value: '50' }, '1200.00', '78.00'],

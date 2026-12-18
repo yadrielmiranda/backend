@@ -256,6 +256,21 @@ describe('Materials inventory service', () => {
     expect(result.product.totalBaseQuantity).toBe(60);
     expect(result.product.inventoryByStore.map(s => s.totalBaseQuantity)).toEqual([56, 4]);
     expect(result.movements.map(m => m.deltaBaseUnits)).toEqual([-4, 4]);
+
+    f.data.lines.push({ productId: 1, presentationId: 2, quantity: 1, storeId: 1, sale: { status: 'CONFIRMED' } });
+    f.data.lines.push({ productId: 1, presentationId: 1, quantity: 3, storeId: 2, sale: { status: 'CONFIRMED' } });
+    const totals = {
+      totalBaseQuantity: 60, reservedBaseQuantity: 23, availableBaseQuantity: 37,
+      presentations: [
+        { id: 1, quantity: 20, reservedQuantity: 3, availableQuantity: 37 },
+        { id: 2, quantity: 2, reservedQuantity: 1, availableQuantity: 1 },
+      ],
+    };
+    expect((await f.service.products({}, operator)).items[0]).toMatchObject(totals);
+    expect(await f.service.product(1, admin)).toMatchObject(totals);
+    expect((await f.service.products({ storeId: '2' }, operator)).items[0]).toMatchObject({
+      totalBaseQuantity: 4, reservedBaseQuantity: 3, availableBaseQuantity: 1,
+    });
   });
 
   it('prepares bags from loose units while preserving the product total', async () => {

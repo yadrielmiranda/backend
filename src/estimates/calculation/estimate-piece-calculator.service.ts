@@ -15,6 +15,7 @@ import {
 } from "@prisma/client";
 
 import Decimal from "decimal.js";
+import { storedCustomerTaxRate } from './customer-tax';
 
 import { resolveBillablePricingDimensions } from "@/pricing/billable-dimensions";
 import { computeGlassOptionSurcharge } from "@/pricing/glass-option-surcharge";
@@ -1872,8 +1873,9 @@ export class EstimatePieceCalculatorService {
   private calculateNormalizedEstimateTotals(
     pieces: NormalizedEstimateTotalsPiece[],
     factoryTaxRate: Decimal,
-    customerTaxRate: Decimal,
+    requestedCustomerTaxRate: Decimal,
   ): EstimateTotalsResult {
+    const customerTaxRate = storedCustomerTaxRate(requestedCustomerTaxRate);
     const totals = pieces.reduce(
       (acc, piece) => {
         const qty = new Decimal(piece.qty || 0);

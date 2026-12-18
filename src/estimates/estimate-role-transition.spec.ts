@@ -5,6 +5,10 @@ import { EstimateCustomerChargesService } from './estimate-customer-charges.serv
 import { EstimatePieceCalculatorService } from './calculation/estimate-piece-calculator.service';
 import { EstimatesController } from './estimates.controller';
 import { presentApiResponse } from '@/common/response-privacy.interceptor';
+import { scheduleAmounts } from '@/payment-plans/payment-schedule';
+import { buildPublicEstimateData } from './public-share/public-estimate-data';
+import { UpdateEstimateHeaderDto } from './dto/estimate-header.dto';
+import { ValidationPipe } from '@nestjs/common';
 
 const admin: any = { id: 1, role: { name: 'admin' } };
 const dealer: any = { id: 7, role: { name: 'dealer' } };
@@ -70,6 +74,97 @@ function fixture() {
     {} as any, workflow as any, new EstimateCustomerChargesService(tx), { eligible: jest.fn(async () => []) } as any, {} as any);
   return { service, tx, estimate: () => estimate, activePlan, calculate, logs };
 }
+
+function taxFixture(mode = 'EXTERNAL') {
+  const f = fixture();
+  f.tx.$queryRaw.mockImplementation(async (strings: TemplateStringsArray) => {
+    const sql = strings.join(' ');
+    if (sql.includes('FROM DealerEarningsPlan')) return [f.activePlan];
+    if (sql.includes('FROM User')) return [{ ...f.estimate().user, dealerMode: mode }];
+    return [{ id: 1, dealerEarningsPlanSnapshot: f.estimate().dealerEarningsPlanSnapshot }];
+  });
+  f.tx.branding = { findFirst: jest.fn().mockResolvedValue(null) };
+  f.tx.sysConf = { findMany: jest.fn().mockResolvedValue([]) };
+  f.tx.estimate.findUniqueOrThrow = f.tx.estimate.findUnique;
+  f.tx.piece.findMany = jest.fn(async () => f.estimate().pieces);
+  Object.assign(f.estimate(), {
+    paymentPlanSnapshot: null, customerCharges: [], dealerModeSnapshot: mode,
+    dealerEarningsPlanSnapshot: mode === 'INTERNAL' ? savedPlan : null,
+    taxRate: '.07', taxAmount: '58.80', customerTaxRate: '0',
+    customerTaxAmount: '0', customerTotalPayable: '1025',
+    priceT: '840', rateT: '700', totalPayable: '898.80', customerPriceT: '1025',
+    pieces: [{ id: 1, idSyst: 1, idConf: 1, qty: 1, price: '840', rate: '700',
+      customerPrice: '1025', customerSubtotal: '1025', dealerMarkup: '0.22' }],
+  });
+  const controller = new EstimatesController(f.service, null, null, null);
+  const pipe = new ValidationPipe({ transform: true, whitelist: true, transformOptions: { enableImplicitConversion: true } });
+  return {
+    ...f,
+    preview: (rate: string) => controller.getDiscount(1, { user: dealer } as any, rate),
+    save: async (body: UpdateEstimateHeaderDto) => controller.updateEstimateHeader(1,
+      await pipe.transform(body, { type: 'body', metatype: UpdateEstimateHeaderDto }), { user: dealer } as any),
+  };
+}
+
+describe('Customer percentage in estimate preview and header autosave', () => {
+  it.each(['EXTERNAL', 'INTERNAL'])('keeps half cents consistent through the customer report and %s payment basis', async mode => {
+    const f = taxFixture(mode);
+    const preview = await f.preview('7.14');
+    expect(preview.editorAmounts.customer).toMatchObject({ taxAmount: 73.19, total: 1098.19 });
+    expect(f.tx.estimate.update).not.toHaveBeenCalled();
+    const saved = await f.save({ customerTaxPercent: '7.14' });
+    const view = presentApiResponse(saved, dealer, true);
+    expect(view.customerTaxPercent).toBe('7.14');
+    expect(view.editorAmounts.customer).toEqual(preview.editorAmounts.customer);
+    expect(view.reportAmounts.customer).toMatchObject({ taxAmount: 73.19, total: 1098.19 });
+    expect(Number(saved.totalPayable)).toBe(898.8);
+    expect(scheduleAmounts(saved).material).toBe(mode === 'INTERNAL' ? '1098.19' : '898.80');
+    const shared = buildPublicEstimateData(saved, null, saved.pieces, 'detailed');
+    expect(Number(shared.customerTaxAmount)).toBe(73.19);
+    expect(Number(shared.customerTotalPayable)).toBe(1098.19);
+    expect(shared).not.toHaveProperty('customerTaxPercent');
+    expect(shared.pieces[0]).not.toHaveProperty('dealerMarkup');
+    expect(presentApiResponse(saved, { id: 7, role: { name: 'client' } })).not.toHaveProperty('customerTaxPercent');
+  });
+
+  it('normalizes old fractional inputs before multiplying and accepts an explicit zero', async () => {
+    const f = taxFixture();
+    const saved = await f.save({ customerTaxRate: 7.14 / 100 });
+    expect(Number(saved.customerTaxRate)).toBe(0.0714);
+    expect(Number(saved.customerTaxAmount)).toBe(73.19);
+    expect(Number((await f.save({ customerTaxPercent: '0' })).customerTotalPayable)).toBe(1025);
+    const preview = await f.preview('2.675');
+    const rounded = await f.save({ customerTaxPercent: '2.675' });
+    expect(Number(rounded.customerTaxRate)).toBe(0.0268);
+    expect(preview.editorAmounts.customer.taxAmount).toBe(Number(rounded.customerTaxAmount));
+  });
+
+  it('preserves historical amounts on contact changes, omitted tax and equivalent rates', async () => {
+    const f = taxFixture();
+    Object.assign(f.estimate(), { customerTaxRate: '0.0714', customerTaxAmount: '73.18', customerTotalPayable: '1098.18' });
+    expect((await f.preview('7.140')).editorAmounts.customer.total).toBe(1098.18);
+    for (const input of [{}, { customerTaxRate: 7.14 / 100 }, { customerTaxPercent: '7.14' }]) {
+      const updated = await f.save({ ...input, customerFirstName: 'Updated' });
+      expect(updated.customerTotalPayable).toBe('1098.18');
+    }
+    expect(f.tx.piece.findMany).not.toHaveBeenCalled();
+    expect(f.tx.estimate.update).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects ambiguous and invalid percentage edits without changing the estimate', async () => {
+    const f = taxFixture();
+    for (const input of [{ customerTaxRate: .07, customerTaxPercent: '7' }, { customerTaxPercent: '-2' },
+      { customerTaxPercent: 'Infinity' }, { customerTaxPercent: '' }, { customerTaxPercent: '100000000' }]) {
+      await expect(f.save(input)).rejects.toThrow('Invalid customer tax');
+    }
+    f.estimate().dealerModeSnapshot = null;
+    await expect(f.save({ customerTaxPercent: '7' })).rejects.toThrow('Forbidden');
+    f.estimate().dealerModeSnapshot = 'EXTERNAL';
+    f.estimate().user.role.name = 'client';
+    await expect(f.save({ customerTaxPercent: '7' })).rejects.toThrow('Forbidden');
+    expect(f.tx.estimate.update).not.toHaveBeenCalled();
+  });
+});
 
 describe('Saved estimates when their owner changes role or dealer mode', () => {
   it('previews customer sales tax using the same saved pieces as header save, without changing terms', async () => {

@@ -7,6 +7,7 @@ import { networkSnapshot, networkMaterialProfit } from '@/dealer-network/dealer-
 import { reportAmounts, reportCompanyAmounts, reportProfit, type reportMaterialTotals } from '../reporting/estimate-report-amounts';
 import { dealerServiceProfits } from '../reporting/dealer-service-profits';
 import { piecePromotionTotals } from '../reporting/estimate-display-amounts';
+import { estimatePieceSummary } from '../reporting/estimate-piece-summary';
 import { materialPricingColumns, type MaterialPricingColumn } from '@/dealer-network/material-pricing';
 import { calculateEstimateDiscount, estimateDiscountConfig } from '../discounts/estimate-discount';
 import type { Branding } from '@prisma/client';
@@ -652,21 +653,15 @@ export class EstimatePdfHtmlBuilder {
           customerCharges.customerTotalIncomplete
       : cityFeePending || installationAmountPending;
 
-    const pieceBreakdown = new Map<string, number>();
-    const totalPieces = estimate.pieces.reduce((total, piece) => {
-      const productName = String(piece.prod?.name ?? '').trim() || t('Product');
-      const qty = numberValue(piece.qty);
-      pieceBreakdown.set(productName, (pieceBreakdown.get(productName) ?? 0) + qty);
-      return total + qty;
-    }, 0);
+    const { totalUnits, groups } = estimatePieceSummary(estimate.pieces);
     const piecesBreakdownHtml = `
       <div class="pieces-breakdown keep-together">
         <div class="pieces-breakdown-header">
           <h3>${t('Pieces Breakdown')}</h3>
-          <div class="pieces-breakdown-qty"><span>${t('Qty')}</span><strong>${totalPieces}</strong></div>
+          <div class="pieces-breakdown-qty"><span>${t('Qty')}</span><strong>${totalUnits}</strong></div>
         </div>
-        <div class="pieces-breakdown-items">${pieceBreakdown.size
-          ? Array.from(pieceBreakdown, ([name, qty]) => `${escapeHtml(name)}: ${qty}`).join(' | ')
+        <div class="pieces-breakdown-items">${groups.length
+          ? groups.map(({ name, qty }) => `${escapeHtml(name ?? t('Product'))}: ${qty}`).join(' | ')
           : `<span class="pieces-breakdown-empty">${t('No calculated pieces yet.')}</span>`}</div>
       </div>`;
 

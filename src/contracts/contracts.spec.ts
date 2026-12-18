@@ -171,6 +171,19 @@ describe('Contract content policy', () => {
     expect(agreementScopes(snapshot)).toEqual(agreementScopes({ ...snapshot, externalDealerPresentation: undefined }));
   });
 
+  it.each(['detailed', 'total'] as const)('keeps the %s quote breakdown on the version used for signing', mode => {
+    const estimate = contractEstimateFixture();
+    const snapshot = JSON.parse(JSON.stringify(buildPublicEstimateData(estimate, null, estimate.pieces, mode)));
+    const before = JSON.stringify(snapshot);
+    estimate.pieces.push({ ...estimate.pieces[0], id: 3, qty: 4, prod: { name: 'Mullion' } });
+    const report = agreementQuoteReport(snapshot);
+    const html = EstimatePdfHtmlBuilder.build(report, mode === 'total' ? 'dealer_public_total' : 'dealer_public');
+    expect(report.units).toBe(1);
+    expect(html).toContain('Window: 1');
+    expect(html).not.toContain('Mullion: 4');
+    expect(JSON.stringify(snapshot)).toBe(before);
+  });
+
   it.each([undefined, null])('does not infer hybrid branding for a legacy/explicitly excluded agreement (%p)', (issuer) => {
     const estimate = contractEstimateFixture();
     const snapshot = {

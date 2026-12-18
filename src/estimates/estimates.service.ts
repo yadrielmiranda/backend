@@ -1,5 +1,6 @@
 import { createNetworkSnapshot, networkAccountTaxRate, networkSnapshot, networkPresentation, canAccessOwner, descendantIds } from '@/dealer-network/dealer-network';
 import { normalizeAddressLine2 } from '@/common/address-line2';
+import { customerTaxInput } from './calculation/customer-tax';
 import { withReviewedBalance } from '@/payments/payment-accounting';
 import { networkParentSelect } from '@/dealer-network/network-access';
 import { DuplicateEstimateDto } from './dto/duplicate-estimate.dto';
@@ -483,7 +484,7 @@ export class EstimatesService {
     tx: PrismaTransactionClient,
     recalculating = false,
     customerDetailsOnly = false,
-  ): Promise<void> {
+  ): Promise<AuthUser> {
     const actor = await tx.user.findUnique({
       where: { id: userId },
       include: { role: true },
@@ -530,6 +531,7 @@ export class EstimatesService {
       customerDetailsOnly,
       tx,
     );
+    return actorUser;
   }
 
   private resolveBaseMarkupForUser(user: {
@@ -1023,16 +1025,16 @@ export class EstimatesService {
       }
       if (!['dealer', 'operator', 'admin'].includes(viewer?.role?.name ?? '') ||
           !(estimate.dealerModeSnapshot || estimate.dealerNetworkSnapshot)) throw new ForbiddenException();
-      if (typeof customerTaxPercent !== 'string' || !/^\d{1,8}(?:\.\d{1,2})?$/.test(customerTaxPercent)) {
-        throw new BadRequestException('Invalid customer tax percentage.');
-      }
+      const rate = customerTaxInput({ customerTaxPercent });
       await this.assertEstimateCanBeEdited(estimate, estimate.id, viewer.id, this.prisma);
-      const totals = this.pieceCalculator.calculateEstimateTotalsFromPersistedPieces(
-        estimate.pieces, new Decimal(estimate.taxRate.toString()), new Decimal(customerTaxPercent).div(100),
-      );
-      estimate.customerTaxRate = totals.customerTaxRate;
-      estimate.customerTaxAmount = totals.customerTaxAmount;
-      estimate.customerTotalPayable = totals.customerTotalPayable;
+      if (!rate.eq(estimate.customerTaxRate.toString())) {
+        const totals = this.pieceCalculator.calculateEstimateTotalsFromPersistedPieces(
+          estimate.pieces, new Decimal(estimate.taxRate.toString()), rate,
+        );
+        estimate.customerTaxRate = totals.customerTaxRate;
+        estimate.customerTaxAmount = totals.customerTaxAmount;
+        estimate.customerTotalPayable = totals.customerTotalPayable;
+      }
     } else if (refreshDraftPlan && canRefreshDraftEarningsPlan(estimate)) {
       await this.prisma.$transaction(tx => refreshDraftEarningsPlan(tx, estimate));
     }
@@ -1283,7 +1285,8 @@ export class EstimatesService {
         tx as PrismaTransactionClient,
       );
 
-      const customerTaxRate = new Decimal(dto.customerTaxRate ?? 0);
+      if (dto.customerTaxPercent !== undefined && user.role.name !== 'dealer') throw new ForbiddenException();
+      const customerTaxRate = customerTaxInput(dto) ?? new Decimal(0);
 
       const network = await createNetworkSnapshot(tx, user, taxParameter.value.toString());
       const factoryTaxRate = networkAccountTaxRate(user, taxParameter.value.toString());
@@ -1620,15 +1623,22 @@ export class EstimatesService {
         estimateId,
       );
 
-      await this.assertEstimateCanBeEdited(
+      const customerTaxRate = customerTaxInput(dto);
+      const taxChanged = customerTaxRate !== undefined && beforeEstimate != null &&
+        !customerTaxRate.eq(beforeEstimate.customerTaxRate.toString());
+      const actor = await this.assertEstimateCanBeEdited(
         beforeEstimate,
         estimateId,
         userId,
         tx as PrismaTransactionClient,
         false,
-        dto.customerTaxRate === undefined ||
-          Boolean(beforeEstimate && new Decimal(dto.customerTaxRate).eq(beforeEstimate.customerTaxRate.toString())),
+        !taxChanged,
       );
+      if (dto.customerTaxPercent !== undefined &&
+          (!['dealer', 'operator', 'admin'].includes(actor.role.name) ||
+            !(beforeEstimate.dealerModeSnapshot || beforeEstimate.dealerNetworkSnapshot))) {
+        throw new ForbiddenException();
+      }
 
       const headerData: Prisma.EstimateUpdateInput = {
         ...(dto.name !== undefined
@@ -1699,19 +1709,13 @@ export class EstimatesService {
         });
       }
 
-      const factoryTaxRate = new Decimal(beforeEstimate!.taxRate.toString());
-
-      const customerTaxRate =
-        dto.customerTaxRate !== undefined
-          ? new Decimal(dto.customerTaxRate)
-          : new Decimal(beforeEstimate!.customerTaxRate.toString());
-
-      await this.updateEstimateTotalsFromPersistedPieces(
-        tx as PrismaTransactionClient,
-        estimateId,
-        factoryTaxRate,
-        customerTaxRate,
-      );
+      // Contact-only saves must preserve the amounts of previously signed versions.
+      if (taxChanged) {
+        await this.updateEstimateTotalsFromPersistedPieces(
+          tx as PrismaTransactionClient, estimateId,
+          new Decimal(beforeEstimate.taxRate.toString()), customerTaxRate,
+        );
+      }
 
       const updatedEstimate = await this.getEstimateWithRelationsInTransaction(
         tx as PrismaTransactionClient,
@@ -2677,9 +2681,7 @@ export class EstimatesService {
 
       const factoryTaxRate = networkAccountTaxRate(beforeEstimate.user, taxParameter.value.toString());
 
-      const customerTaxRate = new Decimal(
-        Number(beforeEstimate.customerTaxRate ?? 0),
-      );
+      const customerTaxRate = new Decimal(beforeEstimate.customerTaxRate.toString());
 
       const pieceDtos: UpsertPieceDto[] = beforeEstimate.pieces.map((p) => ({
         id: p.id,

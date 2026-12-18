@@ -124,6 +124,12 @@ function fixture() {
 }
 
 describe('Independent estimate duplication', () => {
+  it('accepts an exact customer percentage on initialization without changing the owner tax', async () => {
+    const f = fixture();
+    await f.service.createEmptyEstimate({ name: 'New estimate', customerTaxPercent: '7.14' }, 7);
+    expect(f.created()[0].customerTaxRate.toString()).toBe('0.0714');
+    expect(f.created()[0].taxRate.toString()).toBe('0.08');
+  });
   it('copies the optional customer address detail without changing the source', async () => {
     const f = fixture();
     f.source.customerAddressLine2 = 'Suite 401, north entrance';
