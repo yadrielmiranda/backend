@@ -50,6 +50,9 @@ import type { StandardDeliveryQuote } from '@/deliveries/standard-delivery-quote
 import { canViewEstimateFulfillment } from '@/deliveries/estimate-fulfillment-policy';
 import { isConfirmedAddressLocation } from '@/common/address-location';
 
+const EXTRA_CHARGE_ALREADY_ANSWERED =
+  'This extra charge has already been answered. Refresh the order to see its current status.';
+
 const orderDetailsInclude = {
   ...referralReportOrderInclude,
   estimateFulfillment: true,
@@ -695,72 +698,83 @@ export class OrdersService {
     dto: RespondOrderExtraChargeDto,
     actor: AuthUser,
   ) {
-    const charge = await this.prisma.orderExtraCharge.findUnique({
+    const target = await this.prisma.orderExtraCharge.findUnique({
       where: { id: chargeId },
-      include: { order: true },
+      select: { orderId: true, order: { select: { idEst: true, userId: true } } },
     });
-    if (!charge || charge.order.userId !== actor.id) {
+    if (!target || target.order.userId !== actor.id) {
       throw new NotFoundException('Extra charge not found.');
     }
-    if (charge.status !== OrderExtraChargeStatus.PENDING_CUSTOMER_APPROVAL) {
-      throw new BadRequestException(
-        'This extra charge is not awaiting customer approval.',
-      );
-    }
 
+    const { orderId, order: { idEst: estimateId } } = target;
     const approved = dto.decision === OrderExtraChargeDecision.APPROVE;
-    const response = {
-      where: { id: chargeId },
-      data: {
-        status: approved ? OrderExtraChargeStatus.PAYMENT_DUE : OrderExtraChargeStatus.REJECTED,
-        decisionComment: dto.comment?.trim() || null,
-        respondedById: actor.id,
-        respondedAt: new Date(),
-      },
-      include: {
-        lines: { orderBy: { sortOrder: 'asc' } },
-        payment: true,
-      },
-    } satisfies Prisma.OrderExtraChargeUpdateArgs;
-    const updated = approved ? await this.prisma.$transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${charge.order.idEst} FOR UPDATE`;
-      const before = await readInstallmentNoticeEligibility(tx, charge.order.idEst);
-      const saved = await tx.orderExtraCharge.update(response);
-      const after = await readInstallmentNoticeEligibility(tx, charge.order.idEst);
-      await sendNewInstallmentNotices(tx, this.notificationsService, before, after);
-      return saved;
-    }) : await this.prisma.orderExtraCharge.update(response);
+    return this.prisma.$transaction(async (tx) => {
+      // Both decisions share the payment lock. Only trust the state read after acquiring it.
+      await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
+      const charge = await tx.orderExtraCharge.findUnique({
+        where: { id: chargeId },
+        select: {
+          orderId: true, status: true,
+          order: { select: { idEst: true, userId: true, number: true } },
+        },
+      });
+      if (!charge || charge.orderId !== orderId || charge.order.idEst !== estimateId ||
+          charge.order.userId !== actor.id) {
+        throw new NotFoundException('Extra charge not found.');
+      }
+      if (charge.status === OrderExtraChargeStatus.DRAFT || charge.status === OrderExtraChargeStatus.CANCELED) {
+        throw new BadRequestException('This extra charge is not awaiting customer approval.');
+      }
+      if (charge.status !== OrderExtraChargeStatus.PENDING_CUSTOMER_APPROVAL) {
+        throw new ConflictException(EXTRA_CHARGE_ALREADY_ANSWERED);
+      }
 
-    await this.logsService.log({
-      action: 'UPDATE',
-      entityType: 'OrderExtraCharge',
-      entityId: updated.id,
-      userId: actor.id,
-      message: `Extra charge #${updated.sequence} ${approved ? 'approved' : 'rejected'}.`,
-      before: { status: charge.status },
-      after: { status: updated.status },
-    });
-    const responseMessage = `The project owner ${approved ? 'approved' : 'rejected'} extra charge #${updated.sequence} for Order #${charge.order.number}.`;
-    const dedupeKey = `order:${charge.orderId}:extra:${updated.id}:response:${updated.status}`;
-    await this.notificationsService.createAndSend({
-      recipientId: charge.createdById,
-      actorId: actor.id,
-      message: responseMessage,
-      actionUrl: `/orders/${charge.orderId}`,
-      actionLabel: 'Review response',
-      dedupeKey: `${dedupeKey}:creator`,
-    });
-    await this.notificationsService.createAndSendToRoles(
-      ['admin'],
-      {
-        message: responseMessage,
-        actionUrl: `/orders/${charge.orderId}`,
+      const before = approved ? await readInstallmentNoticeEligibility(tx, estimateId) : null;
+      const response = await tx.orderExtraCharge.updateMany({
+        where: { id: chargeId, orderId, status: OrderExtraChargeStatus.PENDING_CUSTOMER_APPROVAL },
+        data: {
+          status: approved ? OrderExtraChargeStatus.PAYMENT_DUE : OrderExtraChargeStatus.REJECTED,
+          decisionComment: dto.comment?.trim() || null,
+          respondedById: actor.id,
+          respondedAt: new Date(),
+        },
+      });
+      if (response.count !== 1) throw new ConflictException(EXTRA_CHARGE_ALREADY_ANSWERED);
+      const updated = await tx.orderExtraCharge.findUniqueOrThrow({
+        where: { id: chargeId },
+        include: { lines: { orderBy: { sortOrder: 'asc' } }, payment: true },
+      });
+      if (approved) {
+        const after = await readInstallmentNoticeEligibility(tx, estimateId);
+        await sendNewInstallmentNotices(tx, this.notificationsService, before, after);
+      }
+
+      const decision = approved ? 'approved' : 'rejected';
+      await this.logsService.log({
+        action: 'UPDATE',
+        entityType: 'OrderExtraCharge',
+        entityId: updated.id,
+        userId: actor.id,
+        message: `Extra charge #${updated.sequence} ${decision}.`,
+        before: { status: charge.status },
+        after: { status: updated.status },
+      }, tx);
+      const notice = {
+        message: `The project owner ${decision} extra charge #${updated.sequence} for Order #${charge.order.number}.`,
+        actionUrl: `/orders/${orderId}`,
         actionLabel: 'Review response',
-        dedupeKey: `${dedupeKey}:admin`,
-      },
-      { excludeUserIds: [charge.createdById, actor.id] },
-    );
-    return updated;
+      };
+      const dedupeKey = `order:${orderId}:extra:${updated.id}:response:${updated.status}`;
+      await this.notificationsService.createAndSend({
+        ...notice, recipientId: updated.createdById, actorId: actor.id, dedupeKey: `${dedupeKey}:creator`,
+      }, tx);
+      await this.notificationsService.createAndSendToRoles(
+        ['admin'],
+        { ...notice, dedupeKey: `${dedupeKey}:admin` },
+        { excludeUserIds: [updated.createdById, actor.id], db: tx },
+      );
+      return updated;
+    }, { maxWait: 15000, timeout: 60000 });
   }
 
   async findAllForUser(user: AuthUser) {
