@@ -81,6 +81,41 @@ function cartFixture() {
   return { ...f, presentation: p, cart: { requestKey, lines: [{ presentationId: 1, quantity: 2, expectedUnitPriceCents: 100 }], expectedTaxRate: '7', expectedTotalCents: 214 } };
 }
 
+describe('Material cart quote', () => {
+  const input = { shownTaxRate: '7', lines: [{ presentationId: 1, quantity: 2, shownUnitPrice: 1 }] };
+  it('uses current prices, rounds once and performs no stock, reservation or checkout work', async () => {
+    const f = cartFixture();
+    f.presentation.salePrice = D('4.10');
+    f.db.globalParameter.findUnique.mockResolvedValue({ value: D('.075') });
+    expect(await f.service.quoteCart(input, customer)).toEqual({
+      taxRate: '7.5', subtotalCents: 820, taxAmountCents: 62, totalCents: 882, previousTotal: '2.14',
+      lines: [{ presentationId: 1, quantity: 2, unitPriceCents: 410, lineTotalCents: 820 }],
+    });
+    expect(f.inventory.lockProducts).not.toHaveBeenCalled();
+    expect(f.inventory.loadStock).not.toHaveBeenCalled();
+    expect(f.inventory.operation).not.toHaveBeenCalled();
+    expect(f.db.materialSale.create).not.toHaveBeenCalled();
+    expect(f.stripe.checkout.sessions.create).not.toHaveBeenCalled();
+  });
+  it('compares identical quantities after edits and uses the last price shown on a second increase', async () => {
+    const f = cartFixture();
+    f.presentation.salePrice = D(6);
+    const cart = { ...input, previousTaxRate: '7', lines: [{ presentationId: 1, quantity: 3, shownUnitPrice: 6, previousUnitPrice: 5 }] };
+    expect(await f.service.quoteCart(cart, admin)).toMatchObject({ previousTotal: '16.05', totalCents: 1926 });
+    f.presentation.salePrice = D(7);
+    expect(await f.service.quoteCart(cart, admin)).toMatchObject({ previousTotal: '19.26', totalCents: 2247 });
+  });
+  it('enforces catalog permissions and eligible package rules', async () => {
+    const f = cartFixture();
+    await expect(f.service.quoteCart(input, { id: 1, role: { name: 'technician' } })).rejects.toThrow(/authorized/);
+    await expect(f.service.quoteCart({ ...input, lines: [...input.lines, ...input.lines] }, admin)).rejects.toThrow(/repeated/);
+    f.presentation.product.allowBaseUnitOperations = false;
+    await expect(f.service.quoteCart(input, customer)).rejects.toThrow(/complete packages/);
+    f.presentation.isSaleEnabled = false;
+    await expect(f.service.quoteCart(input, customer)).rejects.toThrow(/available/);
+  });
+});
+
 function customerOrderFixture() {
   const f = fixture();
   f.sale.createdById = customer.id;
@@ -101,7 +136,7 @@ describe('Material price review before creating a sale', () => {
       });
       await expect(save(f.cart)).rejects.toMatchObject({
         status: 409, response: {
-          code: 'MATERIAL_PRICES_CHANGED', message: expect.any(String), lines: [{ presentationId: 1, unitPriceCents: price }],
+          code: 'MATERIAL_PRICES_CHANGED', message: expect.any(String), lines: [{ presentationId: 1, quantity: 2, unitPriceCents: price }],
           taxRate: '7', subtotalCents: 2 * price, taxAmountCents: tax, totalCents: total,
         },
       });

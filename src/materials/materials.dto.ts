@@ -71,6 +71,10 @@ export class MaterialStockRequestDto extends MaterialRequestDto {
   @IsInt() @Min(1) @Max(1000000) quantity: number;
   @IsOptional() @IsString() @Length(0, 1000) note?: string;
 }
+export class MaterialReceiptPreviewDto {
+  @IsInt() @Min(1) @Max(1000000) quantity: number;
+  @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(99999999.99) costPerPackage: number;
+}
 export class MaterialReceiptDto extends MaterialStockRequestDto {
   @IsNumber({ maxDecimalPlaces: 2 }) @Min(0) @Max(99999999.99) costPerPackage: number;
   @IsOptional() @IsString() @Length(0, 200) supplier?: string;

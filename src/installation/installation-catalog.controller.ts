@@ -25,6 +25,7 @@ import {
 } from './dto/installation-catalog.dto';
 import {
   CreateInstallationPriceProfileDto,
+  PreviewInstallationProfileRatesDto,
   UpdateInstallationPriceProfileDto,
 } from './dto/installation-profile.dto';
 
@@ -144,6 +145,12 @@ export class InstallationCatalogController {
   @Get('installation-price-profiles/:id')
   findProfile(@Param('id', ParseIntPipe) id: number) {
     return this.catalog.findProfile(id);
+  }
+
+  @Roles('admin')
+  @Post('installation-price-profiles/preview-rates')
+  previewProfileRates(@Body() dto: PreviewInstallationProfileRatesDto) {
+    return this.catalog.previewProfileRates(dto);
   }
 
   @Roles('admin')

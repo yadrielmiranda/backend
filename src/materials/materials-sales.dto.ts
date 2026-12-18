@@ -8,9 +8,25 @@ import { PaymentMethod } from '@prisma/client';
 
 export const materialTaxRatePattern = /^(?:100(?:\.0{1,2})?|\d{1,2}(?:\.\d{1,2})?)$/;
 
-export class MaterialSaleLineDto {
+class MaterialQuantityDto {
   @Type(() => Number) @IsInt() @Min(1) presentationId: number;
   @Type(() => Number) @IsInt() @Min(1) @Max(1000000) quantity: number;
+}
+
+class QuotedPresentationDto extends MaterialQuantityDto {
+  // Only for comparing a changed catalog against the prices last displayed.
+  @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01) @Max(9999999999.99) shownUnitPrice: number;
+  @IsOptional() @IsNumber({ maxDecimalPlaces: 2 }) @Min(0.01) @Max(9999999999.99) previousUnitPrice?: number;
+}
+
+export class MaterialQuoteDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(100)
+  @ValidateNested({ each: true }) @Type(() => QuotedPresentationDto) lines: QuotedPresentationDto[];
+  @Matches(materialTaxRatePattern) shownTaxRate: string;
+  @IsOptional() @Matches(materialTaxRatePattern) previousTaxRate?: string;
+}
+
+export class MaterialSaleLineDto extends MaterialQuantityDto {
   @ValidateIf((_, value) => value !== undefined) @Transform(({ obj, key }) => obj[key])
   @IsInt() @Min(1) @Max(999999999999) expectedUnitPriceCents?: number;
 }

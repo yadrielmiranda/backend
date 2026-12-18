@@ -81,6 +81,9 @@ function hasOpenCheckout(payments: PlanPayment[]) {
     (payment.stripePaymentIntentId && !payment.stripeSessionId));
 }
 
+// A list may share the parameter read within a request, never the customer's plan.
+export type PaymentPlanReads = { materialOnlyThreshold?: Promise<string> };
+
 // Los estimados sin pagos usan la configuración vigente, sin depender de su fecha.
 // La lectura no escribe registros; el checkout guarda las condiciones al cobrar.
 export async function withCurrentPaymentPlan<T extends {
@@ -88,7 +91,7 @@ export async function withCurrentPaymentPlan<T extends {
   payments?: PlanPayment[];
   installationJob?: { status: string } | null;
   order?: unknown;
-}>(db: Prisma.TransactionClient, estimate: T): Promise<T> {
+}>(db: Prisma.TransactionClient, estimate: T, reads: PaymentPlanReads = {}): Promise<T> {
   const snapshot = paymentPlanForEstimate(estimate);
   if (!snapshot) return estimate;
   if (snapshot !== estimate.paymentPlanSnapshot) estimate = { ...estimate, paymentPlanSnapshot: snapshot };
@@ -100,11 +103,11 @@ export async function withCurrentPaymentPlan<T extends {
   }
   if (estimate.installationJob && estimate.installationJob.status !== 'CANCELED') return estimate;
   if (hasOpenCheckout(estimate.payments ?? [])) return estimate;
-  const parameter = await db.globalParameter.findUnique({
+  reads.materialOnlyThreshold ??= db.globalParameter.findUnique({
     where: { key: GlobalParameterKey.MATERIAL_ONLY_UPFRONT_THRESHOLD },
-  });
+  }).then(parameter => money(parameter?.value.toString() ?? '0'));
   const current = { ...snapshot,
-    materialOnlyUpfront: { version: 1 as const, threshold: money(parameter?.value.toString() ?? '0') },
+    materialOnlyUpfront: { version: 1 as const, threshold: await reads.materialOnlyThreshold },
   };
   delete current.locked;
   delete current.adjustments;

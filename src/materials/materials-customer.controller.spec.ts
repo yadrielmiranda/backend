@@ -32,6 +32,7 @@ describe('Authenticated material shopping routes', () => {
   const sessions = new Map<string, any>();
   const terms = { assertAccepted: jest.fn(async (_userId: number) => {}) };
   const sales = {
+    quoteCart: jest.fn(async () => ({ totalCents: 214 })),
     customerCatalog: jest.fn(async () => ({ products: [], taxRate: '7', currency: 'usd' })),
     createCustomerOrder: jest.fn(async () => ({ id: 1, publicUrl: 'https://example.test/public/material-sales/token' })),
     getPublic: jest.fn(async () => ({ id: 1, status: 'CONFIRMED' })),
@@ -42,7 +43,7 @@ describe('Authenticated material shopping routes', () => {
     searchCustomers: jest.fn(async () => [{ id: 3, name: 'Account Holder', email: 'buyer@example.test', phone: null }] ),
     create: jest.fn(async () => ({ id: 1, status: 'DRAFT' })),
   };
-  const inventory = { categories: jest.fn(async () => []), createCategory: jest.fn(async () => ({ id: 1, name: 'Sealants', isActive: true })), updateCategory: jest.fn(async () => ({ id: 1, name: 'Sealants', isActive: false })) };
+  const inventory = { previewReceipt: jest.fn(async () => ({ totalCost: '1.00' })), categories: jest.fn(async () => []), createCategory: jest.fn(async () => ({ id: 1, name: 'Sealants', isActive: true })), updateCategory: jest.fn(async () => ({ id: 1, name: 'Sealants', isActive: false })) };
   const cart = { requestKey: '956fcf32-2cca-4cbf-8e50-cc68919c9ea9', lines: [{ presentationId: 1, quantity: 2, expectedUnitPriceCents: 100 }], expectedTaxRate: '7', expectedTotalCents: 214 };
   function cookie(role: RoleName, expired = false) {
     const id = ['admin', 'operator', 'client', 'dealer', 'technician'].indexOf(role) + 1;
@@ -75,6 +76,22 @@ describe('Authenticated material shopping routes', () => {
   });
   afterAll(async () => { await app?.close(); });
   beforeEach(() => { jest.clearAllMocks(); });
+
+  it('limits quotes to catalog roles and receipt previews to warehouse staff', async () => {
+    const quote = { shownTaxRate: '7', lines: [{ presentationId: 1, quantity: 2, shownUnitPrice: 1 }] };
+    const receipt = { quantity: 1, costPerPackage: 1 };
+    const post = (path: string) => request(app.getHttpServer()).post('/api/materials/' + path);
+    await post('catalog/quote').send(quote).expect(401);
+    await post('receipts/preview').send(receipt).expect(401);
+    for (const role of ['admin', 'operator', 'dealer', 'client', 'technician'] as const) {
+      const session = cookie(role);
+      await post('catalog/quote').set('Cookie', session).send(quote).expect(role === 'technician' ? 403 : 201);
+      await post('receipts/preview').set('Cookie', session).send(receipt).expect(['admin', 'operator'].includes(role) ? 201 : 403);
+    }
+    await post('catalog/quote').set('Cookie', cookie('client')).send({ ...quote, lines: [{ ...quote.lines[0], quantity: 0 }] }).expect(400);
+    await post('receipts/preview').set('Cookie', cookie('admin')).send({ ...receipt, costPerPackage: 1.003 }).expect(400);
+    expect(sales.createCustomerOrder).not.toHaveBeenCalled();
+  });
 
   it('requires a valid session for catalog reads and order creation', async () => {
     await request(app.getHttpServer()).get('/api/materials/catalog').expect(401);

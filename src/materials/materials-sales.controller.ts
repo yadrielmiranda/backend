@@ -4,7 +4,7 @@ import { Roles } from '@/auth/roles.decorator';
 import { Public } from '@/auth/public.decorator';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { MaterialsSalesService } from './materials-sales.service';
-import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto, MaterialSaleActionDto } from './materials-sales.dto';
+import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto, MaterialQuoteDto, MaterialSaleActionDto } from './materials-sales.dto';
 
 const publicRequests = new Map<string, { count: number; until: number }>();
 function admitMaterialWrite(req: Request, kind: 'order' | 'checkout' = 'checkout') {
@@ -63,6 +63,9 @@ export class MaterialsPublicSalesController {
 export class MaterialsCustomerCatalogController {
   constructor(private readonly sales: MaterialsSalesService) {}
   @Get('catalog') catalog(@Req() req: Request, @Query() query: Record<string, string>) { return this.sales.customerCatalog(req.user as AuthUser, query); }
+  @Post('catalog/quote') quote(@Body() dto: MaterialQuoteDto, @Req() req: Request) {
+    return this.sales.quoteCart(dto, req.user as AuthUser);
+  }
   @Roles('client', 'dealer')
   @Post('orders') order(@Body() dto: CustomerMaterialOrderDto, @Req() req: Request) { admitMaterialWrite(req, 'order'); return this.sales.createCustomerOrder(dto, req.user as AuthUser); }
   @Get('orders') orders(@Req() req: Request, @Query() query: { page?: string; pageSize?: string }) { return this.sales.listCustomerOrders(req.user as AuthUser, query); }

@@ -53,6 +53,8 @@ import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-
 import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 import type { StandardDeliveryQuote } from '@/deliveries/standard-delivery-quote';
 import { canViewEstimateFulfillment } from '@/deliveries/estimate-fulfillment-policy';
+import { deliveryPickupActions } from '@/deliveries/delivery-selection-policy';
+import { isPendingFactoryPo } from './order-po';
 import { requiresInstallationDeliveryReview } from '@/deliveries/installation-delivery-payment';
 import { isConfirmedAddressLocation } from '@/common/address-location';
 
@@ -193,6 +195,7 @@ async function withOrderListSummary(db: Prisma.TransactionClient, order: Prisma.
   const earningsReport = buildMaterialEarningsReportForRead(estimate, order);
   return {
     ...order,
+    ...(!viewer && { pendingFactoryPo: isPendingFactoryPo(order) }),
     estimateFulfillment: !viewer || canViewEstimateFulfillment(order.estimate, viewer)
       ? orderFulfillmentPresentation(order.estimateFulfillment) : null,
     ...earningsReport,
@@ -243,14 +246,21 @@ export class OrdersService {
     return Promise.all(orders.map(order => withOrderListSummary(this.prisma, order)));
   }
 
-  async findOne(id: number) {
+  async findOne(id: number, viewer?: AuthUser) {
     const order = await this.prisma.order.findUnique({
       where: { id },
       include: orderDetailsInclude,
     });
 
     if (!order) throw new NotFoundException(`Order with ID #${id} not found.`);
-    return { ...order, estimateFulfillment: orderFulfillmentPresentation(order.estimateFulfillment), ...await buildDetailProfitReport(this.prisma, { ...order.estimate, order }), paymentSchedule: await getPaymentSchedule(this.prisma, order.idEst), estimate: withOrderEstimateSummary(order.estimate) };
+    return {
+      ...order,
+      ...(viewer && { deliveries: deliveryPickupActions(order, viewer, true) }),
+      estimateFulfillment: orderFulfillmentPresentation(order.estimateFulfillment),
+      ...await buildDetailProfitReport(this.prisma, { ...order.estimate, order }),
+      paymentSchedule: await getPaymentSchedule(this.prisma, order.idEst),
+      estimate: withOrderEstimateSummary(order.estimate),
+    };
   }
 
   async findAllStatuses(): Promise<OrderStatus[]> {
@@ -856,7 +866,7 @@ export class OrdersService {
     const roleName = getRoleName(user);
 
     if (roleName === 'admin' || roleName === 'operator') {
-      const order = await this.findOne(id);
+      const order = await this.findOne(id, user);
       return roleName === 'operator' ? { ...order, estimate: operatorEstimate(order.estimate) } : order;
     }
 
@@ -874,14 +884,15 @@ export class OrdersService {
       throw new NotFoundException(`Order with ID #${id} not found.`);
     }
 
+    const canSeeSelection = canViewEstimateFulfillment(order.estimate, user);
     return {
       ...order,
-      estimateFulfillment: canViewEstimateFulfillment(order.estimate, user)
+      estimateFulfillment: canSeeSelection
         ? orderFulfillmentPresentation(order.estimateFulfillment) : null,
       ...earnings,
       estimate,
       paymentSchedule,
-      deliveries: order.deliveries.map((delivery) => ({
+      deliveries: deliveryPickupActions(order, user, canSeeSelection).map((delivery) => ({
         ...delivery,
         internalReason: null,
       })),

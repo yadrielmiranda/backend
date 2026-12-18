@@ -117,6 +117,17 @@ async function balances(db: Prisma.TransactionClient, expensesAvailable: boolean
   }).sort((a, b) => beneficiaries.indexOf(a.beneficiary) - beneficiaries.indexOf(b.beneficiary) || a.userId - b.userId);
 }
 
+// Sum only the balances already authorized for this statement. An account's
+// carryforward cannot reduce another account's payable amount.
+function statementSummary(rows: Awaited<ReturnType<typeof balances>>) {
+  const sum = (field: 'earned' | 'expenses' | 'paid' | 'balance' | 'carryforward') =>
+    rows.reduce((total, row) => total.plus(row[field]), new Prisma.Decimal(0)).toFixed(2);
+  return {
+    earned: sum('earned'), expenses: sum('expenses'), paid: sum('paid'),
+    payable: sum('balance'), carryforward: sum('carryforward'),
+  };
+}
+
 @Injectable()
 export class CompanyProfitsService {
   private readonly logger = new Logger(CompanyProfitsService.name);
@@ -135,7 +146,7 @@ export class CompanyProfitsService {
     }
     const read = (legacySchema: boolean) => this.prisma.$transaction(async db => {
       const expensesAvailable = await hasExpenseTables(db);
-      const [plans, captures, entries, payouts, summary, expenses, pending, pendingCount, reviews, receiptReviewCount, unverified] = await Promise.all([
+      const [plans, captures, entries, payouts, accountBalances, expenses, pending, pendingCount, reviews, receiptReviewCount, unverified] = await Promise.all([
         readPlans(db, legacySchema),
         db.companyProfitCapture.findMany({ skip, take: pageSize + 1, orderBy: [{ effectiveAt: 'desc' }, { stripeChargeId: 'desc' }],
           include: { order: { select: { planVersion: true,
@@ -164,7 +175,7 @@ export class CompanyProfitsService {
       return { plans, cutoffAt, recoveryIncomplete, pendingCount, receiptReviewCount, expensesAvailable, expenses: pageOf(expenses),
         pendingCaptures: pageOf(pending), receiptReviews: pageOf(reviews), unverifiedPayments: pageOf(unverified),
         captures: pageOf(captures).map(c => ({ ...c, authenticSubtotal: c.yadriel.plus(c.anthony).toFixed(2) })),
-        entries: pageOf(entries), payouts: pageOf(payouts), balances: summary,
+        entries: pageOf(entries), payouts: pageOf(payouts), balances: accountBalances, summary: statementSummary(accountBalances),
         hasMore: [captures, entries, payouts, expenses, pending, reviews, unverified].some(rows => rows.length > pageSize) };
     });
     try {
@@ -173,7 +184,7 @@ export class CompanyProfitsService {
       // Retry the entire read so the prior transaction and its queued queries have finished.
       if (missingPercentages(error)) return read(true);
       if (!awaitingMigration(error)) throw error;
-      return { schemaPending: true, cutoffAt: null, pendingCount: 0, receiptReviewCount: 0, pendingCaptures: [],
+      return { schemaPending: true, summary: null, cutoffAt: null, pendingCount: 0, receiptReviewCount: 0, pendingCaptures: [],
         receiptReviews: [], unverifiedPayments: [], plans: [], balances: [], captures: [], entries: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
     }
   }
@@ -189,7 +200,7 @@ export class CompanyProfitsService {
     const skip = pageOffset(page);
     return this.prisma.$transaction(async db => {
       const expensesAvailable = await hasExpenseTables(db);
-      const [summary, payouts, owner, expenses] = await Promise.all([
+      const [accountBalances, payouts, owner, expenses] = await Promise.all([
         balances(db, expensesAvailable, undefined, account),
         db.companyProfitPayout.findMany({ where: account, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
           select: { id: true, beneficiary: true, userId: true, amount: true, reference: true, createdAt: true, recordedById: true } }),
@@ -197,11 +208,12 @@ export class CompanyProfitsService {
           select: { firstName: true, lastName: true, username: true } }),
         expensesAvailable ? accountExpenseHistory(db, account, skip, pageSize + 1) : [],
       ]);
-      return { account, owner, balances: summary, payouts: pageOf(payouts), expenses: pageOf(expenses), expensesAvailable,
+      return { account, owner, balances: accountBalances, summary: statementSummary(accountBalances),
+        payouts: pageOf(payouts), expenses: pageOf(expenses), expensesAvailable,
         hasMore: payouts.length > pageSize || expenses.length > pageSize };
     }).catch(error => {
       if (!awaitingMigration(error)) throw error;
-      return { account, owner: null, schemaPending: true, balances: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
+      return { account, owner: null, schemaPending: true, summary: null, balances: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
     });
   }
 
@@ -218,7 +230,7 @@ export class CompanyProfitsService {
       const ownShares = personalShares(user);
       const ownOrder = { OR: ownShares.map(s => ({ [s.owner]: user.id })) };
       const expensesAvailable = await hasExpenseTables(db);
-      const [entries, payouts, summary, expenses] = await Promise.all([
+      const [entries, payouts, accountBalances, expenses] = await Promise.all([
         db.companyProfitEntry.findMany({
           where: { capture: { order: ownOrder } }, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
           select: { id: true, kind: true, createdAt: true, evidence: true, yadriel: true, anthony: true, dealer: true, subdealer: true,
@@ -235,7 +247,7 @@ export class CompanyProfitsService {
         balances(db, expensesAvailable, user),
         expensesAvailable && user.role?.name !== 'dealer' ? accountExpenseHistory(db, { userId: user.id }, skip, pageSize + 1) : [],
       ]);
-      return { balances: summary, payouts: pageOf(payouts), expenses: pageOf(expenses), expensesAvailable,
+      return { balances: accountBalances, summary: statementSummary(accountBalances), payouts: pageOf(payouts), expenses: pageOf(expenses), expensesAvailable,
         entries: pageOf(entries).flatMap(e => ownShares.filter(s => e.capture.order[s.owner] === user.id).map(s => ({
           id: e.id, kind: e.kind, createdAt: e.createdAt, estimateId: e.capture.estimateId,
           orderNumber: e.capture.order.estimate.order?.number, estimateNumber: e.capture.order.estimate.number,
@@ -246,7 +258,7 @@ export class CompanyProfitsService {
         }))), hasMore: entries.length > pageSize || payouts.length > pageSize || expenses.length > pageSize };
     }).catch(error => {
       if (!authorized || !awaitingMigration(error)) throw error;
-      return { schemaPending: true, balances: [], entries: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
+      return { schemaPending: true, summary: null, balances: [], entries: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
     });
   }
 

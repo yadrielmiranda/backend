@@ -198,6 +198,15 @@ describe('Materials inventory service', () => {
     expect((await f.service.product(product.id, admin)).version).toBe(0);
   });
 
+  it('previews receipt costs for staff without recording a movement or creating inventory', () => {
+    const service = new MaterialsInventoryService({} as never);
+    const body = { quantity: 3, costPerPackage: 8.15 };
+    expect(service.previewReceipt(body, operator)).toEqual({ totalCost: '24.45' });
+    expect(service.previewReceipt({ ...body, costPerPackage: 0 }, admin)).toEqual({ totalCost: '0.00' });
+    expect(() => service.previewReceipt({ quantity: 1000000, costPerPackage: 10000 }, admin)).toThrow(/supported limit/);
+    expect(() => service.previewReceipt(body, { id: 1, role: { name: 'client' } })).toThrow();
+  });
+
   it('creates manual-only product with zero stock and receives fixed boxes with per-purchase costs', async () => {
     const f = fixture(); const product = await f.product();
     expect(product.totalBaseQuantity).toBe(0);

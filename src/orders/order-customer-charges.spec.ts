@@ -43,6 +43,54 @@ function fixture(estimateFulfillment?: any) {
 }
 
 describe('Order customer installation prices', () => {
+  it.each(['Preparing for pickup', 'Ready to pick up'])('projects delivery to pickup per viewer during %s', async name => {
+    const { service, db, order, estimate } = fixture({ choice: 'PICKUP' });
+    const owner = { id: 7, role: { name: 'dealer' } } as const;
+    db.user.findUnique.mockResolvedValue({ parentDealerId: 8 });
+    order.status.name = name;
+    estimate.installationJob = null;
+    const delivery: any = { id: 11, type: 'STANDARD', status: 'PAYMENT_DUE', payment: null };
+    order.deliveries.push(delivery);
+    const action = async (viewer: any = owner) => {
+      const detail = await service.findOneForUser(1, viewer);
+      return presentApiResponse(detail, viewer, true).deliveries[0].pickupAction;
+    };
+    const ancestor = { ...owner, id: 8 };
+    expect(await action(ancestor)).toBeNull();
+    expect(await action()).toBe('AVAILABLE');
+    for (const role of ['admin', 'operator']) expect(await action({ id: 1, role: { name: role } })).toBe('AVAILABLE');
+    delivery.payment = { status: 'PENDING', stripeSessionId: 'synthetic' };
+    expect(await action()).toBe('CANCEL_CHECKOUT');
+    delivery.payment = { status: 'CANCELED', netPaidBaseAmount: '0.01' };
+    expect(await action()).toBe('TEAM_REVIEW');
+    expect(await action(ancestor)).toBeNull();
+    order.estimateFulfillment = null;
+    expect(await action()).toBe('AVAILABLE');
+    delivery.payment = { status: 'REFUNDED' };
+    expect(await action()).toBeNull();
+    order.estimateFulfillment = { choice: 'DELIVERY' };
+    expect(await action()).toBe('TEAM_REVIEW');
+    delivery.payment = null;
+    delivery.scheduledFor = new Date();
+    expect(await action()).toBe('TEAM_REVIEW');
+    delivery.scheduledFor = null;
+    order.deliveries.push({ ...delivery, type: 'REDELIVERY', id: 12 });
+    expect(await action()).toBeNull();
+    order.deliveries[1].status = 'CANCELED';
+    expect(await action()).toBe('AVAILABLE');
+    expect(delivery).not.toHaveProperty('pickupAction');
+  });
+
+  it('only gives factory staff the PO filter shared with the dashboard', async () => {
+    const { service, order } = fixture();
+    const operator = { id: 2, role: { name: 'operator' } } as const;
+    const dealer = { id: 7, role: { name: 'dealer' } } as const;
+    expect((await service.findAllForUser(operator))[0]).toMatchObject({ pendingFactoryPo: true });
+    expect((await service.findAllForUser(dealer))[0]).not.toHaveProperty('pendingFactoryPo');
+    expect(presentApiResponse(await service.findAll(), dealer)[0]).not.toHaveProperty('pendingFactoryPo');
+    order.status.name = 'Delivered';
+    expect((await service.findAllForUser(operator))[0]).toMatchObject({ pendingFactoryPo: false });
+  });
   it('omits the canceled installation delivery link and keeps unrelated payments available', async () => {
     const { service, estimate, order } = fixture();
     estimate.installationJob.status = 'CANCELED';

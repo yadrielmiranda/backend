@@ -4,7 +4,8 @@ import { withReviewedBalance } from '@/payments/payment-accounting';
 import { networkParentSelect } from '@/dealer-network/network-access';
 import { DuplicateEstimateDto } from './dto/duplicate-estimate.dto';
 import { assertEstimateDuplicationAccess, estimateDuplicationInclude } from './estimate-duplication';
-import { resolveNewPlan, getPaymentSchedule } from '@/payment-plans/payment-schedule';
+import { resolveNewPlan, getPaymentSchedule, type PaymentPlanReads } from '@/payment-plans/payment-schedule';
+import { estimatePaymentShortcut } from './estimate-payment-shortcut';
 import { PaymentsService } from '@/payments/payments.service';
 import {
   CANCELED_ESTIMATE, assertEstimateLifecycleAccess, assertEstimateNotCanceled,
@@ -1094,9 +1095,10 @@ export class EstimatesService {
   }
 
   // --- estimates (Get List) ---
-  async estimates(params: { where?: Prisma.EstimateWhereInput; paymentLinkViewer?: AuthUser }) {
-    const paymentLinkViewer = params.paymentLinkViewer?.role?.name === 'dealer'
-      ? params.paymentLinkViewer : undefined;
+  async estimates(params: { where?: Prisma.EstimateWhereInput; viewer?: AuthUser }) {
+    const viewer = params.viewer;
+    const paymentLinkViewer = viewer?.role?.name === 'dealer' ? viewer : undefined;
+    const reads: PaymentPlanReads = {};
     const estimates = await this.prisma.estimate.findMany({
       where: params.where,
       include: {
@@ -1110,15 +1112,49 @@ export class EstimatesService {
         order: { include: referralReportOrderInclude },
         ...referralReportMaterialRelations,
         payments: { include: paymentReceiptCount },
-        ...(paymentLinkViewer ? { fulfillment: { select: { choice: true, revision: true, quote: true } } } : {}),
-        installationJob: { select: estimateInstallationLifecycleSelect },
+        ...(paymentLinkViewer ? {
+          fulfillment: { select: { choice: true, revision: true, quote: true } },
+          customerCharges: true,
+        } : {}),
+        installationJob: { select: {
+          ...estimateInstallationLifecycleSelect,
+          ...(viewer && { completedAt: true }),
+          quotes: {
+            ...estimateInstallationLifecycleSelect.quotes,
+            ...(viewer && {
+              where: undefined,
+              select: { ...estimateInstallationLifecycleSelect.quotes.select, version: true },
+            }),
+          },
+        } },
       },
       orderBy: { date: 'desc' },
     });
 
-    return estimates.map((estimate) => {
+    // Billing uses the latest quote. Only rejected quotes need a second, batched
+    // lookup to preserve the original summary, discount and deletion rules.
+    const rejected = estimates.flatMap(({ installationJob: job }) =>
+      job?.quotes[0]?.status === 'REJECTED' ? [job.id] : []);
+    const previous = rejected.length ? await this.prisma.installationJob.findMany({
+      where: { id: { in: rejected } },
+      select: { id: true, quotes: estimateInstallationLifecycleSelect.quotes },
+    }) : [];
+    const reportQuotes = new Map(previous.map(job => [job.id, job.quotes]));
+    return Promise.all(estimates.map(async (row) => {
+      const job = row.installationJob;
+      const estimate = job?.quotes[0]?.status === 'REJECTED'
+        ? { ...row, installationJob: { ...job, quotes: reportQuotes.get(job.id) ?? [] } } : row;
       // These relations only inform the list action. Never publish quote/address or receipt data.
-      const { fulfillment: _fulfillment, ...result } = estimate;
+      const { fulfillment: _fulfillment, customerCharges: _charges, ...result } = estimate;
+      let paymentShortcut: Awaited<ReturnType<typeof estimatePaymentShortcut>> = null;
+      const projectShortcut = viewer && (!isPrivileged(viewer) || viewer.id === row.idUser);
+      if (projectShortcut) {
+        try {
+          paymentShortcut = await estimatePaymentShortcut(this.prisma, reads, row, viewer);
+        } catch {
+          // A damaged historical plan must not grant payment or hide the other estimates.
+        }
+      }
       let paymentLinkReadiness: { paymentLinkFulfillmentReady?: boolean } = {};
       if (paymentLinkViewer?.id === estimate.idUser && estimate.dealerModeSnapshot === DealerMode.INTERNAL &&
           estimate.status?.name === 'Active' && !estimate.order) {
@@ -1138,6 +1174,7 @@ export class EstimatesService {
         firstPaymentExpiresAt: firstPaymentExpiresAt(estimate),
         ...estimatePaymentState(estimate.payments),
         ...paymentLinkReadiness,
+        ...(projectShortcut && { paymentShortcut }),
         ...buildMaterialEarningsReportForRead(estimate),
         dealerNetwork: networkPresentation(estimate),
         manualDiscountSummary: calculateEstimateDiscount(estimate),
@@ -1146,17 +1183,17 @@ export class EstimatesService {
           ? { id: estimate.installationJob.id, status: estimate.installationJob.status,
               canDeleteWithEstimate: canDeleteEstimateInstallation(estimate, estimate.installationJob) } : null,
       };
-    });
+    }));
   }
 
   async findAllForUser(user: AuthUser) {
     if (isPrivileged(user)) {
-      return this.estimates({ where: {} });
+      return this.estimates({ where: {}, viewer: user });
     }
 
     return this.estimates({
       where: { idUser: { in: await descendantIds(this.prisma, user) } },
-      paymentLinkViewer: user,
+      viewer: user,
     });
   }
 

@@ -22,8 +22,10 @@ import {
 import {
   CreateInstallationPriceProfileDto,
   InstallationProfileRateAdjustmentDto,
+  PreviewInstallationProfileRatesDto,
   UpdateInstallationPriceProfileDto,
 } from './dto/installation-profile.dto';
+import { adjustedProfileRate } from './installation-pricing.service';
 import {
   hasPanelCountSource,
   installationServiceRequiresPanelCount,
@@ -786,25 +788,26 @@ export class InstallationCatalogService {
     return response;
   }
 
-  private async profileAdjustmentData(
+  private async validatedProfileAdjustments(
     adjustments: InstallationProfileRateAdjustmentDto[],
     tx: Prisma.TransactionClient,
     previous: Array<{ serviceId: number; ruleId: number | null; type: string; value: Prisma.Decimal; legacyLineRounding: boolean }> = [],
-  ): Promise<Prisma.InstallationProfileRateAdjustmentUncheckedCreateWithoutProfileInput[]> {
+  ) {
     if (!Array.isArray(adjustments) || adjustments.length > 10000) {
       throw new BadRequestException('Provide a list of service and rule adjustments.');
     }
     if (!adjustments.length) return [];
     const services = await tx.installationService.findMany({
       where: { id: { in: [...new Set(adjustments.map(adjustment => adjustment.serviceId))] } },
-      select: { id: true, rules: { select: { id: true } } },
+      select: { id: true, baseRate: true, rules: { select: { id: true, rate: true } } },
     });
     const targets = new Set<string>();
     return adjustments.map(adjustment => {
       const ruleId = adjustment.ruleId ?? null;
       const targetKey = ruleId === null ? `SERVICE:${adjustment.serviceId}` : `RULE:${ruleId}`;
       const service = services.find(candidate => candidate.id === adjustment.serviceId);
-      if (!service || (ruleId !== null && !service.rules.some(rule => rule.id === ruleId))) {
+      const rule = ruleId !== null ? service?.rules.find(rule => rule.id === ruleId) : null;
+      if (!service || (ruleId !== null && !rule)) {
         throw new BadRequestException('Each adjustment must reference an existing service or one of its own rules.');
       }
       if (targets.has(targetKey)) throw new BadRequestException('Each service or rule can have only one adjustment per profile.');
@@ -819,9 +822,25 @@ export class InstallationCatalogService {
           (value.lt(0) && !(legacyLineRounding && adjustment.type === 'PERCENT' && value.gt(-100)))) {
         throw new BadRequestException('Profile adjustments must be a nonnegative amount or percentage with up to four decimals.');
       }
-      return { serviceId: adjustment.serviceId, ruleId, targetKey, type: adjustment.type,
-        value, legacyLineRounding };
+      return {
+        providerRate: rule?.rate ?? service.baseRate,
+        data: { serviceId: adjustment.serviceId, ruleId, targetKey, type: adjustment.type, value, legacyLineRounding },
+      };
     });
+  }
+
+  async previewProfileRates({ profileId, adjustments }: PreviewInstallationProfileRatesDto) {
+    // Only migrated negative percentages require consulting the original profile.
+    // The tariff itself always comes from the catalog, including inactive rules.
+    const previous = profileId && adjustments.some(item => item.value < 0)
+      ? (await this.findProfile(profileId)).adjustments : [];
+    const rows = await this.validatedProfileAdjustments(adjustments, this.prisma, previous);
+    return rows.map(({ data, providerRate }) => ({
+      serviceId: data.serviceId,
+      ruleId: data.ruleId,
+      providerRate: providerRate.toFixed(4),
+      saleRate: adjustedProfileRate(new Decimal(providerRate.toString()), data.type, new Decimal(data.value.toString())).toFixed(4),
+    }));
   }
 
   findProfiles(includeInactive = true) {
@@ -853,7 +872,7 @@ export class InstallationCatalogService {
 
     try {
       const profile = await this.prisma.$transaction(async (tx) => {
-        const adjustments = await this.profileAdjustmentData(dto.adjustments ?? [], tx);
+        const adjustments = await this.validatedProfileAdjustments(dto.adjustments ?? [], tx);
         if (makeDefault) {
           await tx.installationPriceProfile.updateMany({ data: { isDefault: false } });
         }
@@ -861,7 +880,7 @@ export class InstallationCatalogService {
           data: {
             name: this.normalizedName(dto.name),
             adjustmentPercent: new Prisma.Decimal(0),
-            adjustments: { create: adjustments },
+            adjustments: { create: adjustments.map(row => row.data) },
             minimumCharge: this.decimal(dto.minimumCharge, 'Minimum charge'),
             isDefault: makeDefault,
             isActive: makeDefault ? true : dto.isActive ?? true,
@@ -906,7 +925,7 @@ export class InstallationCatalogService {
     try {
       const updated = await this.prisma.$transaction(async (tx) => {
         const adjustments = dto.adjustments === undefined ? undefined
-          : await this.profileAdjustmentData(dto.adjustments, tx, before.adjustments);
+          : await this.validatedProfileAdjustments(dto.adjustments, tx, before.adjustments);
         if (dto.isDefault === true) {
           await tx.installationPriceProfile.updateMany({ data: { isDefault: false } });
         }
@@ -915,7 +934,7 @@ export class InstallationCatalogService {
           data: {
             ...(dto.name !== undefined ? { name: this.normalizedName(dto.name) } : {}),
             adjustmentPercent: new Prisma.Decimal(0),
-            ...(adjustments !== undefined ? { adjustments: { deleteMany: {}, create: adjustments } } : {}),
+            ...(adjustments !== undefined ? { adjustments: { deleteMany: {}, create: adjustments.map(row => row.data) } } : {}),
             ...(dto.minimumCharge !== undefined
               ? { minimumCharge: this.decimal(dto.minimumCharge, 'Minimum charge') }
               : {}),

@@ -1,5 +1,6 @@
 import Decimal from 'decimal.js';
 import type { AuthUser } from '@/auth/types/auth-user.type';
+import { billingEstimate, type NetworkSnapshot } from '@/dealer-network/dealer-network';
 import type { EstimateDiscountSummary } from '../discounts/estimate-discount';
 import type { EstimateInstallationReportSummary } from './estimate-installation-summary';
 
@@ -36,10 +37,17 @@ type ListEstimate = {
 
 const amount = (value: unknown) => new Decimal(String(value ?? 0));
 
-/** The two lists show owner costs. Only the estimate list has profit columns. */
-function listAmounts(estimate: ListEstimate, showProfit: boolean) {
+export type ListBilling = { snapshot: NetworkSnapshot; subtotal: unknown };
+
+/** Use the saved billing tier only for its authorized audience. Customer sales keep the cost columns. */
+function listAmounts(estimate: ListEstimate, showProfit: boolean, billing?: ListBilling) {
   const { installationSummary: job, manualDiscountSummary: discount, dealerNetwork, dealerEarnings } = estimate;
   const ownerDiscount = discount?.payer === 'ACCOUNT_OWNER' ? discount : null;
+  // A discount summary already contains the final subtotal and allocated tax, even for service-only discounts.
+  const billed = !ownerDiscount && billing?.subtotal != null && billing.snapshot.billingTaxRate != null
+    ? billingEstimate({ dealerNetworkSnapshot: billing.snapshot, networkBillingPriceT: billing.subtotal,
+        priceT: estimate.priceT, taxAmount: estimate.taxAmount })
+    : null;
   const services = job?.installationTotal == null ? null :
     amount(ownerDiscount?.installation.total ?? job.installationTotal)
       .plus(job.permitIncluded ? ownerDiscount?.permit.total ?? job.permitFee ?? 0 : 0)
@@ -47,8 +55,8 @@ function listAmounts(estimate: ListEstimate, showProfit: boolean) {
       .toFixed(2);
 
   return {
-    material: amount(ownerDiscount?.material.subtotal ?? estimate.priceT).toFixed(2),
-    tax: amount(ownerDiscount?.material.tax ?? estimate.taxAmount).toFixed(2),
+    material: amount(ownerDiscount?.material.subtotal ?? billed?.priceT ?? estimate.priceT).toFixed(2),
+    tax: amount(ownerDiscount?.material.tax ?? billed?.taxAmount ?? estimate.taxAmount).toFixed(2),
     services,
     ...(showProfit && estimate.netProfit != null && {
       netProfit: dealerNetwork && estimate.materialProfits
@@ -76,17 +84,17 @@ function listEstimate(value: unknown): value is ListEstimate & Record<string, un
 
 // Run on the HTTP projection only, after hiding billing discounts and selecting
 // the viewer's network earnings. Never walk snapshots or nested history.
-export function addEstimateDisplayAmounts(output: unknown, viewer?: AuthUser) {
+export function addEstimateDisplayAmounts(output: unknown, viewer?: AuthUser, listBilling: readonly ListBilling[] = []) {
   const role = viewer?.role?.name;
   if (!role || role === 'technician') return;
 
   if (Array.isArray(output)) {
-    for (const item of output) {
+    for (const [index, item] of output.entries()) {
       if (!row(item)) continue;
       if ('materialPaymentLocked' in item && listEstimate(item)) {
-        item.listAmounts = listAmounts(item, true);
+        item.listAmounts = listAmounts(item, true, listBilling[index]);
       } else if ('idEst' in item && 'paymentAnchor' in item && listEstimate(item.estimate)) {
-        item.estimate.listAmounts = listAmounts(item.estimate, false);
+        item.estimate.listAmounts = listAmounts(item.estimate, false, listBilling[index]);
       }
     }
     return;

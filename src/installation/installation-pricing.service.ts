@@ -37,6 +37,18 @@ export type InstallationProfileRateAdjustmentsSnapshot = {
   adjustments: InstallationProfileRateAdjustment[];
 };
 
+// The profile editor previews the unit tariff. Historical line rounding, minimums
+// and quantity multiplication still belong exclusively to quote calculation.
+export function adjustedProfileRate(rate: Decimal, type: 'AMOUNT' | 'PERCENT' | null, value: Decimal) {
+  const saleRate = (type === 'AMOUNT' ? rate.add(value)
+    : rate.mul(new Decimal(1).add(type === 'PERCENT' ? value.div(100) : 0)))
+    .toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
+  if (!saleRate.isFinite() || saleRate.lt(0) || saleRate.gt('99999999999999.9999')) {
+    throw new BadRequestException('The adjusted installation tariff exceeds the supported limit.');
+  }
+  return saleRate;
+}
+
 export function installationProfileRateAdjustments(value: unknown): InstallationProfileRateAdjustmentsSnapshot {
   const snapshot = value as InstallationProfileRateAdjustmentsSnapshot;
   if (snapshot?.schema !== 1 || !Array.isArray(snapshot.adjustments)) {
@@ -478,12 +490,7 @@ export class InstallationPricingService {
     const adjustmentType = legacy ? 'PERCENT' : adjustment?.type ?? null;
     const adjustmentValue = legacy ? input.profile.adjustmentPercent : new Decimal(adjustment?.value ?? 0);
     const percentage = adjustmentType === 'PERCENT' ? adjustmentValue : new Decimal(0);
-    const saleRate = (adjustmentType === 'AMOUNT' ? rate.add(adjustmentValue)
-      : rate.mul(new Decimal(1).add(percentage.div(100))))
-      .toDecimalPlaces(4, Decimal.ROUND_HALF_UP);
-    if (!saleRate.isFinite() || saleRate.lt(0) || saleRate.gt('99999999999999.9999')) {
-      throw new BadRequestException('The adjusted installation tariff exceeds the supported limit.');
-    }
+    const saleRate = adjustedProfileRate(rate, adjustmentType, adjustmentValue);
     const adjustedAmount = (legacy || adjustment?.legacyLineRounding
       ? baseAmount.mul(new Decimal(1).add(percentage.div(100)))
       : saleRate.mul(billableQuantity).mul(occurrences))

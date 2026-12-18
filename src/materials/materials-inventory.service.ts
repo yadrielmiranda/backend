@@ -5,7 +5,7 @@ import { PrismaService } from '@/prisma/prisma.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import {
   MaterialAdjustmentDto, MaterialInternalUseDto, MaterialPresentationCreateDto, MaterialPresentationUpdateDto, MaterialPresentationDeleteDto,
-  MaterialProductCreateDto, MaterialProductUpdateDto, MaterialReceiptDto, MaterialRepackDto, MaterialTransferDto,
+  MaterialProductCreateDto, MaterialProductUpdateDto, MaterialReceiptDto, MaterialReceiptPreviewDto, MaterialRepackDto, MaterialTransferDto,
   MaterialUnitCreateDto, MaterialUnitUpdateDto,
   MaterialCategoryCreateDto, MaterialCategoryUpdateDto,
 } from './materials.dto';
@@ -41,6 +41,12 @@ const paging = (query: Query) => {
   const pageSize = Math.max(1, Math.min(100, Number(query.pageSize) || 25));
   return { page: Math.floor(page), pageSize: Math.floor(pageSize), skip: (Math.floor(page) - 1) * Math.floor(pageSize) };
 };
+
+function receiptCost(quantity: number, costPerPackage: number) {
+  const total = new Prisma.Decimal(costPerPackage).mul(quantity);
+  if (total.greaterThan('9999999999.99')) throw new BadRequestException('The receipt cost exceeds the supported limit.');
+  return total;
+}
 
 @Injectable()
 export class MaterialsInventoryService {
@@ -128,8 +134,7 @@ export class MaterialsInventoryService {
     if (!changes.length) throw new BadRequestException('This operation does not change inventory.');
     await tx.materialProduct.update({ where: { id: productId }, data: { version: { increment: 1 } } });
     const { details, costPerPackage, ...rest } = context;
-    const totalCost = costPerPackage === undefined ? undefined : new Prisma.Decimal(costPerPackage).mul(context.quantity);
-    if (totalCost?.greaterThan('9999999999.99')) throw new BadRequestException('The receipt cost exceeds the supported limit.');
+    const totalCost = costPerPackage === undefined ? undefined : receiptCost(context.quantity, costPerPackage);
     return tx.materialMovement.create({ data: {
       ...rest, productId, storeId, costPerPackage, totalCost,
       deltaBaseUnits: availability.totalBaseQuantity - beforeAvailability.totalBaseQuantity,
@@ -453,6 +458,11 @@ export class MaterialsInventoryService {
     if (!product.isActive || !presentation?.isActive || presentation.productId !== productId) throw new BadRequestException('Select an active presentation belonging to this product.');
     if (dailyOperation) assertMaterialDailyOperation(product, presentation);
     return { product, presentation };
+  }
+
+  previewReceipt(dto: MaterialReceiptPreviewDto, actor: AuthUser) {
+    this.staff(actor);
+    return { totalCost: receiptCost(dto.quantity, dto.costPerPackage).toFixed(2) };
   }
 
   async receive(dto: MaterialReceiptDto, actor: AuthUser) {

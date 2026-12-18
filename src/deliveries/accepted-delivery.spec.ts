@@ -100,6 +100,7 @@ describe('Accepted estimate delivery after order conversion', () => {
     const f = fixture();
     f.warehouse.find.mockRejectedValue(new Error('Current warehouse is unavailable'));
     const result = await f.service.createDelivery(40, {}, actor);
+    expect(result.pickupAction).toBe('AVAILABLE');
     expect(result.total.toFixed(2)).toBe('672.82');
     expect(result.destinationStreet).toBe(destination.street);
     expect(result.destinationLocation).toEqual(destination.confirmedLocation);
@@ -251,7 +252,8 @@ describe('Accepted estimate delivery after order conversion', () => {
 
   it.each(['checkout', 'paid', 'partial', 'scheduled'])('protects %s delivery when changing to pickup', async protection => {
     const f = fixture();
-    const created: any = await f.service.createDelivery(40, {}, admin);
+    await f.service.createDelivery(40, {}, admin);
+    const created = f.order.deliveries[0];
     f.race(() => {
       if (protection === 'checkout') created.payment = { status: 'PENDING', stripeSessionId: 'cs_active' };
       if (protection === 'paid') created.payment = { status: 'PAID', baseAmount: '672.82' };
@@ -269,7 +271,7 @@ describe('Accepted estimate delivery after order conversion', () => {
     const f = fixture();
     const delivery = await f.service.createDelivery(40, {}, admin);
     await f.service.selectPickup(40, admin);
-    expect(delivery.status).toBe('CANCELED');
+    expect(f.order.deliveries[0]).toMatchObject({ id: delivery.id, status: 'CANCELED' });
     const preview = await confirmation(f, destination);
     expect(preview.quote.total).toBe('1000.00');
     expect(f.order.estimateFulfillment.quote).toBeNull();
@@ -279,9 +281,9 @@ describe('Accepted estimate delivery after order conversion', () => {
     const f = fixture(false);
     const delivery: any = await f.service.createDelivery(40, changedAddress, admin);
     expect(delivery.total.toFixed(2)).toBe('1000.00');
-    delivery.payment = { status: 'PENDING', netPaidBaseAmount: '100' };
+    f.order.deliveries[0].payment = { status: 'PENDING', netPaidBaseAmount: '100' };
     await f.service.selectPickup(40, admin);
-    expect(delivery.status).toBe('CANCELED');
+    expect(f.order.deliveries[0]).toMatchObject({ id: delivery.id, status: 'CANCELED' });
     expect(f.db.estimateFulfillment.update).not.toHaveBeenCalled();
     expect(f.db.order.findUnique).toHaveBeenCalledTimes(4);
     const locks = f.db.$queryRaw.mock.calls.map(([sql]) => sql.join('?'));

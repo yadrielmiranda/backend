@@ -2,6 +2,7 @@ import { PartialType } from '@nestjs/mapped-types';
 import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
+  ArrayMinSize,
   Equals,
   IsArray,
   IsBoolean,
@@ -35,6 +36,21 @@ export class InstallationProfileRateAdjustmentDto {
   @IsNumber({ maxDecimalPlaces: 4 })
   // The service accepts negative values only when preserving a migrated row.
   value: number;
+}
+
+export class PreviewInstallationProfileRatesDto {
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  profileId?: number;
+
+  @IsArray()
+  @ArrayMinSize(1)
+  @ArrayMaxSize(10000)
+  @ValidateNested({ each: true })
+  @Type(() => InstallationProfileRateAdjustmentDto)
+  adjustments: InstallationProfileRateAdjustmentDto[];
 }
 
 export class CreateInstallationPriceProfileDto {

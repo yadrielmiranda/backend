@@ -1,4 +1,4 @@
-import { INestApplication } from '@nestjs/common';
+import { INestApplication, ValidationPipe } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
@@ -7,6 +7,7 @@ import { RolesGuard } from '@/auth/guards/roles/roles.guard';
 import type { AuthUser, RoleName } from '@/auth/types/auth-user.type';
 import { InstallationCatalogController } from './installation-catalog.controller';
 import { InstallationCatalogService } from './installation-catalog.service';
+import type { PreviewInstallationProfileRatesDto } from './dto/installation-profile.dto';
 import { InstallationWorkflowController } from './installation-workflow.controller';
 import { InstallationWorkflowService } from './installation-workflow.service';
 import { presentInstallationPricing } from './installation-pricing.interceptor';
@@ -357,6 +358,9 @@ describe('installation pricing HTTP boundaries', () => {
             findServices: () => [service],
             findService: () => service,
             findProfiles: () => [{ id: 3, name: 'Client Installation' }],
+            previewProfileRates: (data: PreviewInstallationProfileRatesDto) => new InstallationCatalogService(
+              { installationService: { findMany: async () => [service] } } as any, {} as any,
+            ).previewProfileRates(data),
             findProfile: () => ({ id: 3, name: 'Client Installation' }),
           },
         },
@@ -364,6 +368,8 @@ describe('installation pricing HTTP boundaries', () => {
       ],
     }).compile();
     app = module.createNestApplication();
+    app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true,
+      transformOptions: { enableImplicitConversion: true } }));
     app.useGlobalInterceptors(new ResponsePrivacyInterceptor());
     // Simula la identidad ya autenticada; utiliza el guard de roles y los controladores reales.
     app.use((req: any, _res: any, next: () => void) => {
@@ -374,6 +380,19 @@ describe('installation pricing HTTP boundaries', () => {
   });
   afterAll(async () => {
     await app?.close();
+  });
+
+  it('restricts profile rate previews to admins, validates input and uses the stored tariff', async () => {
+    const post = (role: string, value: number) => request(app.getHttpServer())
+      .post('/installation-price-profiles/preview-rates')
+      .set('x-test-role', role)
+      .send({ adjustments: [{ serviceId: 8, type: 'PERCENT', value, providerRate: 1 }] });
+    for (const role of ['dealer', 'client', 'operator', 'technician']) {
+      await post(role, 10).expect(403);
+    }
+    await post('admin', 0.00001).expect(400);
+    const result = await post('admin', 10).expect(201);
+    expect(result.body).toEqual([{ serviceId: 8, ruleId: null, providerRate: '35.0000', saleRate: '38.5000' }]);
   });
 
   it.each(['installations/64', 'estimates/66/installation'])(

@@ -37,7 +37,7 @@ import {
 } from './google-routes.service';
 import { GoogleAddressValidationService } from './google-address-validation.service';
 import { CreateDeliveryDto, ScheduleDeliveryDto } from './dto/delivery.dto';
-import { deliveryToPickupBlockReason } from './delivery-selection-policy';
+import { acceptedDeliveryProtection, deliveryPickupActions, deliveryToPickupBlockReason, pickupSelectionBlockReason } from './delivery-selection-policy';
 import { createHash, randomUUID } from 'node:crypto';
 import { acceptedStandardQuote, deliveryAddressIdentity, type StandardDeliveryQuote } from './standard-delivery-quote';
 
@@ -269,29 +269,24 @@ export class DeliveriesService {
     method: 'CUSTOMER_PICKUP' | 'FACTORY_PICKUP',
   ) {
     const order = await this.getOrder(orderId, actor);
-    const role = getRoleName(actor);
-    if (
-      !['Preparing for pickup', 'Ready to pick up'].includes(order.status.name)
-    ) {
+    const blocked = pickupSelectionBlockReason(order, actor, method);
+    if (blocked === 'NOT_OWNER') throw new NotFoundException(`Order with ID #${orderId} not found.`);
+    if (blocked === 'STAGE') {
       throw new BadRequestException(
         'Pickup can be selected only after the order reaches Preparing for pickup.',
       );
     }
-    if (method === OrderFulfillmentMethod.FACTORY_PICKUP && role !== 'admin') {
+    if (blocked === 'FACTORY_ONLY') {
       throw new ForbiddenException(
         'Only administrators can select factory pickup.',
       );
     }
-    if (
-      method === OrderFulfillmentMethod.CUSTOMER_PICKUP &&
-      order.fulfillmentMethod === OrderFulfillmentMethod.FACTORY_PICKUP &&
-      !isStaff(role)
-    ) {
+    if (blocked === 'STAFF_ONLY') {
       throw new ForbiddenException(
         'Factory pickup can be changed only by company staff.',
       );
     }
-    if (hasActiveInstallation(order)) {
+    if (blocked === 'INSTALLATION') {
       throw new BadRequestException(
         'This order already includes delivery with its installation.',
       );
@@ -299,7 +294,7 @@ export class DeliveriesService {
     const activeDeliveries = order.deliveries.filter((delivery) =>
       activeDelivery(delivery.status),
     );
-    if (activeDeliveries.length > 1) {
+    if (blocked === 'MULTIPLE') {
       throw new BadRequestException(
         'Pickup cannot replace multiple active delivery charges. Contact an administrator.',
       );
@@ -354,10 +349,11 @@ export class DeliveriesService {
               'Delivery changed while pickup was being selected. Refresh the order and try again.',
             );
           }
-          if (order.estimateFulfillment && currentDelivery.payment && paidPrincipal(currentDelivery.payment).gt(0)) {
+          const protection = acceptedDeliveryProtection(currentDelivery, Boolean(currentOrder.estimateFulfillment));
+          if (protection === 'PARTIALLY_PAID') {
             throw new BadRequestException('A paid delivery cannot be changed to pickup automatically. Contact an administrator about a refund or adjustment.');
           }
-          if (order.estimateFulfillment && currentDelivery.scheduledFor) {
+          if (protection === 'SCHEDULED') {
             throw new BadRequestException('Only a delivery awaiting payment can be replaced by pickup.');
           }
 
@@ -421,7 +417,7 @@ export class DeliveriesService {
         deliveryStatus: result.canceledDelivery?.status ?? null,
       },
     });
-    if (!isStaff(role)) {
+    if (!isStaff(getRoleName(actor))) {
       await this.notifications.createAndSendToRoles(['admin'], {
         message: `Customer pickup was selected for Order #${order.number}.`,
         actionUrl: `/orders/${order.id}`,
@@ -766,7 +762,8 @@ export class DeliveriesService {
       }
       const after = await readInstallmentNoticeEligibility(tx, order.idEst);
       await sendNewInstallmentNotices(tx, this.notifications, before, after);
-      return created;
+      const deliveries = [...currentOrder.deliveries, created];
+      return deliveryPickupActions({ ...currentOrder, deliveries }, actor, true).at(-1)!;
     });
 
     await this.logs.log({

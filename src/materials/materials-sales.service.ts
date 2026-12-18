@@ -11,7 +11,7 @@ import { MaterialsInventoryService } from './materials-inventory.service';
 import { assertMaterialDailyOperation } from './materials-operation-policy';
 import { materialAvailability, MaterialStockError } from './materials-stock';
 import { allocateMaterialSale } from './materials-sale-allocation';
-import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto, materialTaxRatePattern } from './materials-sales.dto';
+import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto, MaterialQuoteDto, materialTaxRatePattern } from './materials-sales.dto';
 import { materialCatalogPage, MaterialCatalogQuery } from './materials-catalog';
 import { MaterialSaleEmailService } from './material-sale-email.service';
 
@@ -19,6 +19,13 @@ const includeSale = { lines: { include: { store: { select: { id: true, name: tru
 type Sale = Prisma.MaterialSaleGetPayload<{ include: typeof includeSale }>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const money = (value: Prisma.Decimal | number | string) => new Prisma.Decimal(value);
+const linePrice = (unitPrice: Prisma.Decimal, quantity: number) => unitPrice.mul(quantity);
+const saleSubtotal = (lines: { lineTotal: Prisma.MaterialSaleLineCreateWithoutSaleInput['lineTotal'] }[]) =>
+  lines.reduce((sum, line) => sum.add(String(line.lineTotal)), money(0));
+function saleTerms(subtotal: Prisma.Decimal, fraction: Prisma.Decimal) {
+  const taxRate = fraction.mul(100), taxAmount = subtotal.mul(fraction).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+  return { taxRate, taxAmount, total: subtotal.add(taxAmount) };
+}
 const cents = (value: Prisma.Decimal | number | string) => {
   const result = money(value).mul(100);
   if (!result.isInteger() || result.lt(0) || !Number.isSafeInteger(result.toNumber())) throw new BadRequestException('Invalid monetary amount.');
@@ -183,8 +190,55 @@ export class MaterialsSalesService {
     if (!setting) throw new ConflictException('The sales tax setting is missing.');
     const fraction = money(setting.value);
     if (!fraction.isFinite() || fraction.lt(0) || fraction.gt(1)) throw new ConflictException('The sales tax setting is invalid.');
-    const taxRate = fraction.mul(100), taxAmount = subtotal.mul(fraction).toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
-    return { taxRate, taxAmount, total: subtotal.add(taxAmount) };
+    const terms = saleTerms(subtotal, fraction);
+    if (terms.total.gt('9999999999.99')) throw new BadRequestException('The sale total exceeds the supported limit.');
+    return terms;
+  }
+
+  async quoteCart(dto: MaterialQuoteDto, actor: AuthUser) {
+    this.customer(actor);
+    const ids = dto.lines.map(line => line.presentationId);
+    if (new Set(ids).size !== ids.length) throw new BadRequestException('Combine repeated presentations into one line.');
+    return this.prisma.$transaction(async tx => {
+      // Prices are independent of the store allocation. Only creating the sale
+      // checks reservations and locks products, then revalidates these terms.
+      const presentations = await tx.materialPresentation.findMany({
+        where: { id: { in: ids } },
+        select: {
+          id: true, salePrice: true, multiplier: true, isBase: true, isActive: true, isSaleEnabled: true,
+          product: { select: { isActive: true, isSaleEnabled: true, allowBaseUnitOperations: true } },
+        },
+      });
+      const byId = new Map(presentations.map(p => [p.id, p]));
+      const lines = dto.lines.map(({ presentationId, quantity }) => {
+        const p = byId.get(presentationId);
+        if (!p?.isActive || !p.isSaleEnabled || !p.product.isActive || !p.product.isSaleEnabled || !p.salePrice?.gt(0))
+          throw new ConflictException('An item in your cart is no longer available for sale.');
+        assertMaterialDailyOperation(p.product, p);
+        return { presentationId, quantity, unitPrice: p.salePrice, lineTotal: linePrice(p.salePrice, quantity) };
+      });
+      const subtotal = saleSubtotal(lines);
+      const { taxRate, taxAmount, total } = await this.taxTerms(tx, subtotal);
+
+      // Never use client prices for the quote. Reprice only the comparison
+      // column at the last shown rates, using today's quantities in both.
+      const changed = !taxRate.eq(dto.shownTaxRate) || lines.some((line, i) => !line.unitPrice.eq(dto.lines[i].shownUnitPrice));
+      let previousTotal: string | undefined;
+      if (changed || dto.previousTaxRate != null) {
+        const previous = dto.lines.map(line => ({
+          lineTotal: linePrice(money(changed ? line.shownUnitPrice : line.previousUnitPrice ?? line.shownUnitPrice), line.quantity),
+        }));
+        const rate = changed ? dto.shownTaxRate : dto.previousTaxRate!;
+        previousTotal = saleTerms(saleSubtotal(previous), money(rate).div(100)).total.toFixed(2);
+      }
+      return {
+        lines: lines.map(({ presentationId, quantity, unitPrice, lineTotal }) => ({
+          presentationId, quantity, unitPriceCents: cents(unitPrice), lineTotalCents: cents(lineTotal),
+        })),
+        taxRate: taxRate.toString(), subtotalCents: cents(subtotal), taxAmountCents: cents(taxAmount), totalCents: cents(total),
+        previousTotal,
+      };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
 
   private async checkedSaleTerms(
@@ -192,7 +246,6 @@ export class MaterialsSalesService {
     presentations: { id: number; salePrice: Prisma.Decimal }[], subtotal: Prisma.Decimal,
   ) {
     const { taxRate, taxAmount, total } = await this.taxTerms(tx, subtotal);
-    if (total.gt('9999999999.99')) throw new BadRequestException('The sale total exceeds the supported limit.');
     if (typeof dto.expectedTaxRate !== 'string' || !materialTaxRatePattern.test(dto.expectedTaxRate)
       || !Number.isSafeInteger(dto.expectedTotalCents) || dto.lines.some(line => !Number.isSafeInteger(line.expectedUnitPriceCents))) {
       throw new BadRequestException('Reload the page and review the material prices and tax before continuing.');
@@ -207,7 +260,7 @@ export class MaterialsSalesService {
       throw new ConflictException({
         code: 'MATERIAL_PRICES_CHANGED',
         message: 'Material prices or sales tax changed. Review the updated amounts before continuing.',
-        lines: dto.lines.map(({ presentationId }) => ({ presentationId, unitPriceCents: prices.get(presentationId) })),
+        lines: dto.lines.map(({ presentationId, quantity }) => ({ presentationId, quantity, unitPriceCents: prices.get(presentationId) })),
         taxRate: taxRate.toString(), subtotalCents: cents(subtotal), taxAmountCents: cents(taxAmount), totalCents,
       });
     }
@@ -268,10 +321,10 @@ export class MaterialsSalesService {
         for (const allocation of allocateMaterialSale(locations, requested)) {
           const p = presentations.find(p => p.id === allocation.presentationId)!;
           const { quantity, storeId } = allocation;
-          lines.push({ product: { connect: { id: p.productId } }, presentation: { connect: { id: p.id } }, store: { connect: { id: storeId } }, productName: p.product.name, productCode: p.product.code, presentationName: p.name, multiplier: p.multiplier, quantity, unitPrice: p.salePrice, lineTotal: p.salePrice.mul(quantity) });
+          lines.push({ product: { connect: { id: p.productId } }, presentation: { connect: { id: p.id } }, store: { connect: { id: storeId } }, productName: p.product.name, productCode: p.product.code, presentationName: p.name, multiplier: p.multiplier, quantity, unitPrice: p.salePrice, lineTotal: linePrice(p.salePrice, quantity) });
         }
       }
-      const subtotal = lines.reduce((sum, line) => sum.add(String(line.lineTotal)), money(0));
+      const subtotal = saleSubtotal(lines);
       const { taxRate, taxAmount, total } = await this.checkedSaleTerms(tx, dto, presentations, subtotal);
       const sale = await tx.materialSale.create({ data: {
         code: `MS-${randomBytes(6).toString('hex').toUpperCase()}`, publicToken: randomBytes(32).toString('hex'), storeId: Number(lines[0].store.connect.id),
@@ -335,9 +388,9 @@ export class MaterialsSalesService {
         assertMaterialDailyOperation(p.product, p);
         if (!p.isActive || !p.isSaleEnabled || !p.product.isActive || !p.product.isSaleEnabled || !p.salePrice?.gt(0)) throw new BadRequestException(`${p.product.name}: this presentation is not enabled for sale with a positive price.`);
         if (!Number.isSafeInteger(input.quantity) || input.quantity < 1 || input.quantity > 1000000) throw new BadRequestException('Sale quantities must be positive whole numbers.');
-        return { storeId: dto.storeId, productId: p.productId, presentationId: p.id, productName: p.product.name, productCode: p.product.code, presentationName: p.name, multiplier: p.multiplier, quantity: input.quantity, unitPrice: p.salePrice, lineTotal: p.salePrice.mul(input.quantity) };
+        return { storeId: dto.storeId, productId: p.productId, presentationId: p.id, productName: p.product.name, productCode: p.product.code, presentationName: p.name, multiplier: p.multiplier, quantity: input.quantity, unitPrice: p.salePrice, lineTotal: linePrice(p.salePrice, input.quantity) };
       });
-      const subtotal = lines.reduce((sum, line) => sum.add(line.lineTotal), money(0));
+      const subtotal = saleSubtotal(lines);
       const { taxRate, taxAmount, total } = await this.checkedSaleTerms(tx, dto, locked, subtotal);
       const sale = await tx.materialSale.create({ data: {
         code: `MS-${randomBytes(6).toString('hex').toUpperCase()}`, publicToken: randomBytes(32).toString('hex'), storeId: dto.storeId,

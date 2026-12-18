@@ -14,7 +14,7 @@ import { dealerCompanyMaterialProfit } from './material-profit-presentation';
 import { dealerReportViewer } from '@/estimates/reporting/dealer-report-viewer';
 import { buildPrivateReportAmounts } from '@/estimates/reporting/estimate-report-amounts';
 import { buildEditorAmounts } from '@/estimates/reporting/estimate-editor-amounts';
-import { addEstimateDisplayAmounts } from '@/estimates/reporting/estimate-display-amounts';
+import { addEstimateDisplayAmounts, type ListBilling } from '@/estimates/reporting/estimate-display-amounts';
 import { dealerServiceProfits } from '@/estimates/reporting/dealer-service-profits';
 
 // The discount response forwards an already filtered network through the global interceptor.
@@ -56,7 +56,7 @@ const companyFinancials = new Set([
   'materialFee', 'materialSurcharge', 'balanceTransactionId', 'allocationSnapshot', 'capturedAmount',
   'dealerNetworkSnapshot', 'networkPricing', 'networkBillingPriceT', 'networkRootPriceT', 'networkSubdealerPriceT', 'networkMarkup', 'networkTaxRate', 'subdealerEarnings',
   'rate', 'rateT', 'rateReal', 'netProfit', 'netProfitReal', 'markup',
-  'markupOverride', 'ownerMarkupSnapshot', 'poNumber',
+  'markupOverride', 'ownerMarkupSnapshot', 'poNumber', 'pendingFactoryPo',
   'costoA', 'costoB', 'costoC', 'costPerInch',
   'installationPriceProfileId', 'installationPriceProfile',
 ]);
@@ -84,9 +84,11 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
   const dealer = user?.role?.name === 'dealer';
   const technician = user?.role?.name === 'technician';
   let orderBillingNetwork: ReturnType<typeof networkSnapshot> = null;
+  // Kept outside the response. Only the matching top-level row can use its billing terms.
+  const listBilling: ListBilling[] = [];
   // Se resuelve antes del filtrado para no perder los datos internos de la cadena.
-  const prepareNetwork = (input: any): any => {
-    if (Array.isArray(input)) return input.map(prepareNetwork);
+  const prepareNetwork = (input: any, listIndex?: number): any => {
+    if (Array.isArray(input)) return input.map((child, i) => prepareNetwork(child, input === value ? i : undefined));
     if (!record(input)) return input;
     let source: any = { ...input };
     if ('idUser' in source) delete source.reportAmounts;
@@ -119,6 +121,10 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
       }
       const canSeeBilling = staff || canPay || internalMember;
       if (input === value && canSeeBilling && 'idEst' in source) orderBillingNetwork = snapshot;
+      if (listIndex != null && (staff || dealer) && canSeeBilling && snapshot.payerType === 'ACCOUNT_OWNER') {
+        const order = 'idEst' in source ? source : estimate.order;
+        listBilling[listIndex] = { snapshot, subtotal: order?.saleSubtotal ?? estimate.networkBillingPriceT };
+      }
       if (!canSeeBilling) {
         source.paymentSchedule = null;
         delete source.legacyPaymentSummary;
@@ -260,7 +266,7 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
       }
     }
   }
-  addEstimateDisplayAmounts(output, user);
+  addEstimateDisplayAmounts(output, user, listBilling);
   return output;
 }
 

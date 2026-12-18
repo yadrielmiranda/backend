@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { presentApiResponse } from '@/common/response-privacy.interceptor';
+import { calculateEstimateDiscount } from '../discounts/estimate-discount';
 import { piecePromotionTotals } from './estimate-display-amounts';
 
 const admin: AuthUser = { id: 10, role: { name: 'admin' } };
@@ -69,6 +70,64 @@ describe('amounts on filtered estimate and order lists', () => {
     expect(list({ ...dealer, id: 3, parentDealerId: 2 })).toEqual({ ...visible, netProfitD: '100.00' });
     const [pending] = presentApiResponse([{ ...saved, dealerEarnings: { amount: null } }], dealer);
     expect(pending.listAmounts.netProfitD).toBeNull();
+  });
+
+  const network = {
+    version: 1, billingIndex: 1, billingAccountId: 2, billingTaxRate: '0.065', payerType: 'ACCOUNT_OWNER',
+    nodes: ['DEALER', 'SUBDEALER', 'DISTRIBUTOR'].map((level, index) =>
+      ({ level, id: index + 1, mode: index === 0 ? 'INTERNAL' : 'EXTERNAL' })),
+  };
+  const saved = {
+    ...estimate, idUser: 3, dealerNetworkSnapshot: network, dealerModeSnapshot: 'EXTERNAL',
+    networkBillingPriceT: '1200.00', networkRootPriceT: '1000', networkSubdealerPriceT: '1200',
+    priceT: '1440.00', taxRate: '0', taxAmount: '0.00', customerPriceT: '1700.00',
+    manualDiscountSummary: null,
+    installationJob: { status: 'SCHEDULED', quotes: [{ status: 'APPROVED', total: '500.00' }] },
+    installationSummary: { installationTotal: '500', permitIncluded: false },
+  };
+  const payer = { ...dealer, id: 2, parentDealerId: 1 };
+  const owner = { ...dealer, id: 3, parentDealerId: 2 };
+  it.each([
+    [null, '1200.00', '78.00'],
+    [{ scope: 'INSTALLATION', type: 'AMOUNT', value: '50' }, '1200.00', '78.00'],
+    [{ scope: 'MATERIAL', type: 'AMOUNT', value: '100', materialDiscountBasis: 'BEFORE_TAX' }, '1100.00', '71.50'],
+  ] as const)('keeps both lists consistent with the order and private billing terms for %j', (manualDiscount, material, tax) => {
+    const manualDiscountSummary = calculateEstimateDiscount({ ...saved, manualDiscount });
+    const bill = { ...saved, manualDiscountSummary };
+    const order = { idEst: bill.id, paymentAnchor: null, saleSubtotal: material, estimate: bill };
+    for (const viewer of [admin, operator, dealer, payer, owner]) {
+      const visible = viewer === owner ? { material: '1440.00', tax: '0.00' } : { material, tax };
+      const [normal, row] = presentApiResponse([estimate, bill], viewer);
+      expect(normal.listAmounts.material).toBe('980.00');
+      expect(row.listAmounts).toMatchObject(visible);
+      const [listed] = presentApiResponse([order], viewer);
+      expect(listed.estimate.listAmounts).toMatchObject(visible);
+      expect(presentApiResponse(order, viewer, true).orderMaterialAmounts)
+        .toMatchObject({ subtotal: visible.material, taxAmount: visible.tax });
+      if (viewer.role?.name === 'dealer') {
+        expect(row).not.toHaveProperty('networkBillingPriceT');
+        expect(row).not.toHaveProperty('dealerNetworkSnapshot');
+      }
+      if (viewer === owner) {
+        expect(row.manualDiscountSummary).toBeNull();
+        expect(listed.saleSubtotal).toBe('1440.00');
+        expect(row.listAmounts.services).toBe('500.00');
+      }
+    }
+  });
+  it('uses a saved order subtotal and respects zero tax, historical fallbacks and customer-paid sales', () => {
+    const external = { ...network, billingIndex: 0, billingAccountId: 1, billingTaxRate: '0',
+      nodes: network.nodes.map(node => ({ ...node, mode: 'EXTERNAL' })) };
+    const [placed, missing, internal] = presentApiResponse([
+      { ...saved, dealerNetworkSnapshot: external, order: { saleSubtotal: '910.99' }, taxAmount: '50.00' },
+      { ...saved, networkBillingPriceT: null },
+      { ...saved, dealerNetworkSnapshot: { ...network, billingIndex: 3, billingAccountId: 3, payerType: 'CUSTOMER' } },
+    ], dealer);
+    expect(placed.listAmounts).toMatchObject({ material: '910.99', tax: '0.00' });
+    for (const row of [missing, internal]) {
+      expect(row.listAmounts).toMatchObject({ material: '1440.00', tax: '0.00' });
+    }
+    expect(presentApiResponse([saved])[0]).not.toHaveProperty('listAmounts');
   });
 });
 

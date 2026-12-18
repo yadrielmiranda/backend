@@ -9,6 +9,7 @@ import { Module } from '@nestjs/common';
 import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
 import { ResponsePrivacyInterceptor } from './common/response-privacy.interceptor';
 import { AppController } from './app.controller';
+import { DashboardController } from './dashboard/dashboard.controller';
 import { AppService } from './app.service';
 import { ProductsModule } from './products/products.module';
 import { SystemsModule } from './systems/systems.module';
@@ -118,7 +119,7 @@ import { FactoryPaymentsModule } from './factory-payments/factory-payments.modul
     DoorDesignsModule,
     FactoryPaymentsModule,
   ],
-  controllers: [AppController],
+  controllers: [AppController, DashboardController],
   providers: [
     AppService,
     { provide: APP_GUARD, useClass: JwtAuthGuard },

@@ -7,6 +7,7 @@ import {
   UpdateInstallationPriceProfileDto,
 } from './dto/installation-profile.dto';
 import {
+  adjustedProfileRate,
   InstallationPricingService,
   type InstallationProfileSnapshot,
   type InstallationProfileRateAdjustment,
@@ -154,6 +155,53 @@ function catalogFixture() {
 describe('Installation profile adjustment catalog', () => {
   const create = (f: ReturnType<typeof catalogFixture>, adjustments: any[] = []) =>
     f.catalog.createProfile({ name: 'Dealer', minimumCharge: 500, adjustments }, actor);
+
+  it.each([
+    ['1.001', 'PERCENT', '15', '1.1512'],
+    ['1.15', 'PERCENT', '0.1', '1.1512'],
+    ['1.1438', 'PERCENT', '75', '2.0017'],
+    ['1.001', 'PERCENT', '-5', '0.9510'],
+    ['0.0001', 'PERCENT', '-50', '0.0001'],
+    ['0.0001', 'PERCENT', '49.9999', '0.0001'],
+    ['0.0001', 'PERCENT', '50', '0.0002'],
+    ['100.1234', 'AMOUNT', '0.0001', '100.1235'],
+    ['0', 'AMOUNT', '0.1234', '0.1234'],
+    ['99999999.9999', 'PERCENT', '999999.9999', '1000099999898.9999'],
+  ] as const)('rounds tariff %s adjusted by %s %s to %s', (base, type, value, expected) => {
+    expect(adjustedProfileRate(new Decimal(base), type, new Decimal(value)).toFixed(4)).toBe(expected);
+  });
+
+  it('previews only requested service and rule tariffs, including inactive rules, without saving', async () => {
+    const f = catalogFixture();
+    const rates = await f.catalog.previewProfileRates({ adjustments: [
+      { serviceId: 1, type: 'PERCENT', value: 20 },
+      { serviceId: 1, ruleId: 2, type: 'AMOUNT', value: 0.0123 },
+      { serviceId: 3, ruleId: 4, type: 'PERCENT', value: 10 },
+    ] });
+    expect(rates).toEqual([
+      { serviceId: 1, ruleId: null, providerRate: '100.0000', saleRate: '120.0000' },
+      { serviceId: 1, ruleId: 2, providerRate: '150.0000', saleRate: '150.0123' },
+      { serviceId: 3, ruleId: 4, providerRate: '400.0000', saleRate: '440.0000' },
+    ]);
+    expect(f.db.installationService.findMany).toHaveBeenCalledTimes(1);
+    expect(f.db.installationPriceProfile.create).not.toHaveBeenCalled();
+    expect(f.db.installationPriceProfile.update).not.toHaveBeenCalled();
+    const row = { serviceId: 1, type: 'PERCENT', value: 20 } as const;
+    await expect(f.catalog.previewProfileRates({ adjustments: [row, row] })).rejects.toThrow(/only one adjustment/);
+    await expect(f.catalog.previewProfileRates({ adjustments: [{ ...row, ruleId: 4 }] })).rejects.toThrow(/own rules/);
+  });
+
+  it('previews negative percentages only for unchanged migrated adjustments of that profile', async () => {
+    const f = catalogFixture();
+    await create(f, [adjustment()]);
+    Object.assign(f.saved().adjustments[0], { value: new Prisma.Decimal(-5), legacyLineRounding: true });
+    const row = { serviceId: 1, type: 'PERCENT', value: -5 } as const;
+    await expect(f.catalog.previewProfileRates({ profileId: 1, adjustments: [row] }))
+      .resolves.toMatchObject([{ saleRate: '95.0000' }]);
+    await expect(f.catalog.previewProfileRates({ adjustments: [row] })).rejects.toThrow(/nonnegative/);
+    await expect(f.catalog.previewProfileRates({ profileId: 1, adjustments: [{ ...row, value: -10 }] }))
+      .rejects.toThrow(/nonnegative/);
+  });
 
   it('saves service and rule adjustments independently and never edits provider tariffs', async () => {
     const f = catalogFixture();
