@@ -21,7 +21,7 @@ export const agreementEstimateInclude = {
   status: true,
   order: true,
   payments: true,
-  installationJob: { select: estimateInstallationSummarySelect },
+  installationJob: { select: { ...estimateInstallationSummarySelect, canceledAt: true } },
   customerCharges: { orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }] },
   pieces: {
     orderBy: { id: 'asc' },

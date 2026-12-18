@@ -17,7 +17,7 @@ type Project = {
   promotionLockedAt?: Date | null;
   manualDiscount?: unknown;
   paymentPlanSnapshot?: unknown;
-  installationJob?: { id: number; status: string } | null;
+  installationJob?: { id: number; status: string; canceledAt?: Date | null; permit?: unknown } | null;
   payments: ProjectPayment[];
 };
 
@@ -27,26 +27,32 @@ function belongsToCurrentInstallation(estimate: Project, payment: ProjectPayment
     !hasRetainedInstallationDeposit(estimate);
 }
 
-// An installment can be PENDING again while still carrying a confirmed partial receipt.
+function hasCoveredPrincipal(payment: ProjectPayment) {
+  return paidPrincipal(payment).gt(0) && paymentIsCovered(payment);
+}
+
 export function hasConfirmedProjectPayment(estimate: Project) {
   return estimate.payments.some(payment => {
-    if (payment.refundReviewPending || !paidPrincipal(payment).gt(0)) return false;
-    if (payment.type === 'MATERIAL' || payment.type === 'INSTALLMENT') return true;
-    return payment.type === 'INSTALLATION_DEPOSIT' &&
-      belongsToCurrentInstallation(estimate, payment) && paymentIsCovered(payment);
+    // An installment can be PENDING again while still carrying a confirmed partial receipt.
+    if (payment.type === 'MATERIAL' || payment.type === 'INSTALLMENT')
+      return !payment.refundReviewPending && paidPrincipal(payment).gt(0);
+    // Before installment plans, a separate permit could be the first payment
+    // when the dealer supplied the measurements and the deposit was waived.
+    const standalonePermit = payment.type === 'PERMIT' && !estimate.paymentPlanSnapshot &&
+      estimate.installationJob?.permit != null && estimate.installationJob.canceledAt == null;
+    return (payment.type === 'INSTALLATION_DEPOSIT' || standalonePermit) &&
+      belongsToCurrentInstallation(estimate, payment) && hasCoveredPrincipal(payment);
   });
 }
 
-// Existing charges retain their refund/review rules. On older plans the permit
-// can also be the first payment when the dealer supplied the measurements.
+// Checkout can still reconcile existing charges even when they do not authorize a signature.
 function hasExistingCharge(estimate: Project) {
   return estimate.payments.some(payment => {
     if (payment.type === 'MATERIAL' || payment.type === 'INSTALLMENT')
       return hasRefundHistory(payment);
     if (!['INSTALLATION_DEPOSIT', 'PERMIT'].includes(payment.type) ||
         !belongsToCurrentInstallation(estimate, payment)) return false;
-    return hasRefundHistory(payment) ||
-      (payment.type === 'PERMIT' && paidPrincipal(payment).gt(0) && paymentIsCovered(payment));
+    return hasRefundHistory(payment) || (payment.type === 'PERMIT' && hasCoveredPrincipal(payment));
   });
 }
 

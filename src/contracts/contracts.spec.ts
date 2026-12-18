@@ -1443,6 +1443,76 @@ describe('Agreement acceptance, access and history', () => {
     afterEach(() => { jest.useRealTimers(); });
     const passDeadline = () => jest.setSystemTime(new Date('2026-10-14T12:00:00Z'));
 
+    function permitOnly(internal = true) {
+      const e = installation(internal);
+      e.paymentPlanSnapshot = null;
+      e.installationJob.dealerMeasurementsAcceptedAt = new Date('2026-09-14T12:00:00Z');
+      e.payments = [{
+        type: 'PERMIT', installationJobId: 5, status: 'PAID', baseAmount: '1500.00',
+        paidAt: new Date('2026-09-15T12:00:00Z'), payerType: internal ? 'CUSTOMER' : 'ACCOUNT_OWNER',
+      }];
+      return e;
+    }
+
+    describe.each(['detailed', 'total'] as const)('Legacy permit payment in %s mode', mode => {
+      it.each([true, false])('signs the City Fee change after expiry (prepared before expiry: %s)', async preparedBefore => {
+        const e = permitOnly();
+        const link = mode === 'total' ? e.publicTotalToken : e.publicToken;
+        const first = await ready(mode);
+        await service.sign(link, first.id, input(first), {});
+        const original = await service.publicDocument(link, first.id, 'signed');
+        if (!preparedBefore) {
+          passDeadline();
+          expect(await ready(mode)).toMatchObject({ id: first.id, state: 'SIGNED' });
+        }
+        await withAgreementTransaction(f.db, 1, async () => {
+          e.installationJob.permit.cityFee = '300.00';
+          e.installationJob.status = 'MATERIAL_PAYMENT_PENDING';
+        });
+        const change = (await new ContractsController(service).prepare(
+          1, { pricingMode: mode }, { user: dealer } as any,
+        )).current!;
+        expect(change).toMatchObject({ kind: 'CHANGE_ORDER', baseAgreementId: first.id, changeOrderNumber: 1 });
+        if (preparedBefore) passDeadline();
+        await expect(service.sign(link, first.id, input(first), {})).rejects.toThrow('changed');
+        const { payments, create } = paymentHarness();
+        const checkout = () => payments.createCheckoutSessionForPublicToken({ token: link, agreementId: change.id });
+        await expect(checkout()).rejects.toThrow('Review and sign');
+        expect(create).not.toHaveBeenCalled();
+        await new PublicContractsController(service).sign(link, change.id, input(change), { get: jest.fn() } as any);
+        await expect(checkout()).resolves.toEqual({ url: 'https://checkout.stripe.com/test' });
+        expect(await ready(mode)).toMatchObject({ id: change.id, state: 'SIGNED' });
+        expect(await service.publicDocument(link, first.id, 'signed')).toEqual(original);
+        expect(f.state().estimate[0].expiresAt).toEqual(deadline);
+      });
+    });
+
+    it.each([true, false])('allows the first signature after a permit payment without changing public payment access (internal: %s)', async internal => {
+      permitOnly(internal);
+      passDeadline();
+      const agreement = await ready();
+      expect(agreement.kind).toBe('AGREEMENT');
+      expect(await service.publicInfo(token, agreement.id)).toMatchObject({
+        paymentsEnabled: internal, customerChanges: null,
+      });
+      const result = await service.sign(token, agreement.id, input(agreement), {});
+      expect(result.current.state).toBe('SIGNED');
+      if (!internal) await expect(getAgreementPaymentRequirement(f.db, 1, token)).rejects.toThrow('link not found');
+    });
+
+    it.each(['Expired', 'Canceled', 'canceled installation', 'expired promotion'])('keeps a paid permit from overriding %s', async reason => {
+      const e = permitOnly();
+      const agreement = await ready();
+      if (reason === 'canceled installation') e.installationJob.canceledAt = new Date();
+      else if (reason === 'expired promotion') e.promotionExpiresAt = deadline;
+      else e.status.name = reason;
+      passDeadline();
+      const message = e.status.name === 'Active' ? 'This estimate has expired' : 'Only active';
+      await expect(ready()).rejects.toThrow(message);
+      await expect(service.sign(token, agreement.id, input(agreement), {})).rejects.toThrow(message);
+      expect(pdf.receipt).not.toHaveBeenCalled();
+    });
+
     it.each(['detailed', 'total'] as const)(
       'allows an outstanding %s signature and a new agreement after remeasurement with a paid deposit',
       async mode => {
