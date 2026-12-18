@@ -1,6 +1,6 @@
 import { canAccessOwner, companySalesTaxRate, descendantIds, networkPresentation } from '@/dealer-network/dealer-network';
 import { assertMaterialReadyForFactory } from '@/estimates/material-revisions/material-revision-policy';
-import { decimalAmount, hasRefundHistory, paidPrincipal, remainingRefundBalance } from '@/payments/payment-accounting';
+import { decimalAmount, hasRefundHistory, paidPrincipal, remainingRefundBalance, withReviewedBalance } from '@/payments/payment-accounting';
 import { buildMaterialEarningsReportForRead, referralReportMaterialRelations, referralReportOrderInclude } from '@/referrals/referral-report';
 import { buildDetailProfitReport } from '@/common/material-profit-presentation';
 import { buildNetworkProfitBreakdown } from '@/common/network-profit-breakdown';
@@ -128,6 +128,7 @@ function withOrderEstimateSummary(estimate: Prisma.OrderGetPayload<{ include: ty
   const { customerCharges, ...result } = estimate;
   return {
     ...result,
+    payments: result.payments.map(withReviewedBalance),
     dealerNetwork: networkPresentation(estimate),
     manualDiscountSummary: calculateEstimateDiscount(estimate),
     installationSummary,

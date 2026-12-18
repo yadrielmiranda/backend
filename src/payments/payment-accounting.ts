@@ -50,6 +50,13 @@ export const remainingRefundBalance = (payment: AccountedPayment) =>
       .minus(decimalAmount(payment.refundCreditAmount)),
   );
 
+// The payment picker needs eligibility only. The exact remainder is quoted at checkout.
+export function withReviewedBalance<T extends AccountedPayment>(payment: T) {
+  return hasRefundHistory(payment)
+    ? { ...payment, hasReviewedBalance: !payment.refundReviewPending && remainingRefundBalance(payment).gt(0) }
+    : payment;
+}
+
 export const paymentIsCovered = (payment?: AccountedPayment | null) =>
   Boolean(
     payment &&

@@ -1,5 +1,6 @@
 import { createNetworkSnapshot, networkAccountTaxRate, networkSnapshot, networkPresentation, canAccessOwner, descendantIds } from '@/dealer-network/dealer-network';
 import { normalizeAddressLine2 } from '@/common/address-line2';
+import { withReviewedBalance } from '@/payments/payment-accounting';
 import { networkParentSelect } from '@/dealer-network/network-access';
 import { DuplicateEstimateDto } from './dto/duplicate-estimate.dto';
 import { assertEstimateDuplicationAccess, estimateDuplicationInclude } from './estimate-duplication';
@@ -129,7 +130,7 @@ const estimateInstallationLifecycleSelect = {
 function estimatePaymentState(payments: Prisma.PaymentGetPayload<{ include: typeof paymentReceiptCount }>[]) {
   return {
     materialPaymentLocked: isMaterialPaymentLocked(payments),
-    payments: payments.map(({ _count, ...payment }) => payment),
+    payments: payments.map(({ _count, ...payment }) => withReviewedBalance(payment)),
   };
 }
 

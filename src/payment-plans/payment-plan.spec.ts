@@ -9,6 +9,7 @@ import {
 import {
   assertScheduleMilestone,
   buildPaymentSchedule,
+  getPaymentSchedule,
   installmentContext,
   resolveNewPlan,
   synchronizeScheduleChanges,
@@ -76,7 +77,7 @@ function estimate(definition = project): any {
 }
 
 describe('Configurable payment plans', () => {
-  it('applies only the excess from a prepaid release installment to the shortfall at order after cancellation', () => {
+  it('applies only the excess from a prepaid release installment to the shortfall at order after cancellation', async () => {
     const est = estimate();
     const original = { ...amounts, material: '1000.00', installation: '500.00' };
     est.totalPayable = original.material;
@@ -89,6 +90,8 @@ describe('Configurable payment plans', () => {
       fullBalance: { amount: '150.00', sequences: [1] },
       rows: [{ paid: '250.00', credit: '100.00', balance: '150.00' }, { paid: '500.00', balance: '0.00' }],
     });
+    const schedule = await getPaymentSchedule({ estimate: { findUnique: jest.fn().mockResolvedValue(est) } } as never, 1);
+    expect(schedule?.rows.map(row => row.paidAndCredited)).toEqual(['350.00', '500.00']);
     expect(JSON.stringify(est)).toBe(history);
   });
 

@@ -2790,7 +2790,7 @@ describe('Refund review and payment recovery', () => {
   });
 
   it('denies history for other owners and hides administrative notes from the customer', async () => {
-    const f = await captured(); await reconcileChargeRefunds(f.tx, f.charge, [f.refund]); await f.review();
+    const f = await captured(); await reconcileChargeRefunds(f.tx, f.charge, [f.refund]); await f.review(35.25);
     // History API queries include receipts; model that read without bypassing ownership checks.
     const findMany = f.tx.payment.findMany;
     f.tx.payment.findMany = jest.fn(async args => (await findMany(args)).map(p => ({ ...p, receipts: f.ledger.receipts.filter(r => r.paymentId === p.id).map(r => ({ ...r,
@@ -2798,6 +2798,7 @@ describe('Refund review and payment recovery', () => {
     await expect(f.service.getPaymentHistory(1, { id: 123, role: { name: 'client' } })).rejects.toThrow('not found');
     const history = await f.service.getPaymentHistory(1, f.actor);
     expect(history.canReview).toBe(false); expect(history.refunds[0].note).toBeUndefined();
+    expect(history.refunds[0].approvedReduction).toBe('35.25');
     expect(history.receipts[0]).toMatchObject({ amount: '4120.00', method: 'Card', refunded: '100.00' });
   });
 

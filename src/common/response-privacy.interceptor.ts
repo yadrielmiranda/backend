@@ -107,6 +107,7 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
       }
       if (!staff && !canPay && !internalMember) {
         source.paymentSchedule = null;
+        delete source.legacyPaymentSummary;
         source.paymentPlanSnapshot = null;
         source.manualDiscount = null;
         source.manualDiscountSummary = null;

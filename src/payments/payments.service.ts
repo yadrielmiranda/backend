@@ -17,6 +17,7 @@ import { allocateInstallationCheckoutShares } from './installation-processing-co
 import { allocateCustomPayment, installmentObligation, partialProcessingComponents } from './custom-payment-allocation';
 import type { RecordManualPaymentDto } from './dto/record-manual-payment.dto';
 import { assertManualPaymentConfirmed, manualPaymentChanged } from './manual-payment-confirmation';
+import { assertPaymentQuote, buildPaymentQuote, paymentCheckoutGroups, type PaymentQuote } from './payment-quote';
 import { ReviewRefundDto } from './dto/review-refund.dto';
 import Decimal from 'decimal.js';
 import { randomUUID } from 'node:crypto';
@@ -57,6 +58,7 @@ import { PrismaService } from '@/prisma/prisma.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
 import { isInstallationCanceled } from '@/installation/installation-flow-policy';
+import type { CheckoutPreviewReads } from '@/installation/checkout-payment-context';
 import { INSTALLATION_DEPOSIT_TERMS } from '@/installation/installation-workflow.service';
 import { NotificationsService } from '@/notifications/notifications.service';
 import { assertClientDeliveryDecision } from '@/deliveries/client-delivery-decision';
@@ -72,7 +74,7 @@ const MATERIAL_ACCEPTANCE_TEXT =
 type UnavailablePublicPaymentContext = {
   enabled: boolean; status: 'not_applicable' | 'expired' | 'canceled' | 'unavailable'; payment: null;
   expirationReason?: 'estimate';
-  payments?: never; fullBalance?: never; checkouts?: never;
+  payments?: never; fullBalance?: never; projectFullBalance?: never; projectTotalWithDelivery?: never; checkouts?: never;
   installmentCheckouts?: never; schedule?: never; agreement?: never;
   materialRevisionPending?: never;
 };
@@ -82,6 +84,10 @@ type AutomaticOrderStatusChange = {
   beforeChange: InstallmentNoticeEligibility | null;
 };
 type PaymentSelection = { type: PaymentType; sequence: number };
+type PreviewSelection = {
+  estimateId: number; user: AuthUser; type?: PaymentType; sequence?: number; sequences?: number[];
+  payFullBalance?: boolean; expectedBalance?: number; customAmount?: number; manual?: boolean; resumeSequence?: number;
+};
 type SelectedPaymentContext = Awaited<ReturnType<InstallationWorkflowService['getPaymentContext']>> & { installmentBalance?: Decimal };
 const paymentSelectionKey = (item: { type: PaymentType; sequence?: number }) => `${item.type}:${item.sequence}`;
 
@@ -974,12 +980,14 @@ export class PaymentsService {
       baseAmount: string; surchargePercent: string; surchargeAmount: string; totalAmount: string;
       checkoutStarted: boolean; requiresCityFeeAcceptance: boolean; cityFeeAmount?: string;
       requiresTerms: boolean; terms: string | null; advanceOnly: boolean;
+      quote: PaymentQuote;
     }> = [];
+    const reads: CheckoutPreviewReads = { tx, estimateId: estimate.id };
     for (const request of requests.values()) {
       let context: Awaited<ReturnType<InstallationWorkflowService['getPaymentContext']>>;
       try {
         context = await this.installationWorkflow.getPaymentContext(estimate.id, request.type, request.sequence,
-          undefined, owner, tx, { preview: true, allowAdvance: request.advanceOnly });
+          undefined, owner, tx, { preview: true, allowAdvance: request.advanceOnly, reads });
       } catch (error) {
         // Un cargo aún no aprobado o bajo revisión no debe ocultar los otros cargos disponibles.
         if (error instanceof BadRequestException || error instanceof ConflictException) continue;
@@ -990,6 +998,7 @@ export class PaymentsService {
       if ((request.type !== PaymentType.INSTALLMENT && paymentIsCovered(existing)) ||
           payments.some(p => p.type === request.type && p.sequence === context.paymentSequence)) continue;
       payments.push({
+        quote: buildPaymentQuote([{ ...context, type: request.type }], estimate.payments),
         type: request.type, sequence: context.paymentSequence, advanceOnly: request.advanceOnly,
         title: request.type === PaymentType.INSTALLMENT
           ? schedule!.rows.find(row => row.sequence === context.paymentSequence)!.title
@@ -1030,21 +1039,23 @@ export class PaymentsService {
       const schedule = await getPaymentSchedule(tx, estimate.id);
       const options = await this.publicPaymentOptions(tx, estimate, schedule);
       const payment = options.payments.find(p => !p.advanceOnly) ?? options.payments[0] ?? null;
-      const checkoutRows = estimate.payments.filter(p => p.status === PaymentStatus.PENDING && p.stripeSessionId);
-      const checkouts = [...new Set(checkoutRows.map(p => p.stripeSessionId))].map(sessionId => {
-        const group = checkoutRows.filter(p => p.stripeSessionId === sessionId);
-        const total = (field: 'baseAmount' | 'surchargeAmount' | 'amount') => group.reduce(
-          (sum, p) => sum.add(p[field]), new Prisma.Decimal(0),
-        ).toFixed(2);
-        return { items: group.map(({ type, sequence }) => ({ type, sequence })), baseAmount: total('baseAmount'),
-          surchargePercent: group[0].surchargePercent.toFixed(4), surchargeAmount: total('surchargeAmount'), totalAmount: total('amount') };
-      });
+      const checkouts = paymentCheckoutGroups(estimate.payments);
+      const fulfillment = publicFulfillment(estimate, token);
+      const project = schedule?.total ?? (payment?.type === PaymentType.MATERIAL ? payment.baseAmount : null);
+      const delivery = fulfillment.fulfillment?.choice === 'DELIVERY' ? fulfillment.fulfillment.deliveryTotal : null;
+      // The project-only button excludes separately billed deliveries and extras.
+      const full = schedule?.fullBalance;
+      const installments = full?.sequences.map(sequence => options.payments.find(item =>
+        item.type === PaymentType.INSTALLMENT && item.sequence === sequence));
+      const projectFullBalance = full && installments?.length && installments.every(Boolean) &&
+        installments.reduce((sum, item) => sum.add(item!.baseAmount), new Decimal(0)).eq(full.amount) ? full : null;
       return {
         enabled: true as const,
         status: payment ? payment.advanceOnly ? 'available' as const : 'due' as const
           : estimate.payments.some(p => p.refundReviewPending) ? 'review' as const : 'complete' as const,
-        agreement, schedule, ...options, checkouts,
-        ...publicFulfillment(estimate, token),
+        agreement, schedule, ...options, checkouts, projectFullBalance,
+        ...fulfillment,
+        ...(project != null && delivery != null ? { projectTotalWithDelivery: new Decimal(project).add(delivery).toFixed(2) } : {}),
         installmentCheckouts: checkouts.filter(c => c.items.every(p => p.type === PaymentType.INSTALLMENT))
           .map(({ items, ...rest }) => ({ ...rest, sequences: items.map(p => p.sequence) })),
         firstPaymentExpiresAt: firstPaymentExpiresAt(estimate),
@@ -1056,6 +1067,7 @@ export class PaymentsService {
 
   async createCheckoutSessionForPublicToken(params: {
     token: string;
+    confirmation?: string;
     fulfillmentRevision?: string;
     type?: PaymentType;
     sequence?: number;
@@ -1097,6 +1109,7 @@ export class PaymentsService {
 
     return this.createCheckoutSessionForEstimate({
       estimateId: owner.id,
+      confirmation: params.confirmation,
       type: params.type ?? (params.sequences || params.payFullBalance || params.customAmount !== undefined ? PaymentType.INSTALLMENT : publicContext.payment.type),
       sequence: params.items || params.sequences || params.payFullBalance || params.customAmount !== undefined ? undefined
         : params.sequence ?? (params.type === undefined ? publicContext.payment.sequence : undefined),
@@ -1114,9 +1127,65 @@ export class PaymentsService {
     });
   }
 
-  private async lockedScheduleForPayer(tx: Prisma.TransactionClient, estimateId: number, user: AuthUser) {
+  async previewPayment(params: PreviewSelection): Promise<PaymentQuote> {
+    return this.prisma.$transaction(async tx => {
+      const user = params.manual ? await this.manualPaymentOwner(tx, params.estimateId, params.user) : params.user;
+      const type = params.type ?? (params.customAmount !== undefined ? PaymentType.INSTALLMENT : PaymentType.MATERIAL);
+      let selection = { ...params, type };
+      // An expired estimate can resume a partial or grouped session, never a new amount.
+      if (params.resumeSequence !== undefined) {
+        const estimate = await tx.estimate.findUnique({
+          where: { id: params.estimateId }, select: { idUser: true, dealerNetworkSnapshot: true, payments: true },
+        });
+        if (!estimate || billingAccountId(estimate) !== user.id || params.manual || type !== PaymentType.INSTALLMENT)
+          throw new NotFoundException('Estimate not found.');
+        const saved = paymentCheckoutGroups(estimate.payments).find(group =>
+          group.items.every(item => item.type === PaymentType.INSTALLMENT) &&
+          group.items.some(item => item.sequence === params.resumeSequence));
+        if (!saved) throw estimateExpiredError();
+        const schedule = await getPaymentSchedule(tx, params.estimateId);
+        selection = saved.items.length === 1 && schedule?.next?.sequence === params.resumeSequence &&
+          new Decimal(saved.baseAmount).eq(schedule.next.balance)
+          ? { estimateId: params.estimateId, user, type, sequence: params.resumeSequence }
+          : { estimateId: params.estimateId, user, type, customAmount: Number(saved.baseAmount),
+              expectedBalance: Number(schedule?.fullBalance?.amount) };
+      }
+      const contexts = await this.selectedPaymentContexts(tx, selection, user, true);
+      const estimate = contexts[0].estimate;
+      if (!params.manual && estimate.dealerModeSnapshot === DealerMode.INTERNAL)
+        throw new ConflictException('Internal dealer charges must be paid by the final customer from the public share link.');
+      const quote = buildPaymentQuote(contexts, estimate.payments, params.manual, true);
+      if (params.resumeSequence !== undefined && !quote.checkoutStarted) throw estimateExpiredError();
+      // Staff can still see the amount due while the customer resumes a pending link.
+      // Manual registration independently enforces expiration before any payment changes.
+      if (!quote.checkoutStarted && !(params.manual && hasPendingCheckout(estimate))) assertNewPaymentAllowed(estimate);
+      return quote;
+    });
+  }
+
+  async previewPublicPayment(params: {
+    token: string; items?: PaymentSelection[]; customAmount?: number; expectedBalance?: number;
+  }): Promise<PaymentQuote> {
+    return this.prisma.$transaction(async tx => {
+      const { estimate, normalizedToken } = await this.findPublicEstimateForPayment(params.token, tx);
+      if (estimate.dealerModeSnapshot !== DealerMode.INTERNAL || await estimateNewBusinessBlocked(tx, estimate))
+        throw new NotFoundException('Customer payment link not found.');
+      if (!params.items && params.customAmount === undefined)
+        throw new BadRequestException('Select distinct payment items and review their total before payment.');
+      const user: AuthUser = { id: estimate.idUser, role: { name: 'dealer' } };
+      const contexts = await this.selectedPaymentContexts(tx, {
+        estimateId: estimate.id, type: PaymentType.INSTALLMENT, publicToken: normalizedToken,
+        items: params.items, customAmount: params.customAmount, expectedBalance: params.expectedBalance,
+      }, user, true);
+      const quote = buildPaymentQuote(contexts, estimate.payments);
+      if (!quote.checkoutStarted) assertNewPaymentAllowed(estimate);
+      return quote;
+    });
+  }
+
+  private async scheduleForPayer(tx: Prisma.TransactionClient, estimateId: number, user: AuthUser, readOnly = false) {
     // Revalidate the payer and principal under the same lock as payment writes.
-    await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
+    if (!readOnly) await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
     const estimate = await tx.estimate.findUnique({
       where: { id: estimateId },
       select: { idUser: true, dealerNetworkSnapshot: true },
@@ -1151,7 +1220,7 @@ export class PaymentsService {
     const advanceSelectionKeys = new Set<string>();
     const customAmounts = new Map<number, string>();
     if (isCustom) {
-      const schedule = await this.lockedScheduleForPayer(tx, params.estimateId, user);
+      const schedule = await this.scheduleForPayer(tx, params.estimateId, user, preview && params.confirmedAmountCents === undefined);
       if (params.confirmedAmountCents !== undefined && schedule?.fullBalance && typeof params.expectedBalance === 'number' &&
           !new Decimal(params.expectedBalance).eq(schedule.fullBalance.amount)) {
         // The approved maximum can change independently of the cash received.
@@ -1192,7 +1261,7 @@ export class PaymentsService {
         params.expectedBalance <= 0 || new Prisma.Decimal(params.expectedBalance).decimalPlaces() > 2) {
         throw new BadRequestException('Review the full project balance before payment.');
       }
-      const schedule = await this.lockedScheduleForPayer(tx, params.estimateId, user);
+      const schedule = await this.scheduleForPayer(tx, params.estimateId, user, preview && params.confirmedAmountCents === undefined);
       let fullBalance: { amount: string; items: PaymentSelection[] } | null = schedule?.fullBalance
         ? { amount: schedule.fullBalance.amount, items: schedule.fullBalance.sequences.map(sequence => ({ type: PaymentType.INSTALLMENT, sequence })) } : null;
       if (params.publicToken) {
@@ -1210,10 +1279,13 @@ export class PaymentsService {
     const contexts: SelectedPaymentContext[] = [];
     // Orden estable para repartir recargos, registrar recibos y reanudar la misma selección.
     if (!isCustom) selections.sort((a, b) => a.type.localeCompare(b.type) || (a.sequence ?? 0) - (b.sequence ?? 0));
+    const reads: CheckoutPreviewReads | undefined = preview && params.confirmedAmountCents === undefined && selections.length > 1
+      ? { tx, estimateId: params.estimateId } : undefined;
     for (const item of selections) {
       const context = await this.installationWorkflow.getPaymentContext(
         params.estimateId, item.type, item.sequence, params.installationDepositTermsAccepted, user, tx,
-        { preview, ...((isCustom || params.payFullBalance || advanceSelectionKeys.has(paymentSelectionKey(item))) ? { allowAdvance: true } : {}) },
+        { preview, ...(reads && { reads }),
+          ...((isCustom || params.payFullBalance || advanceSelectionKeys.has(paymentSelectionKey(item))) ? { allowAdvance: true } : {}) },
       );
       const selected: SelectedPaymentContext = { ...context, type: item.type,
         ...(item.type === PaymentType.INSTALLMENT ? { installmentBalance: new Decimal(context.baseAmount) } : {}),
@@ -1264,7 +1336,8 @@ export class PaymentsService {
     existing: Array<{ stripeSessionId: string | null; status: PaymentStatus } | null>,
     contexts: Awaited<ReturnType<PaymentsService['selectedPaymentContexts']>>,
     refreshUrl: string,
-    request: { publicToken?: string; fulfillmentRevision?: string },
+    request: { publicToken?: string; fulfillmentRevision?: string; confirmation?: string },
+    expiredSessions: Set<string>,
   ): Promise<{ url: string } | null> {
     const sessions = [...new Set(existing.filter(p => p && ![PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(p.status as any))
       .map(p => p?.stripeSessionId).filter((id): id is string => Boolean(id)))];
@@ -1274,6 +1347,7 @@ export class PaymentsService {
         session = await this.stripe.checkout.sessions.retrieve(sessionId);
       } catch (error: unknown) {
         if ((error as { code?: string })?.code !== 'resource_missing') throw error;
+        expiredSessions.add(sessionId);
         await this.closeUnpaidCheckoutSession(sessionId, PaymentStatus.EXPIRED, tx);
         continue;
       }
@@ -1288,11 +1362,13 @@ export class PaymentsService {
         p.idEst === contexts[0].estimate.id && p.status === PaymentStatus.PENDING &&
         contexts.some(c => c.type === p.type && c.paymentSequence === p.sequence && c.baseAmount.eq(p.baseAmount.toString())));
       if (session.status === 'open' && matchesSelection) {
+        if (request.confirmation) assertPaymentQuote(request.confirmation, buildPaymentQuote(contexts, group));
         await this.requireDeliveryReviewBeforeCheckout(tx, contexts, request, true);
         if (!session.url) throw new BadRequestException('Stripe session has no checkout URL.');
         return { url: session.url };
       }
       if (session.status === 'open') {
+        if (request.confirmation) assertPaymentQuote(request.confirmation, buildPaymentQuote(contexts));
         await this.requireDeliveryReviewBeforeCheckout(tx, contexts, request);
         assertNewPaymentAllowed(contexts[0].estimate);
         try {
@@ -1307,6 +1383,8 @@ export class PaymentsService {
         }
       } else if (session.status !== 'expired') {
         throw new ConflictException('The previous checkout is still processing. Refresh before trying again.');
+      } else {
+        expiredSessions.add(sessionId);
       }
       await this.closeUnpaidCheckoutSession(sessionId, PaymentStatus.CANCELED, tx);
     }
@@ -1326,6 +1404,7 @@ export class PaymentsService {
 
   async createCheckoutSessionForEstimate(params: {
     estimateId: number;
+    confirmation?: string;
     fulfillmentRevision?: string;
     type?: PaymentType;
     sequence?: number;
@@ -1342,6 +1421,7 @@ export class PaymentsService {
     publicAgreementId?: string;
   }) {
     const type = params.type ?? (params.customAmount !== undefined ? PaymentType.INSTALLMENT : PaymentType.MATERIAL);
+    const expiredSessions = new Set<string>();
 
     return this.prisma.$transaction(async (tx) => {
       if (params.publicToken) {
@@ -1429,7 +1509,7 @@ export class PaymentsService {
             ? `${frontendUrl}/public/estimates/${encodeURIComponent(params.publicToken)}/agreements/${encodeURIComponent(params.publicAgreementId)}`
             : `${frontendUrl}/public/payments/${encodeURIComponent(params.publicToken)}`
           : context.estimate.order ? `${frontendUrl}/orders/${context.estimate.order.id}` : `${frontendUrl}/estimates/${params.estimateId}/edit#estimate-payment`;
-        const resumed = await this.resumeOrCloseSelectedCheckouts(tx, existingPayments, contexts, refreshUrl, params);
+        const resumed = await this.resumeOrCloseSelectedCheckouts(tx, existingPayments, contexts, refreshUrl, params, expiredSessions);
         if (resumed) return resumed;
       }
       const existingPayment = type === PaymentType.INSTALLMENT || params.publicToken ? null : existingPayments[0];
@@ -1459,6 +1539,7 @@ export class PaymentsService {
                 'Stripe session has no checkout URL.',
               );
             }
+            if (params.confirmation) assertPaymentQuote(params.confirmation, buildPaymentQuote(contexts, [existingPayment], false, true));
             await this.requireDeliveryReviewBeforeCheckout(tx, contexts, params, true);
             // Conserva la fecha original al reanudar la misma sesión aceptada.
             if (
@@ -1478,12 +1559,14 @@ export class PaymentsService {
               'Checkout completed, but Stripe payment confirmation is pending.',
             );
           }
+          if (existingSession.status === 'expired') expiredSessions.add(existingPayment.stripeSessionId);
         } catch (error: unknown) {
           const stripeError =
             typeof error === 'object' && error !== null
               ? (error as { code?: string })
               : null;
           if (stripeError?.code !== 'resource_missing') throw error;
+          expiredSessions.add(existingPayment.stripeSessionId);
         }
       }
 
@@ -1491,6 +1574,7 @@ export class PaymentsService {
         throw new ConflictException(`${type} payment is already paid.`);
       }
 
+      if (params.confirmation) assertPaymentQuote(params.confirmation, buildPaymentQuote(contexts));
       assertNewPaymentAllowed(context.estimate);
       await this.requireDeliveryReviewBeforeCheckout(tx, contexts, params);
       await this.retainInstallationChoice(tx, context);
@@ -1637,7 +1721,19 @@ export class PaymentsService {
         await tx.payment.update({ where: { id: payment.id }, data: { stripeSessionId: session.id } });
       }
       return { url: session.url };
-    }, { timeout: 30_000 });
+    }, { timeout: 30_000 }).catch(async error => {
+      // Roll back checkout writes, but don't keep quoting a session Stripe confirmed has expired.
+      const code = error instanceof ConflictException ? (error.getResponse() as { code?: string }).code : undefined;
+      if (code === 'PAYMENT_QUOTE_CHANGED' || code === 'ESTIMATE_EXPIRED') {
+        for (const stripeSessionId of expiredSessions) {
+          await this.prisma.payment.updateMany({
+            where: { idEst: params.estimateId, stripeSessionId, status: PaymentStatus.PENDING },
+            data: { status: PaymentStatus.EXPIRED, stripeSessionId: null, stripePaymentIntentId: null },
+          });
+        }
+      }
+      throw error;
+    });
   }
 
   async cancelCheckoutSessionForEstimate(params: {
@@ -1878,6 +1974,29 @@ export class PaymentsService {
     return this.installationWorkflow.acceptDealerMeasurements(jobId, actor);
   }
 
+  private async manualPaymentOwner(db: Prisma.TransactionClient, estimateId: number, actor: AuthUser) {
+    const owner = await db.estimate.findUnique({
+      where: { id: estimateId },
+      select: {
+        id: true, idUser: true, dealerNetworkSnapshot: true, dealerModeSnapshot: true,
+        user: { select: { role: { select: { name: true } } } },
+      },
+    });
+    if (!owner) throw new NotFoundException(`Estimate #${estimateId} not found.`);
+    const isInternalDealerOwner = actor.role?.name === 'dealer' &&
+      ((actor.id === owner.idUser && owner.user.role.name === 'dealer' && owner.dealerModeSnapshot === DealerMode.INTERNAL) ||
+       networkSnapshot(owner)?.nodes.some(node => node.id === actor.id && node.mode === 'INTERNAL'));
+    if (actor.role?.name !== 'admin' && !isInternalDealerOwner) {
+      throw new ForbiddenException(
+        'Only administrators or the internal dealer who owns this estimate can record a manual payment.',
+      );
+    }
+    return {
+      id: billingAccountId(owner),
+      role: { name: owner.user.role.name as AuthUser['role']['name'] },
+    } satisfies AuthUser;
+  }
+
   async recordManualPayment(params: RecordManualPaymentDto & { actor: AuthUser }) {
     if (params.fundsVerified !== true) {
       throw new BadRequestException(
@@ -1904,35 +2023,7 @@ export class PaymentsService {
       throw new BadRequestException('Payment date cannot be in the future.');
     }
 
-    const owner = await this.prisma.estimate.findUnique({
-      where: { id: params.estimateId },
-      select: {
-        id: true,
-        idUser: true,
-        dealerNetworkSnapshot: true,
-        dealerModeSnapshot: true,
-        user: { select: { role: { select: { name: true } } } },
-      },
-    });
-    if (!owner) {
-      throw new NotFoundException(`Estimate #${params.estimateId} not found.`);
-    }
-    const actorRole = params.actor.role?.name;
-    const isAdmin = actorRole === 'admin';
-    const isInternalDealerOwner =
-      actorRole === 'dealer' &&
-      ((params.actor.id === owner.idUser && owner.user.role.name === 'dealer' && owner.dealerModeSnapshot === DealerMode.INTERNAL) ||
-       (networkSnapshot(owner)?.nodes.some(node => node.id === params.actor.id && node.mode === 'INTERNAL')));
-
-    if (!isAdmin && !isInternalDealerOwner) {
-      throw new ForbiddenException(
-        'Only administrators or the internal dealer who owns this estimate can record a manual payment.',
-      );
-    }
-    const ownerUser = {
-      id: billingAccountId(owner),
-      role: { name: owner.user.role.name as AuthUser['role']['name'] },
-    } satisfies AuthUser;
+    const ownerUser = await this.manualPaymentOwner(this.prisma, params.estimateId, params.actor);
 
     const previews = await this.prisma.$transaction(tx => this.selectedPaymentContexts(tx, params, ownerUser, true));
     // A manual payment must never replace an in-flight card payment after expiry.
@@ -2195,7 +2286,11 @@ export class PaymentsService {
       method: payment.stripeSessionId ? 'Stripe — pending verification' : payment.paymentMethodLabel ?? payment.paymentMethod,
       paidAt: payment.paidAt!, refunded: payment.refundedAmount.toFixed(2),
     });
-    return { receipts, refunds: [...refunds.values()].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()),
+    const history = [...refunds.values()].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    return { receipts, refunds: history.map(refund => ({
+      ...refund,
+      approvedReduction: refund.allocations.reduce((sum, item) => sum.add(item.creditAmount), new Decimal(0)).toFixed(2),
+    })),
       reviewPending: payments.some(p => p.refundReviewPending), canReview: admin };
   }
 

@@ -76,12 +76,32 @@ function fixture(releasePaid = true) {
 }
 
 describe('Installation scheduling follows the payment plan', () => {
+  it('uses the credited principal and the approved quote for legacy installation status without a plan', async () => {
+    const f = fixture();
+    f.job.estimate.paymentPlanSnapshot = null;
+    f.job.payments.splice(0, f.job.payments.length,
+      { type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250', amount: '257.50',
+        netPaidBaseAmount: '200', refundCreditAmount: '25' },
+      { type: 'INSTALLATION', status: 'PAID', baseAmount: '50' },
+      { type: 'MATERIAL', status: 'PAID', baseAmount: '200' });
+    const current = await f.workflow.findJobByEstimate(32, admin);
+    expect(current?.legacyPaymentSummary).toEqual({ depositCredited: '225.00', installationBalance: '175.00' });
+    expect(f.tx.installationJob.update).not.toHaveBeenCalled();
+    f.job.status = 'DEPOSIT_PAYMENT_PENDING';
+    f.job.payments.length = 0;
+    f.job.depositAmountSnapshot = '250';
+    f.job.estimate.manualDiscount = { scope: 'MULTIPLE', installation: { type: 'PERCENTAGE', value: '50' } };
+    const deposit = await f.workflow.findJobByEstimate(32, admin);
+    expect(deposit?.legacyPaymentSummary).toEqual({ depositCredited: '0.00', depositDue: '225.00' });
+  });
+
   it.each(['job', 'estimate'])('reconciles an already blocked installation when opened through %s', async route => {
     const f = fixture();
     const result = route === 'job'
       ? await f.workflow.findJob(20, admin)
       : await f.workflow.findJobByEstimate(32, admin);
     expect(result?.status).toBe('INSTALLATION_PAID');
+    expect(result?.legacyPaymentSummary).toBeUndefined();
     expect(result?.paymentSchedule).toMatchObject({ canInstall: true, paid: '2146.55', balance: '438.51' });
     expect(result?.paymentSchedule?.next).toMatchObject({ kind: 'CITY_FEE', balance: '200.00', status: 'DUE' });
     expect(f.tx.installationJob.update).toHaveBeenCalledTimes(1);

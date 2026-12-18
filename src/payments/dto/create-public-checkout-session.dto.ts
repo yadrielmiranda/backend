@@ -4,7 +4,7 @@ import { ArrayMaxSize, ArrayNotEmpty, ArrayUnique, IsArray,
   IsInt,
   IsOptional,
   IsUUID, ValidateNested,
-  Min,
+  Matches, Min,
 } from 'class-validator';
 import { Type } from 'class-transformer';
 import { PaymentType } from '@prisma/client';
@@ -19,6 +19,10 @@ export class PublicPaymentItemDto {
 }
 
 export class CreatePublicCheckoutSessionDto {
+  @IsOptional()
+  @Matches(/^[0-9a-f]{64}$/)
+  confirmation?: string;
+
   @IsOptional()
   @IsUUID()
   fulfillmentRevision?: string;

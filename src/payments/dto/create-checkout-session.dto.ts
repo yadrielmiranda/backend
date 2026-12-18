@@ -1,8 +1,12 @@
 // @/payments/dto/create-checkout-session.dto.ts
-import { ArrayMaxSize, ArrayNotEmpty, ArrayUnique, IsArray, IsUUID, IsBoolean, IsNumber, IsEnum, IsInt, IsOptional, Min } from 'class-validator';
+import { ArrayMaxSize, ArrayNotEmpty, ArrayUnique, IsArray, IsUUID, IsBoolean, IsNumber, IsEnum, IsInt, IsOptional, Matches, Min } from 'class-validator';
 import { PaymentType } from '@prisma/client';
 
 export class CreateCheckoutSessionDto {
+  @IsOptional()
+  @Matches(/^[0-9a-f]{64}$/)
+  confirmation?: string;
+
   @IsOptional()
   @IsUUID()
   fulfillmentRevision?: string;
@@ -58,4 +62,15 @@ export class CreateCheckoutSessionDto {
   @IsOptional()
   @IsBoolean()
   materialAccepted?: boolean;
+}
+
+export class PreviewPaymentDto extends CreateCheckoutSessionDto {
+  @IsOptional()
+  @IsInt()
+  @Min(1)
+  resumeSequence?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  manual?: boolean;
 }

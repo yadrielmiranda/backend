@@ -1,6 +1,6 @@
 import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
 import { sendNewInstallmentNotices } from '@/payments/installment-notices';
-import { getCheckoutPaymentContext } from './checkout-payment-context';
+import { getCheckoutPaymentContext, installationDepositPrincipal, installationPaymentCredits } from './checkout-payment-context';
 import { pieceDesignContent, pieceDesignPersistence, readPieceDesignSnapshot, resolvePieceDesign, withStoredPieceDesign } from '@/pieces/piece-design';
 import { pieceFrameColorName } from '@/pieces/piece-frame-color';
 import { doorDesignContent, readDoorDesignSnapshot, type DoorDesignSnapshot } from '@/door-designs/piece-door-design';
@@ -22,7 +22,7 @@ import { operationalInstallationListWhere } from './installation-list-visibility
 import type { InstallationDuplicationSource } from './installation-duplication';
 import { Inject } from '@nestjs/common';
 import { InstallationCoverageCalculationService, installationSurchargeCalculation, installationBaseForSurcharge, type CoverageSnapshot } from './installation-coverage-calculation.service';
-import { decimalAmount, paidPrincipal, paymentIsCovered } from '@/payments/payment-accounting';
+import { decimalAmount, paidPrincipal, paymentIsCovered, withReviewedBalance } from '@/payments/payment-accounting';
 
 import { aggregateInstallationProcessingCosts } from '@/payments/installation-processing-cost';
 import { assertScheduleMilestone, getPaymentSchedule, refreshScheduledInstallation } from '@/payment-plans/payment-schedule';
@@ -565,8 +565,19 @@ export class InstallationWorkflowService {
     const paymentSchedule = await getPaymentSchedule(this.prisma, job.estimateId);
     const revisionComparison = buildInstallationRevisionComparison(job);
     const manualDiscountSummary = calculateEstimateDiscount(job.estimate, job);
+    const credits = !paymentSchedule && !isInstallationCanceled(job) ? installationPaymentCredits(job.payments) : null;
     return {
       ...job,
+      payments: job.payments.map(withReviewedBalance),
+      ...(credits ? { legacyPaymentSummary: {
+        depositCredited: credits.deposit.toFixed(2),
+        ...(job.status === 'DEPOSIT_PAYMENT_PENDING' ? {
+          depositDue: installationDepositPrincipal(job.depositAmountSnapshot, manualDiscountSummary).toFixed(2),
+        } : {}),
+        ...(job.status === 'INSTALLATION_PAYMENT_PENDING' ? {
+          installationBalance: calculateInstallationBalance(discountedInstallationTotal(job.estimate, job).toString(), [credits.total]).toFixed(2),
+        } : {}),
+      } } : {}),
       quoteReviewToken: installationQuoteReviewToken(job, user, { revisionComparison, manualDiscountSummary }),
       canChangePermitResponsibility: user.role?.name === 'admin' &&
         await this.permitChangeAvailable(job, this.prisma),
@@ -5843,7 +5854,7 @@ export class InstallationWorkflowService {
     installationDepositTermsAccepted: boolean | undefined,
     user: AuthUser,
     tx: PrismaTransactionClient,
-    options: { preview?: boolean; allowAdvance?: boolean } = {},
+    options: Parameters<typeof getCheckoutPaymentContext>[6] = {},
   ) {
     return getCheckoutPaymentContext(estimateId, type, sequence, installationDepositTermsAccepted, user, tx, options);
   }

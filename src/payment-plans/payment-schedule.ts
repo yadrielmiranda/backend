@@ -346,16 +346,18 @@ export async function getPaymentSchedule(
     where: { id: estimateId },
     include: scheduleInclude,
   });
-  return estimate ? buildPaymentSchedule(await withCurrentPaymentPlan(db, estimate)) : null;
+  const schedule = estimate ? buildPaymentSchedule(await withCurrentPaymentPlan(db, estimate)) : null;
+  if (!schedule) return null;
+  // Presentation only. Keep persisted plan rows and signed terms unchanged.
+  return {
+    ...schedule,
+    rows: schedule.rows.map(row => ({
+      ...row, paidAndCredited: new Prisma.Decimal(row.paid).add(row.credit).toFixed(2),
+    })),
+  };
 }
 
-export async function installmentContext(
-  db: Prisma.TransactionClient,
-  estimateId: number,
-  sequence?: number,
-  preview = false,
-  allowAdvance = false,
-) {
+async function loadInstallmentSchedule(db: Prisma.TransactionClient, estimateId: number) {
   const persisted = await db.estimate.findUniqueOrThrow({
     where: { id: estimateId },
     include: scheduleInclude,
@@ -367,7 +369,27 @@ export async function installmentContext(
     throw new BadRequestException(
       'This estimate uses its original payment terms.',
     );
-  const schedule = buildPaymentSchedule(estimate)!;
+  return { persisted, estimate, snapshot, schedule: buildPaymentSchedule(estimate)! };
+}
+
+export type InstallmentPreviewReads = {
+  estimateId: number;
+  tx: Prisma.TransactionClient;
+  plan?: Awaited<ReturnType<typeof loadInstallmentSchedule>>;
+};
+
+export async function installmentContext(
+  db: Prisma.TransactionClient,
+  estimateId: number,
+  sequence?: number,
+  preview = false,
+  allowAdvance = false,
+  reads?: InstallmentPreviewReads,
+) {
+  const shared = preview && reads?.tx === db && reads.estimateId === estimateId ? reads : undefined;
+  const plan = shared?.plan ?? await loadInstallmentSchedule(db, estimateId);
+  if (shared) shared.plan = plan;
+  const { persisted, estimate, snapshot, schedule } = plan;
   if (!preview && schedule.materialRevisionPending)
     throw new ConflictException('Finish or cancel the pending material revision before paying an installment.');
   const row =

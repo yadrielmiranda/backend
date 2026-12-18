@@ -5,9 +5,9 @@ import { assertNetworkEstimateCanProceed } from '@/dealer-network/network-access
 import { assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
 import { assertEstimateNotCanceled } from '@/estimates/estimate-lifecycle-policy';
 import { assertNewPaymentAllowed, hasPendingCheckout } from '@/estimates/estimate-payment-expiry';
-import { decimalAmount, hasRefundHistory, paidPrincipal, remainingRefundBalance } from '@/payments/payment-accounting';
+import { decimalAmount, hasRefundHistory, paidPrincipal, remainingRefundBalance, type AccountedPayment } from '@/payments/payment-accounting';
 import { advanceProcessingComponents, buildInstallationProcessingShare, withInstallationProcessingShare, installmentProcessingComponents, refundedProcessingComponents, singleProcessingComponent, type ProcessingComponents } from '@/payments/processing-cost-snapshot';
-import { installmentContext, scheduleAmounts } from '@/payment-plans/payment-schedule';
+import { installmentContext, scheduleAmounts, type InstallmentPreviewReads } from '@/payment-plans/payment-schedule';
 import { assertCompleteEstimateCustomer } from '@/estimates/estimate-customer-details';
 import { calculateEstimateDiscount, discountedInstallationTotal, discountAllocations, estimateDiscountConfig } from '@/estimates/discounts/estimate-discount';
 import { internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
@@ -57,6 +57,40 @@ export const checkoutEstimateInclude = {
 } satisfies Prisma.EstimateInclude;
 type CheckoutEstimate = Prisma.EstimateGetPayload<{ include: typeof checkoutEstimateInclude }>;
 
+export function installationDepositPrincipal(
+  snapshot: Decimal.Value | { toString(): string },
+  discount: ReturnType<typeof calculateEstimateDiscount>,
+) {
+  const deposit = decimalAmount(snapshot);
+  return discount ? Decimal.min(deposit, discount.installation.total) : deposit;
+}
+
+// Receipts and reviewed credits count toward installation. Card fees never do.
+export function installationPaymentCredits(payments: readonly (AccountedPayment & { type: string })[]) {
+  let deposit = new Decimal(0);
+  let installation = new Decimal(0);
+  for (const payment of payments) {
+    if (payment.type !== PaymentType.INSTALLATION_DEPOSIT && payment.type !== PaymentType.INSTALLATION) continue;
+    const credited = paidPrincipal(payment).add(decimalAmount(payment.refundCreditAmount));
+    if (payment.type === PaymentType.INSTALLATION_DEPOSIT) deposit = deposit.add(credited);
+    else installation = installation.add(credited);
+  }
+  return { deposit, installation, total: deposit.add(installation) };
+}
+
+// Owned by one preview loop. Writes always read the current state under their own lock.
+export type CheckoutPreviewReads = InstallmentPreviewReads & {
+  estimate?: CheckoutEstimate;
+  surchargeFraction?: Decimal;
+};
+
+async function readSurchargeFraction(tx: Prisma.TransactionClient) {
+  const parameter = await tx.globalParameter.findUnique({
+    where: { key: GlobalParameterKey.CARD_SURCHARGE_PERCENT },
+  });
+  return new Decimal(parameter?.value.toString() ?? 0);
+}
+
 export async function getCheckoutPaymentContext(
   estimateId: number,
   type: PaymentType,
@@ -64,17 +98,20 @@ export async function getCheckoutPaymentContext(
   installationDepositTermsAccepted: boolean | undefined,
   user: AuthUser,
   tx: Prisma.TransactionClient,
-  options: { preview?: boolean; allowAdvance?: boolean } = {},
+  options: { preview?: boolean; allowAdvance?: boolean; reads?: CheckoutPreviewReads } = {},
   loadedEstimate?: CheckoutEstimate,
 ) {
   if (!options.preview) await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
-  const estimate = (options.preview ? loadedEstimate : undefined) ?? await tx.estimate.findUnique({
+  const shared = options.preview && options.reads?.tx === tx && options.reads.estimateId === estimateId
+    ? options.reads : undefined;
+  const estimate = (options.preview ? loadedEstimate ?? shared?.estimate : undefined) ?? await tx.estimate.findUnique({
     where: { id: estimateId },
     include: checkoutEstimateInclude,
   });
   if (!estimate || billingAccountId(estimate) !== user.id) {
     throw new NotFoundException(`Estimate #${estimateId} not found.`);
   }
+  if (shared) shared.estimate = estimate;
   const billing = billingEstimate(estimate);
   assertEstimateNotCanceled(estimate);
   await assertNetworkEstimateCanProceed(tx, estimate);
@@ -171,9 +208,7 @@ export async function getCheckoutPaymentContext(
         data: { depositTermsAcceptedAt: new Date() },
       });
     }
-    baseAmount = manualDiscount
-      ? Decimal.min(job.depositAmountSnapshot.toString(), manualDiscount.installation.total)
-      : new Decimal(job.depositAmountSnapshot.toString());
+    baseAmount = installationDepositPrincipal(job.depositAmountSnapshot, manualDiscount);
     paymentSequence = 1;
     description = `Non-refundable installation deposit — Estimate #${estimate.number}`;
   } else if (type === PaymentType.PERMIT) {
@@ -198,7 +233,7 @@ export async function getCheckoutPaymentContext(
     baseAmount = new Decimal(manualDiscount?.permit.total ?? job.permit.permitFeeSnapshot.toString()).add(additions.permit);
     description = `Permit Fee — Estimate #${estimate.number}`;
   } else if (type === PaymentType.INSTALLMENT) {
-    const installment = await installmentContext(tx, estimateId, sequence, Boolean(options.preview), Boolean(options.allowAdvance));
+    const installment = await installmentContext(tx, estimateId, sequence, Boolean(options.preview), Boolean(options.allowAdvance), shared);
     if (job && !options.preview) assertCompleteEstimateCustomer(estimate, 'installation-payment');
     requiresCityFeeAcceptance = installment.row.kind === 'CITY_FEE';
     if (requiresCityFeeAcceptance) cityFeeAmount = installment.row.amount;
@@ -271,14 +306,8 @@ export async function getCheckoutPaymentContext(
         'No approved installation quote is available.',
       );
     }
-    const paidInstallation = estimate.payments.filter(p => p.installationJobId === job.id &&
-      [PaymentType.INSTALLATION_DEPOSIT, PaymentType.INSTALLATION].includes(p.type as any));
-    const paidBase = new Decimal(
-      paidInstallation.reduce((sum, p) => sum.add(paidPrincipal(p)).add(decimalAmount(p.refundCreditAmount)), new Decimal(0)),
-    );
-    const paidBalance = estimate.payments.filter(p => p.installationJobId === job.id && p.type === PaymentType.INSTALLATION);
-    const paidBalanceBase = new Decimal(
-      paidBalance.reduce((sum, p) => sum.add(paidPrincipal(p)).add(decimalAmount(p.refundCreditAmount)), new Decimal(0)),
+    const { total: paidBase, installation: paidBalanceBase } = installationPaymentCredits(
+      estimate.payments.filter(p => p.installationJobId === job.id),
     );
     if (
       !['Preparing for pickup', 'Ready to pick up', 'Delivered'].includes(
@@ -352,10 +381,8 @@ export async function getCheckoutPaymentContext(
         'An approved installation quote is required.',
       );
     }
-    const paidInstallation = estimate.payments.filter(p => p.installationJobId === job.id &&
-      [PaymentType.INSTALLATION_DEPOSIT, PaymentType.INSTALLATION].includes(p.type as any));
-    const paidInstallationTotal = new Decimal(
-      paidInstallation.reduce((sum, p) => sum.add(paidPrincipal(p)).add(decimalAmount(p.refundCreditAmount)), new Decimal(0)),
+    const { total: paidInstallationTotal } = installationPaymentCredits(
+      estimate.payments.filter(p => p.installationJobId === job.id),
     );
     if (!estimate.paymentPlanSnapshot && paidInstallationTotal.lt(discountedInstallationTotal(estimate, job))) {
       throw new BadRequestException(
@@ -385,12 +412,8 @@ export async function getCheckoutPaymentContext(
       'Payment amount must be greater than zero.',
     );
 
-  const surchargeParameter = await tx.globalParameter.findUnique({
-    where: { key: GlobalParameterKey.CARD_SURCHARGE_PERCENT },
-  });
-  const surchargeFraction = new Decimal(
-    surchargeParameter?.value.toString() ?? 0,
-  );
+  const surchargeFraction = shared?.surchargeFraction ?? await readSurchargeFraction(tx);
+  if (shared) shared.surchargeFraction = surchargeFraction;
   if (surchargeFraction.lt(0) || surchargeFraction.gt(1)) {
     throw new BadRequestException(
       'Card surcharge must be stored as a decimal fraction between 0 and 1.',

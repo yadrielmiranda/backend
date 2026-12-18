@@ -14,7 +14,7 @@ import {
 } from '@nestjs/common';
 import { Request, Response } from 'express';
 import { PaymentsService } from './payments.service';
-import { CreateCheckoutSessionDto } from './dto/create-checkout-session.dto';
+import { CreateCheckoutSessionDto, PreviewPaymentDto } from './dto/create-checkout-session.dto';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { Public } from '@/auth/public.decorator';
 import { Roles } from '@/auth/roles.decorator';
@@ -49,6 +49,14 @@ export class PaymentsController {
   }
 
   @Public()
+  @Post('public/:token/preview')
+  previewPublicPayment(@Param('token') token: string, @Body() dto: CreatePublicCheckoutSessionDto) {
+    return this.payments.previewPublicPayment({
+      token, items: dto.items, customAmount: dto.customAmount, expectedBalance: dto.expectedBalance,
+    });
+  }
+
+  @Public()
   @Post('public/:token/checkout-session')
   createPublicCheckoutSession(
     @Param('token') token: string,
@@ -56,6 +64,7 @@ export class PaymentsController {
   ) {
     return this.payments.createCheckoutSessionForPublicToken({
       token,
+      confirmation: dto.confirmation,
       fulfillmentRevision: dto.fulfillmentRevision,
       type: dto.type,
       sequence: dto.sequence,
@@ -96,6 +105,15 @@ export class PaymentsController {
     });
   }
 
+  @Post('preview')
+  previewPayment(@Body() dto: PreviewPaymentDto, @Req() req: Request) {
+    return this.payments.previewPayment({
+      estimateId: dto.estimateId, type: dto.type, sequence: dto.sequence, sequences: dto.sequences,
+      payFullBalance: dto.payFullBalance, customAmount: dto.customAmount, expectedBalance: dto.expectedBalance,
+      manual: dto.manual, resumeSequence: dto.resumeSequence, user: req.user as AuthUser,
+    });
+  }
+
   // requiere login (guards globales ya aplican)
   @Post('checkout-session')
   async createCheckoutSession(
@@ -106,6 +124,7 @@ export class PaymentsController {
 
     return this.payments.createCheckoutSessionForEstimate({
       estimateId: dto.estimateId,
+      confirmation: dto.confirmation,
       fulfillmentRevision: dto.fulfillmentRevision,
       type: dto.type,
       sequence: dto.sequence,
