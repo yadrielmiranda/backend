@@ -1,9 +1,9 @@
 import { billingEstimate } from '@/dealer-network/dealer-network';
 import { changeOrderInstallments } from './change-order-installments';
 import { CANCELED_ESTIMATE, assertEstimateNotCanceled, hasEstimatePaymentHistory } from '@/estimates/estimate-lifecycle-policy';
-import { hasRefundHistory, isZeroConfirmation, paymentIsCovered } from '@/payments/payment-accounting';
+import { type AccountedPayment, hasRefundHistory, isZeroConfirmation, paymentIsCovered } from '@/payments/payment-accounting';
 import { BadRequestException, ConflictException } from '@nestjs/common';
-import { GlobalParameterKey, Prisma } from '@prisma/client';
+import { GlobalParameterKey, type PaymentType, Prisma } from '@prisma/client';
 import { calculateEstimateDiscount } from '@/estimates/discounts/estimate-discount';
 import { internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
 import {
@@ -182,6 +182,12 @@ export function preOrderMaterialCredits(snapshot: PlanSnapshot, estimate: { orde
   };
 }
 
+// A separate City Fee or later installment can be payable without blocking release.
+function blocksMaterialRelease(row: ReturnType<typeof allocateSchedule>['rows'][number]) {
+  return row.kind !== 'CITY_FEE' && ['ORDER', 'RELEASE'].includes(row.milestone) &&
+    (row.status === 'REVIEW' || Number(row.balance) !== 0);
+}
+
 export function buildPaymentSchedule(estimate: any) {
   const stored = paymentPlanForEstimate(estimate);
   if (!stored) return null;
@@ -303,15 +309,7 @@ export function buildPaymentSchedule(estimate: any) {
         : snapshot.locked
           ? 'Project total excludes the pending City Fee. It will be added as a separate adjustment; original installments remain unchanged.'
           : 'Amounts are preliminary until the City Fee is finalized.';
-  const canRelease =
-    Boolean(estimate.order) &&
-    allocation.rows.every(
-      (row) =>
-        // El City Fee independiente no condiciona la entrega ni la instalación.
-        row.kind === 'CITY_FEE' ||
-        !['ORDER', 'RELEASE'].includes(row.milestone) ||
-        (row.status !== 'REVIEW' && Number(row.balance) === 0),
-    );
+  const canRelease = Boolean(estimate.order) && !allocation.rows.some(blocksMaterialRelease);
   const materialRevisionPending = Boolean(estimate.materialRevisions?.some((revision: any) => revision.activeSlot === undefined || revision.activeSlot === 1));
   const estimateCanceled = estimate.status?.name === CANCELED_ESTIMATE;
   return {
@@ -534,6 +532,43 @@ export async function synchronizeScheduleChanges(
   });
 }
 
+type MilestonePaymentStatus = 'DUE' | 'REVIEW' | null;
+type LegacyPayment = AccountedPayment & { type: PaymentType };
+
+function legacyMilestoneTypes(milestone: 'RELEASE' | 'INSTALL'): PaymentType[] {
+  return milestone === 'RELEASE' ? ['MATERIAL'] : ['INSTALLATION', 'INSTALLATION_DEPOSIT'];
+}
+
+// Legacy orders have no installments. Only an unresolved refund reopens this gate.
+export function legacyMilestonePaymentStatus(
+  payments: readonly LegacyPayment[],
+  milestone: 'RELEASE' | 'INSTALL',
+): MilestonePaymentStatus {
+  const types = legacyMilestoneTypes(milestone);
+  let status: MilestonePaymentStatus = null;
+  for (const payment of payments) {
+    if (!types.includes(payment.type) || !(hasRefundHistory(payment) || payment.refundReviewPending) ||
+        paymentIsCovered(payment)) continue;
+    if (payment.refundReviewPending) return 'REVIEW';
+    status = 'DUE';
+  }
+  return status;
+}
+
+export function materialReleasePaymentStatus(
+  schedule: ReturnType<typeof buildPaymentSchedule>,
+  estimate: { status?: { name: string }; materialRevisions?: { id: number }[]; payments: readonly LegacyPayment[] },
+): MilestonePaymentStatus {
+  if (!schedule) {
+    if (estimate.status?.name === CANCELED_ESTIMATE || estimate.materialRevisions?.length) return null;
+    return legacyMilestonePaymentStatus(estimate.payments, 'RELEASE');
+  }
+  if (schedule.canRelease || schedule.materialRevisionPending || schedule.estimateCanceled) return null;
+  const blocked = schedule.rows.filter(blocksMaterialRelease);
+  if (blocked.some(row => row.status === 'REVIEW')) return 'REVIEW';
+  return blocked.some(row => row.status === 'DUE') ? 'DUE' : null;
+}
+
 export async function assertScheduleMilestone(
   db: Prisma.TransactionClient,
   estimateId: number,
@@ -542,9 +577,9 @@ export async function assertScheduleMilestone(
   const schedule = await getPaymentSchedule(db, estimateId);
   if (!schedule) {
     const payments = await db.payment.findMany({ where: { idEst: estimateId,
-      type: { in: milestone === 'RELEASE' ? ['MATERIAL'] : ['INSTALLATION', 'INSTALLATION_DEPOSIT'] },
+      type: { in: legacyMilestoneTypes(milestone) },
     } });
-    if (payments.some(p => (hasRefundHistory(p) || p.refundReviewPending) && !paymentIsCovered(p))) {
+    if (legacyMilestonePaymentStatus(payments, milestone)) {
       throw new BadRequestException('The required payment has a refund or balance under review. Resolve it before continuing.');
     }
   }

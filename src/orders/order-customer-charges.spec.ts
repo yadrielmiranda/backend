@@ -231,6 +231,79 @@ describe('Order customer installation prices', () => {
 });
 
 describe('Current material payment terms in order lists', () => {
+  it('keeps release status separate from City Fee, subsequent installments and unrelated reviews', async () => {
+    const { service, estimate, order, db } = fixture();
+    order.status.name = 'Awaiting release';
+    estimate.installationJob.quotes[0].status = 'APPROVED';
+    const adjustment = { sequence: 101, kind: 'CITY_FEE', milestone: 'ORDER', amount: '50' };
+    const plan = {
+      version: 1, definition: { withInstallation: [], withoutInstallation: [] },
+      locked: { rows: [
+        { sequence: 1, milestone: 'ORDER', amount: '200' },
+        { sequence: 2, milestone: 'RELEASE', amount: '200' },
+        { sequence: 3, milestone: 'INSTALL', amount: '100' },
+      ] },
+      adjustments: [adjustment],
+    };
+    Object.assign(estimate, { units: 1, paymentPlanSnapshot: plan, order: { id: order.id, status: order.status } });
+    const installment = { type: 'INSTALLMENT', status: 'PAID', sequence: 1, baseAmount: '200' };
+    const release = { ...installment, sequence: 2 };
+    estimate.payments.push(installment, release);
+    const assertStatus = async (status: 'DUE' | 'REVIEW' | null, canRelease: boolean) => {
+      db.estimate.findUnique.mockClear();
+      for (const actor of [{ id: 1, role: { name: 'operator' } }, { id: 7, role: { name: 'dealer' } }] as const) {
+        const [row] = await service.findAllForUser(actor);
+        expect(row).toMatchObject({ materialReleasePaymentStatus: status, paymentAnchor: 'estimate-payment' });
+        expect(row).not.toHaveProperty('paymentSchedule');
+        const detail = await service.findOneForUser(1, actor);
+        expect(detail).toMatchObject({ materialReleasePaymentStatus: status, paymentSchedule: { canRelease } });
+      }
+      expect(db.estimate.findUnique).toHaveBeenCalledTimes(2); // detail reads only
+    };
+    await assertStatus(null, true);
+    expect((await service.findOne(1)).paymentSchedule?.next).toMatchObject({ kind: 'CITY_FEE' });
+    const review = { refundReviewPending: true, refundReviewBaseAmount: '25', netPaidBaseAmount: '75', refundedAmount: '25' };
+    estimate.payments.push({ ...installment, sequence: 3, baseAmount: '100', ...review });
+    await assertStatus(null, true);
+    Object.assign(release, { ...review, netPaidBaseAmount: '175' });
+    await assertStatus('REVIEW', false);
+    Object.assign(release, { refundReviewPending: false });
+    await assertStatus('DUE', false);
+    Object.assign(release, { refundCreditAmount: '25' });
+    await assertStatus(null, true);
+    plan.adjustments.push({ ...adjustment, kind: undefined, milestone: 'ORDER', sequence: 102 });
+    await assertStatus('DUE', false);
+    for (const name of ['Preparing for pickup', 'Ready to pick up']) {
+      order.status.name = name;
+      await assertStatus('DUE', false);
+    }
+    Object.assign(estimate, { materialRevisions: [{ id: 17 }] });
+    expect((await service.findAll())[0]).toMatchObject({ materialReleasePaymentStatus: null, paymentAnchor: null });
+    expect(await service.findOne(1)).toMatchObject({ materialReleasePaymentStatus: null, paymentSchedule: { canRelease: false } });
+  });
+
+  it('only flags uncovered material refunds on historical orders without a plan', async () => {
+    const { service, estimate, order } = fixture();
+    order.status.name = 'Awaiting release';
+    const refund = { type: 'MATERIAL', status: 'PAID', baseAmount: '100', netPaidBaseAmount: '75', refundedAmount: '25' };
+    const check = async (status: 'DUE' | 'REVIEW' | null) => {
+      expect((await service.findAll())[0]).toMatchObject({ materialReleasePaymentStatus: status });
+      expect(await service.findOne(1)).toMatchObject({ paymentSchedule: null, materialReleasePaymentStatus: status });
+    };
+    await check(null);
+    estimate.payments.push({ ...refund, type: 'EXTRA' }, { ...refund, type: 'DELIVERY', refundReviewPending: true });
+    await check(null);
+    estimate.payments.push(refund);
+    await check('DUE');
+    Object.assign(refund, { refundReviewPending: true });
+    await check('REVIEW');
+    Object.assign(refund, { refundReviewPending: false, refundCreditAmount: '25' });
+    await check(null);
+    Object.assign(refund, { refundCreditAmount: '0' });
+    estimate.status.name = 'Canceled';
+    await check(null);
+  });
+
   it.each(['UNPAID', 'PAID', 'REFUNDED'])('matches order details without changing %s history', async paymentStatus => {
     const snapshot = {
       version: 1, name: 'Half now', planId: 1,

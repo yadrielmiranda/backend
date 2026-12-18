@@ -88,7 +88,7 @@ describe('Material cart quote', () => {
     f.presentation.salePrice = D('4.10');
     f.db.globalParameter.findUnique.mockResolvedValue({ value: D('.075') });
     expect(await f.service.quoteCart(input, customer)).toEqual({
-      taxRate: '7.5', subtotalCents: 820, taxAmountCents: 62, totalCents: 882, previousTotal: '2.14',
+      taxRate: '7.5', subtotalCents: 820, taxAmountCents: 62, totalCents: 882, previousTotal: '2.14', checkoutError: null,
       lines: [{ presentationId: 1, quantity: 2, unitPriceCents: 410, lineTotalCents: 820 }],
     });
     expect(f.inventory.lockProducts).not.toHaveBeenCalled();
@@ -478,6 +478,65 @@ describe('Material purchase notifications and customer order history', () => {
     await expect(f.service.listCustomerOrders({ id: 5, role: { name: 'technician' } } as any)).rejects.toThrow('authorized');
     await f.service.list(admin, { q: ' MS-OLD ' });
     expect(f.db.materialSale.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: { OR: [{ code: { contains: 'MS-OLD' } }, { customerName: { contains: 'MS-OLD' } }, { customerEmail: { contains: 'MS-OLD' } }] }, take: 200 }));
+  });
+});
+
+describe('Material sale payment actions', () => {
+  const operator = { id: 10, role: { name: 'operator' as const } };
+  it.each([['0.30', false], ['0.49', false], ['0.50', true], ['999999.99', true], ['1000000', false]] as const)(
+    'shares card limits for %s across public and private views without restricting manual payment', async (balance, allowed) => {
+      const f = customerOrderFixture();
+      f.sale.total = D(balance).plus(1);
+      f.sale.paidAmount = D(1);
+      const publicSale = await f.service.getPublic(f.sale.publicToken);
+      const owner = await f.service.getCustomerOrder(1, customer);
+      for (const view of [publicSale, owner]) {
+        expect(view).toMatchObject({ canPayByCard: allowed, paymentStatus: 'PARTIAL' });
+        expect(view).not.toHaveProperty('canRecordPayment');
+        expect(view).not.toHaveProperty('canDeliver');
+        expect(view).not.toHaveProperty('canCancelSale');
+      }
+      expect(publicSale).not.toHaveProperty('canCancel');
+      expect(owner.canCancel).toBe(false);
+      expect(await f.service.get(1, admin)).toMatchObject({ canRecordPayment: true, canPayByCard: allowed, canDeliver: false, canCancelSale: false });
+      expect(await f.service.get(1, operator)).toMatchObject({ canRecordPayment: false, canPayByCard: allowed });
+      if (!allowed) {
+        expect(publicSale.checkoutError).toMatch(/between \$0.50/);
+        await expect(f.service.checkoutForPublic(f.sale.publicToken)).rejects.toThrow(publicSale.checkoutError!);
+      }
+      expect(f.db.materialPayment.create).not.toHaveBeenCalled();
+      expect(f.stripe.checkout.sessions.create).not.toHaveBeenCalled();
+    },
+  );
+  it('checks the current quote without reserving materials or preventing staff from taking a manual payment', async () => {
+    const f = cartFixture();
+    f.presentation.salePrice = D('0.20');
+    const quote = await f.service.quoteCart({ shownTaxRate: '7', lines: [{ presentationId: 1, quantity: 1, shownUnitPrice: 0.2 }] }, customer);
+    expect(quote.checkoutError).toContain('between $0.50');
+    expect(f.inventory.operation).not.toHaveBeenCalled();
+    f.sale.total = D('0.30');
+    const result = await f.service.recordPayment(1, { amount: 0.30, paymentMethod: 'CASH', fundsVerified: true, requestKey }, admin);
+    expect(result).toMatchObject({ canDeliver: true, canPayByCard: false, canRecordPayment: false, canCancelSale: false });
+  });
+  it('keeps unpaid expiry, resumable checkout and an unresolved attempt separate', async () => {
+    const f = customerOrderFixture();
+    f.sale.expiresAt = new Date(0);
+    expect(await f.service.get(1, admin)).toMatchObject({ canPayByCard: false, canRecordPayment: true, canCancelSale: true });
+    f.sale.paidAmount = D(2);
+    const p = f.pending();
+    expect(await f.service.get(1, admin)).toMatchObject({ canPayByCard: true, canRecordPayment: false });
+    Object.assign(p, { stripeSessionId: null, createdAt: new Date(0) });
+    expect(await f.service.get(1, admin)).toMatchObject({ canPayByCard: false, canRecordPayment: false });
+    expect(f.stripe.checkout.sessions.retrieve).not.toHaveBeenCalled();
+    expect(f.stripe.checkout.sessions.create).not.toHaveBeenCalled();
+  });
+  it('preserves the separate staff and customer cancellation rules after a full refund', async () => {
+    const f = customerOrderFixture();
+    Object.assign(f.pending(), { status: 'REFUNDED', refundedAmount: D(100) });
+    expect((await f.service.get(1, operator)).canCancelSale).toBe(true);
+    expect((await f.service.getCustomerOrder(1, customer)).canCancel).toBe(false);
+    f.sale.status = 'DELIVERED';
+    expect(await f.service.get(1, admin)).toMatchObject({ canPayByCard: false, canRecordPayment: false, canCancelSale: false, canDeliver: false });
   });
 });
 

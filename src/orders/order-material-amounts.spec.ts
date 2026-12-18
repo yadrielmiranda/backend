@@ -60,6 +60,31 @@ describe('order detail material amounts', () => {
   afterAll(async () => { await app.close(); });
   const detail = (id: number) => request(app.getHttpServer()).get('/orders/10').set('x-viewer', String(id));
 
+  it('keeps the release signal and payment link within the existing billing projection', async () => {
+    order = networkOrder();
+    Object.assign(order, { status: { name: 'Awaiting release' } });
+    order.estimate.payments.push({ type: 'MATERIAL', status: 'PAID', baseAmount: '250', netPaidBaseAmount: '225', refundedAmount: '25' });
+    const raw = { ...order, paymentAnchor: 'estimate-payment', materialReleasePaymentStatus: 'DUE' };
+    for (const id of [99, 98, 1, 2, 3]) {
+      const { body } = await detail(id).expect(200);
+      const viewer = { id, role: { name: id === 99 ? 'admin' : id === 98 ? 'operator' : 'dealer' } } as const;
+      const [listed] = presentApiResponse([raw], viewer);
+      for (const visible of [body, listed]) {
+        if (id === 3) expect(visible).not.toHaveProperty('materialReleasePaymentStatus');
+        else expect(visible.materialReleasePaymentStatus).toBe('DUE');
+        expect(visible.estimate.dealerNetwork.canPay).toBe(id === 2);
+      }
+      expect(listed.paymentAnchor).toBe(id === 3 ? null : 'estimate-payment');
+    }
+    const legacy = { ...raw, estimate: { ...order.estimate, dealerNetworkSnapshot: null } };
+    const owner = { id: 3, role: { name: 'client' } } as const;
+    expect(presentApiResponse(legacy, owner)).toMatchObject({ materialReleasePaymentStatus: 'DUE' });
+    for (const viewer of [undefined, { id: 3, role: { name: 'technician' as const } }, { id: 1, role: { name: 'dealer' as const } }]) {
+      expect(presentApiResponse(legacy, viewer)).not.toHaveProperty('materialReleasePaymentStatus');
+      expect(presentApiResponse(legacy, viewer).paymentAnchor).toBeNull();
+    }
+  });
+
   it.each([false, true])('uses one saved sale for price, promotion, tax and total, with discount %s', async discounted => {
     order = networkOrder(discounted);
     const saved = JSON.stringify(order);

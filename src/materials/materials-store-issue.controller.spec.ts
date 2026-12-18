@@ -11,6 +11,9 @@ describe('MaterialsStoreIssueController', () => {
     const issue = MaterialsStoreIssueController.prototype.internalUse;
     expect(Reflect.getMetadata(PATH_METADATA, issue)).toBe(':storeId/internal-use');
     expect(Reflect.getMetadata(METHOD_METADATA, issue)).toBe(RequestMethod.POST);
+    const preview = MaterialsStoreIssueController.prototype.preview;
+    expect(Reflect.getMetadata(PATH_METADATA, preview)).toBe(':storeId/internal-use/preview');
+    expect(Reflect.getMetadata(METHOD_METADATA, preview)).toBe(RequestMethod.POST);
   });
 
   it('forwards the selected store and authenticated actor', async () => {

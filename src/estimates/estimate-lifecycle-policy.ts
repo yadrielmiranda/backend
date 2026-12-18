@@ -2,6 +2,7 @@ import { ConflictException, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { isPrivileged } from '@/auth/utils/is-privileged';
+import { estimateDiscountConfig } from './discounts/estimate-discount';
 import {
   decimalAmount,
   paidPrincipal,
@@ -12,15 +13,12 @@ export const CANCELED_ESTIMATE = 'Canceled';
 export const CANCELED_ESTIMATE_MESSAGE =
   'This estimate is canceled. Reactivate and recalculate it before continuing.';
 
-export function assertEstimateLifecycleAccess(
-  estimate: { idUser: number } | null,
-  actor: AuthUser,
-) {
-  if (
-    !estimate ||
-    (!isPrivileged(actor) &&
-      !(actor.role?.name === 'dealer' && estimate.idUser === actor.id))
-  )
+function canManageEstimate(estimate: { idUser: number }, actor: AuthUser) {
+  return isPrivileged(actor) || (actor.role?.name === 'dealer' && estimate.idUser === actor.id);
+}
+
+export function assertEstimateLifecycleAccess(estimate: { idUser: number } | null, actor: AuthUser) {
+  if (!estimate || !canManageEstimate(estimate, actor))
     throw new NotFoundException('Estimate not found.');
 }
 
@@ -63,6 +61,40 @@ function hasPaymentHistory(payment: PaymentHistory): boolean {
 
 export function hasEstimatePaymentHistory(payments: PaymentHistory[]) {
   return payments.some(hasPaymentHistory);
+}
+
+type LifecyclePayment = PaymentHistory & {
+  stripeSessionId?: string | null;
+  stripePaymentIntentId?: string | null;
+};
+
+// An unpaid checkout can be closed during cancellation. Reactivation requires
+// all previous attempts to have been reconciled first.
+export function needsPaymentReconciliation(payments: LifecyclePayment[], action: 'cancel' | 'reactivate') {
+  return payments.some(p => action === 'cancel'
+    ? p.stripePaymentIntentId && !p.stripeSessionId
+    : p.status === 'PENDING' || p.stripeSessionId || p.stripePaymentIntentId);
+}
+
+export function estimateLifecycleAction(estimate: {
+  idUser: number;
+  status: { name: string };
+  order: unknown;
+  materialRevisions: { id: number }[];
+  payments: LifecyclePayment[];
+  promotionLockedAt?: Date | null;
+  manualDiscount?: unknown;
+}, actor: AuthUser): 'cancel' | 'reactivate' | null {
+  // Both reads select only the active revision and include receipt counts.
+  if (!canManageEstimate(estimate, actor) || estimate.order || estimate.materialRevisions?.length ||
+      hasEstimatePaymentHistory(estimate.payments)) return null;
+  if (estimate.status?.name === CANCELED_ESTIMATE) {
+    if (estimate.promotionLockedAt || estimateDiscountConfig(estimate.manualDiscount)?.lockedAt ||
+        needsPaymentReconciliation(estimate.payments, 'reactivate')) return null;
+    return 'reactivate';
+  }
+  return ['Active', 'Expired'].includes(estimate.status?.name) &&
+    !needsPaymentReconciliation(estimate.payments, 'cancel') ? 'cancel' : null;
 }
 
 type MaterialPayment = PaymentHistory & { type: string; stripeSessionId?: string | null };

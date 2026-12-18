@@ -11,6 +11,7 @@ import {
   CANCELED_ESTIMATE, assertEstimateLifecycleAccess, assertEstimateNotCanceled,
   assertNoEstimatePaymentHistory, hasEstimatePaymentHistory, isMaterialPaymentLocked,
   estimatePaymentLockSelect, paymentBlockingEstimateExpiry, paymentReceiptCount,
+  estimateLifecycleAction, needsPaymentReconciliation,
 } from './estimate-lifecycle-policy';
 import { firstPaymentExpiresAt } from './estimate-payment-expiry';
 import { canDeleteEstimateInstallation } from './estimate-deletion-policy';
@@ -169,6 +170,7 @@ type PieceWithRelations = Piece & {
 // incluyo order para que el front sepa si ya fue ordenado
 export type EstimateWithRelations = Estimate & {
   fulfillmentSummary?: ReturnType<typeof reportFulfillmentSummary>;
+  lifecycleAction?: ReturnType<typeof estimateLifecycleAction>;
   materialPaymentLocked?: boolean;
   firstPaymentExpiresAt?: Date | null;
   installationAllowsMaterialEdit?: boolean;
@@ -1073,6 +1075,7 @@ export class EstimatesService {
     return {
       ...(estimateResult as any),
       ...(proposed && { editorRevision: revision.revisedTotals }),
+      ...(viewer && { lifecycleAction: estimateLifecycleAction(estimate, viewer) }),
       firstPaymentExpiresAt: firstPaymentExpiresAt(estimate),
       ...(fulfillmentSummary && { fulfillmentSummary }),
       ...(operatorView && {
@@ -1174,6 +1177,7 @@ export class EstimatesService {
         firstPaymentExpiresAt: firstPaymentExpiresAt(estimate),
         ...estimatePaymentState(estimate.payments),
         ...paymentLinkReadiness,
+        ...(viewer && { lifecycleAction: estimateLifecycleAction(estimate, viewer) }),
         ...(projectShortcut && { paymentShortcut }),
         ...buildMaterialEarningsReportForRead(estimate),
         dealerNetwork: networkPresentation(estimate),
@@ -2587,7 +2591,7 @@ export class EstimatesService {
           throw new BadRequestException('Only canceled estimates can be reactivated.');
         if (beforeEstimate.order) throw new BadRequestException('An estimate with an order cannot be reactivated.');
         assertNoEstimatePaymentHistory(beforeEstimate.payments);
-        if (beforeEstimate.payments.some(payment => payment.status === PaymentStatus.PENDING || payment.stripeSessionId || payment.stripePaymentIntentId))
+        if (needsPaymentReconciliation(beforeEstimate.payments, 'reactivate'))
           throw new BadRequestException('Reconcile the pending payment before reactivating this estimate.');
         await assertNoPendingMaterialRevision(tx, estimateId);
       } else if (statusName === 'Active') {

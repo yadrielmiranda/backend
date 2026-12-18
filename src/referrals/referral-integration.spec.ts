@@ -73,6 +73,29 @@ describe('Referral order creation and response privacy', () => {
     expect(adminResult.accounts[0].referralProfile).toEqual(terms);
   });
 
+  it('keeps withdrawal limits and payout requests on the personal client and dealer routes', async () => {
+    const guard = new RolesGuard(new Reflector());
+    const withdrawalRange = { minimum: '0.01', maximum: '70368744177664.01' };
+    const service = { dashboard: jest.fn(async () => ({ withdrawalRange })) };
+    const controller = new ReferralsController(service as any);
+    for (const handler of [ReferralsController.prototype.dashboard, ReferralsController.prototype.request]) {
+      for (const name of ['admin', 'operator', 'dealer', 'client', 'technician', undefined]) {
+        const user = name ? { id: 5, role: { name } } : undefined;
+        const context: any = {
+          getHandler: () => handler, getClass: () => ReferralsController,
+          switchToHttp: () => ({ getRequest: () => ({ user }) }),
+        };
+        expect(guard.canActivate(context)).toBe(name === 'client' || name === 'dealer');
+      }
+    }
+    for (const name of ['client', 'dealer'] as const) {
+      const user = { id: name === 'dealer' ? 7 : 8, role: { name } };
+      const result = await controller.dashboard({ user });
+      expect(service.dashboard).toHaveBeenLastCalledWith(user.id, 0, 0, 0);
+      expect(presentApiResponse(result, user)).toEqual({ withdrawalRange });
+    }
+  });
+
   it('only permits administrators to view or change role defaults and individual exceptions', () => {
     const guard = new RolesGuard(new Reflector());
     for (const handler of [ReferralsController.prototype.list, ReferralsController.prototype.listUsers,

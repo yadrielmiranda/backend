@@ -4,7 +4,7 @@ import { decimalAmount, hasRefundHistory, paidPrincipal, remainingRefundBalance,
 import { buildMaterialEarningsReportForRead, referralReportMaterialRelations, referralReportOrderInclude } from '@/referrals/referral-report';
 import { buildDetailProfitReport } from '@/common/material-profit-presentation';
 import { buildNetworkProfitBreakdown } from '@/common/network-profit-breakdown';
-import { assertScheduleMilestone, buildPaymentSchedule, getPaymentSchedule, withCurrentPaymentPlan } from '@/payment-plans/payment-schedule';
+import { assertScheduleMilestone, buildPaymentSchedule, getPaymentSchedule, materialReleasePaymentStatus, withCurrentPaymentPlan } from '@/payment-plans/payment-schedule';
 // @/orders/orders.service.ts
 import {
   Injectable,
@@ -151,6 +151,14 @@ function withOrderEstimateSummary(estimate: Prisma.OrderGetPayload<{ include: ty
   };
 }
 
+function releasePaymentSummary(
+  order: { status: { name: string }; estimate: Parameters<typeof materialReleasePaymentStatus>[1] },
+  schedule: ReturnType<typeof buildPaymentSchedule>,
+) {
+  if (!['Awaiting release', 'Preparing for pickup', 'Ready to pick up'].includes(order.status?.name)) return {};
+  return { materialReleasePaymentStatus: materialReleasePaymentStatus(schedule, order.estimate) };
+}
+
 async function withOrderListSummary(db: Prisma.TransactionClient, order: Prisma.OrderGetPayload<{ include: typeof orderListInclude }>, viewer?: AuthUser) {
   const job = order.estimate.installationJob;
   const reportQuote = job?.quotes.find(quote => quote.status !== 'REJECTED');
@@ -200,6 +208,7 @@ async function withOrderListSummary(db: Prisma.TransactionClient, order: Prisma.
       ? orderFulfillmentPresentation(order.estimateFulfillment) : null,
     ...earningsReport,
     networkProfitBreakdown: earningsReport.earningsReview ? null : buildNetworkProfitBreakdown(order.estimate, order),
+    ...releasePaymentSummary(order, schedule),
     paymentAnchor,
     estimate: {
       ...estimateResult,
@@ -253,12 +262,15 @@ export class OrdersService {
     });
 
     if (!order) throw new NotFoundException(`Order with ID #${id} not found.`);
+    const profitReport = await buildDetailProfitReport(this.prisma, { ...order.estimate, order });
+    const paymentSchedule = await getPaymentSchedule(this.prisma, order.idEst);
     return {
       ...order,
       ...(viewer && { deliveries: deliveryPickupActions(order, viewer, true) }),
       estimateFulfillment: orderFulfillmentPresentation(order.estimateFulfillment),
-      ...await buildDetailProfitReport(this.prisma, { ...order.estimate, order }),
-      paymentSchedule: await getPaymentSchedule(this.prisma, order.idEst),
+      ...profitReport,
+      ...releasePaymentSummary(order, paymentSchedule),
+      paymentSchedule,
       estimate: withOrderEstimateSummary(order.estimate),
     };
   }
@@ -891,6 +903,7 @@ export class OrdersService {
         ? orderFulfillmentPresentation(order.estimateFulfillment) : null,
       ...earnings,
       estimate,
+      ...releasePaymentSummary(order, paymentSchedule),
       paymentSchedule,
       deliveries: deliveryPickupActions(order, user, canSeeSelection).map((delivery) => ({
         ...delivery,

@@ -67,6 +67,56 @@ function fixture(count = 2) {
   return { service, inventory, prisma, tx, payload, quantity, db: () => db };
 }
 
+describe('Read-only material withdrawal previews', () => {
+  it('keeps reserved and explicitly requested boxes whole and projects only stock quantities', async () => {
+    const f = fixture();
+    f.db().reservations.push(
+      { productId: 1, presentationId: 12, storeId: 3, quantity: 2, status: 'CONFIRMED' },
+      { productId: 1, presentationId: 11, storeId: 3, quantity: 3, status: 'CONFIRMED' },
+      { productId: 1, presentationId: 12, storeId: 4, quantity: 1, status: 'CONFIRMED' },
+      { productId: 1, presentationId: 12, storeId: 3, quantity: 1, status: 'DRAFT' },
+    );
+    const before = clone(f.db());
+    const body = f.payload([{ productId: 1, presentationId: 11, quantity: 8 }, { productId: 1, presentationId: 12, quantity: 7 }]);
+    const expected = { storeId: 3, valid: true, limits: [
+      { productId: 1, presentationId: 11, quantity: 8, maximum: 9, baseUnits: 8, availableBaseQuantity: 93, onHand: 0, availableQuantity: 93 },
+      { productId: 1, presentationId: 12, quantity: 7, maximum: 7, baseUnits: 84, availableBaseQuantity: 93, onHand: 10, availableQuantity: 7 },
+    ], opened: [{ productId: 1, presentationId: 12, quantity: 1 }] };
+    expect(await f.service.preview(3, body, operator)).toEqual(expected);
+    expect(await f.service.technicianPreview(3, body, technician)).toEqual(expected);
+    expect(f.db()).toEqual(before);
+    expect(f.tx.$queryRaw).not.toHaveBeenCalled();
+    await f.service.internalUse(3, body, operator);
+    expect(f.quantity(12)).toBe(2);
+    expect(f.quantity(11)).toBe(4);
+  });
+
+  it('returns limits but never promises openings for an impossible or stale selection', async () => {
+    const f = fixture();
+    const body = f.payload([{ productId: 1, presentationId: 11, quantity: 9 }, { productId: 1, presentationId: 12, quantity: 9 }]);
+    expect((await f.service.preview(3, body, admin)).valid).toBe(true);
+    f.db().reservations.push({ productId: 1, presentationId: 12, storeId: 3, quantity: 1, status: 'CONFIRMED' });
+    await expect(f.service.internalUse(3, body, admin)).rejects.toThrow(/Insufficient/);
+    expect(f.db().movements).toHaveLength(0);
+    expect(await f.service.preview(3, body, admin)).toMatchObject({ valid: false, opened: [], limits: [{ maximum: 0 }, { maximum: 8 }] });
+    expect(await f.service.preview(3, { lines: [body.lines[1]] }, admin)).toMatchObject({ valid: true, opened: [], limits: [{ maximum: 0 }, { maximum: 9 }] });
+  });
+
+  it('restricts each route, validates quantities, product membership and daily operation rules', async () => {
+    const f = fixture(), dto = f.payload();
+    await expect(f.service.preview(3, dto, technician)).rejects.toThrow(ForbiddenException);
+    await expect(f.service.preview(3, dto, client)).rejects.toThrow(ForbiddenException);
+    await expect(f.service.technicianPreview(3, dto, admin)).rejects.toThrow(ForbiddenException);
+    await expect(f.service.preview(3, { lines: [...dto.lines, ...dto.lines] }, admin)).rejects.toThrow(BadRequestException);
+    await expect(f.service.preview(3, { lines: [{ ...dto.lines[0], quantity: 1.5 }] }, admin)).rejects.toThrow(BadRequestException);
+    await expect(f.service.preview(3, { lines: [{ ...dto.lines[0], productId: 2 }] }, admin)).rejects.toThrow(BadRequestException);
+    f.db().products[0].allowBaseUnitOperations = false;
+    await expect(f.service.technicianPreview(3, dto, technician)).rejects.toThrow(/complete packages/);
+    f.db().stores[0].isActive = false;
+    await expect(f.service.preview(3, dto, operator)).rejects.toThrow(/inactive/);
+  });
+});
+
 describe('Atomic material store internal use', () => {
   it('rejects a restricted base or 1x-alias in a batch before issuing any other product', async () => {
     for (const isBase of [true, false]) {

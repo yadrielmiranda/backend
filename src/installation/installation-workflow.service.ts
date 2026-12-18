@@ -25,7 +25,7 @@ import { InstallationCoverageCalculationService, installationSurchargeCalculatio
 import { decimalAmount, paidPrincipal, paymentIsCovered, withReviewedBalance } from '@/payments/payment-accounting';
 
 import { aggregateInstallationProcessingCosts } from '@/payments/installation-processing-cost';
-import { assertScheduleMilestone, getPaymentSchedule, refreshScheduledInstallation } from '@/payment-plans/payment-schedule';
+import { assertScheduleMilestone, getPaymentSchedule, legacyMilestonePaymentStatus, refreshScheduledInstallation } from '@/payment-plans/payment-schedule';
 import { refreshMaterialProcessingCost } from '@/payments/processing-costs';
 import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger';
 import { withAgreementTransaction, type AgreementInstallmentNotices } from '@/contracts/agreement-content';
@@ -403,6 +403,44 @@ const jobInclude = {
 
 export type InstallationReviewJob = Prisma.InstallationJobGetPayload<{ include: typeof jobInclude }>;
 
+type InstallationDelivery = Pick<NonNullable<InstallationReviewJob['estimate']['order']>['deliveries'][number], 'type' | 'status'> & {
+  payment: Parameters<typeof paymentIsCovered>[0];
+};
+
+// Scheduling checks every outstanding exception. Starting also checks the
+// first non-canceled exception when its delivery was already completed.
+function deliveryCoveredForScheduling(deliveries: readonly InstallationDelivery[]) {
+  return !deliveries.some(delivery => delivery.type === DeliveryType.INSTALLATION_OVERRIDE &&
+    delivery.status !== DeliveryStatus.CANCELED && delivery.status !== DeliveryStatus.COMPLETED &&
+    !paymentIsCovered(delivery.payment));
+}
+
+function startDeliveryOverride<T extends InstallationDelivery>(deliveries: readonly T[]) {
+  return deliveries.find(delivery => delivery.type === DeliveryType.INSTALLATION_OVERRIDE &&
+    delivery.status !== DeliveryStatus.CANCELED);
+}
+
+function legacyStartCovered(job: InstallationReviewJob, approvedQuote: InstallationReviewJob['quotes'][number]) {
+  const paid = installationPaymentCredits(job.payments.filter(payment =>
+    payment.status === PaymentStatus.PAID || payment.netPaidBaseAmount != null));
+  return paid.total.gte(discountedInstallationTotal(job.estimate, { ...job, quotes: [approvedQuote] }));
+}
+
+function installationPaymentReadiness(
+  job: InstallationReviewJob,
+  schedule: Awaited<ReturnType<typeof getPaymentSchedule>>,
+) {
+  const covered = schedule ? schedule.canInstall : !legacyMilestonePaymentStatus(job.estimate.payments, 'INSTALL');
+  const deliveries = job.estimate.order?.deliveries ?? [];
+  const override = startDeliveryOverride(deliveries);
+  const approvedQuote = job.quotes.find(quote => quote.status === InstallationQuoteStatus.APPROVED);
+  return {
+    schedule: covered && deliveryCoveredForScheduling(deliveries),
+    start: covered && (!override || paymentIsCovered(override.payment)) && Boolean(approvedQuote &&
+      (schedule || legacyStartCovered(job, approvedQuote))),
+  };
+}
+
 @Injectable()
 export class InstallationWorkflowService {
   @Inject(PromotionsService)
@@ -568,6 +606,9 @@ export class InstallationWorkflowService {
     const credits = !paymentSchedule && !isInstallationCanceled(job) ? installationPaymentCredits(job.payments) : null;
     return {
       ...job,
+      ...(isPrivileged(user) && appointmentStages.INSTALLATION.includes(job.status) &&
+        !isInstallationCanceled(job) && job.estimate.status?.name !== CANCELED_ESTIMATE
+        ? { installationPaymentReadiness: installationPaymentReadiness(job, paymentSchedule) } : {}),
       payments: job.payments.map(withReviewedBalance),
       ...(credits ? { legacyPaymentSummary: {
         depositCredited: credits.deposit.toFixed(2),
@@ -5186,14 +5227,7 @@ export class InstallationWorkflowService {
       assertAppointmentStage(current, dto.type);
       if (installation) {
         await assertScheduleMilestone(tx, job.estimateId, 'INSTALL');
-        const unpaidDeliveryOverride = current.estimate.order?.deliveries.some(
-          (delivery) =>
-            delivery.type === DeliveryType.INSTALLATION_OVERRIDE &&
-            delivery.status !== DeliveryStatus.CANCELED &&
-            delivery.status !== DeliveryStatus.COMPLETED &&
-            !paymentIsCovered(delivery.payment),
-        );
-        if (unpaidDeliveryOverride) {
+        if (!deliveryCoveredForScheduling(current.estimate.order?.deliveries ?? [])) {
           throw new BadRequestException(
             'The delivery charge must be paid before scheduling installation.',
           );
@@ -5368,11 +5402,7 @@ export class InstallationWorkflowService {
         'The material order is required before installation can start.',
       );
     }
-    const deliveryOverride = order.deliveries.find(
-      (delivery) =>
-        delivery.type === DeliveryType.INSTALLATION_OVERRIDE &&
-        delivery.status !== DeliveryStatus.CANCELED,
-    );
+    const deliveryOverride = startDeliveryOverride(order.deliveries);
     if (
       deliveryOverride &&
       !paymentIsCovered(deliveryOverride.payment)
@@ -5397,19 +5427,8 @@ export class InstallationWorkflowService {
     if (!approvedQuote) {
       throw new BadRequestException('No approved installation quote exists.');
     }
-    const paidInstallation = job.payments
-      .filter(
-        (payment) =>
-          (payment.type === PaymentType.INSTALLATION_DEPOSIT ||
-            payment.type === PaymentType.INSTALLATION) &&
-          (payment.status === PaymentStatus.PAID || payment.netPaidBaseAmount != null),
-      )
-      .reduce(
-        (sum, payment) => sum.add(paidPrincipal(payment)).add(decimalAmount(payment.refundCreditAmount)),
-        new Decimal(0),
-      );
     const paymentSchedule = await assertScheduleMilestone(this.prisma, job.estimateId, 'INSTALL');
-    if (!paymentSchedule && paidInstallation.lt(discountedInstallationTotal(job.estimate, { ...job, quotes: [approvedQuote] }))) {
+    if (!paymentSchedule && !legacyStartCovered(job, approvedQuote)) {
       throw new BadRequestException(
         'Installation must be fully paid before work can start.',
       );

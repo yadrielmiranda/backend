@@ -2,7 +2,7 @@ import { Body, Controller, Get, Param, ParseIntPipe, Post, Query, Req } from '@n
 import type { Request } from 'express';
 import { Roles } from '@/auth/roles.decorator';
 import type { AuthUser } from '@/auth/types/auth-user.type';
-import { TechnicianMaterialStoreIssueDto } from './materials-store-issue.dto';
+import { MaterialStoreIssuePreviewDto, TechnicianMaterialStoreIssueDto } from './materials-store-issue.dto';
 import { MaterialsStoreIssueService } from './materials-store-issue.service';
 import { MaterialsStoreInventoryService } from './materials-store-inventory.service';
 
@@ -14,6 +14,11 @@ export class MaterialsTechnicianController {
   @Get('stores/:storeId/inventory')
   getInventory(@Param('storeId', ParseIntPipe) storeId: number, @Req() req: Request) {
     return this.inventory.getTechnicianInventory(storeId, req.user as AuthUser);
+  }
+
+  @Post('stores/:storeId/internal-use/preview')
+  preview(@Param('storeId', ParseIntPipe) storeId: number, @Body() dto: MaterialStoreIssuePreviewDto, @Req() req: Request) {
+    return this.issue.technicianPreview(storeId, dto, req.user as AuthUser);
   }
 
   @Post('stores/:storeId/internal-use')

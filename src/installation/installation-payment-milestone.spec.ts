@@ -1,4 +1,5 @@
 import type { AuthUser } from '@/auth/types/auth-user.type';
+import { presentApiResponse } from '@/common/response-privacy.interceptor';
 import { PlanSnapshot, planRows } from '@/payment-plans/payment-plan';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
 import { InstallationWorkflowController } from './installation-workflow.controller';
@@ -76,6 +77,75 @@ function fixture(releasePaid = true) {
 }
 
 describe('Installation scheduling follows the payment plan', () => {
+  const propose = { type: 'INSTALLATION', startsAt: '2026-09-25T13:00:00Z' } as const;
+  const override = (payment: object | null, status = 'PAYMENT_DUE') =>
+    ({ id: 15, type: 'INSTALLATION_OVERRIDE', status, payment });
+  const partialRefund = { status: 'PAID', originalBaseAmount: '100', netPaidBaseAmount: '75', refundedAmount: '25' };
+  const creditedRefund = { status: 'REFUNDED', originalBaseAmount: '100', netPaidBaseAmount: '0',
+    refundedAmount: '100', refundCreditAmount: '100' };
+
+  it.each([
+    ['partial refund', [override(partialRefund)], false, false],
+    ['under review', [override({ ...creditedRefund, refundReviewPending: true })], false, false],
+    ['approved credit', [override(creditedRefund)], true, true],
+    ['canceled delivery', [override(null, 'CANCELED')], true, true],
+    ['other deliveries', [{ ...override(null), type: 'STANDARD' }, { ...override(null), type: 'PRE_DELIVERY' }], true, true],
+    ['completed exception', [override(partialRefund, 'COMPLETED')], true, false],
+    ['later exception', [override(creditedRefund, 'COMPLETED'), override(null)], false, true],
+  ] as const)('returns the same payment checks as scheduling and starting for %s', async (_, deliveries, schedule, start) => {
+    const f = fixture();
+    f.job.status = 'SCHEDULED';
+    f.estimate.order.deliveries = deliveries;
+    f.tx.orderDelivery = { update: jest.fn() };
+    const result = await f.workflow.findJob(20, admin);
+    expect(result.installationPaymentReadiness).toEqual({ schedule, start });
+    expect(f.tx.estimate.findUnique).toHaveBeenCalledTimes(1);
+    const appointment = f.workflow.proposeAppointment(20, propose, admin);
+    if (schedule) await expect(appointment).resolves.toMatchObject({ status: 'SCHEDULING' });
+    else await expect(appointment).rejects.toThrow('delivery charge must be paid before scheduling');
+    f.job.status = 'SCHEDULED';
+    const begin = f.workflow.startJob(20, admin);
+    if (start) await expect(begin).resolves.toMatchObject({ status: 'IN_PROGRESS' });
+    else await expect(begin).rejects.toThrow('delivery charge must be paid before installation');
+  });
+
+  it('limits readiness to authorized staff and keeps cancellation and permit controls independent', async () => {
+    const f = fixture();
+    f.job.status = 'SCHEDULED';
+    f.job.permit.status = 'SUBMITTED';
+    const operator = { id: 7, role: { name: 'operator' } } as AuthUser;
+    const staff = await f.workflow.findJobByEstimate(32, operator);
+    expect(staff?.installationPaymentReadiness).toEqual({ schedule: true, start: true });
+    await expect(f.workflow.findJob(20, { ...operator, id: 19 })).rejects.toThrow('not found');
+    f.estimate.installationJob = undefined; // No circular test-only references across the HTTP boundary.
+    for (const role of ['dealer', 'client']) {
+      const owner = { id: 7, role: { name: role } } as AuthUser;
+      expect(await f.workflow.findJob(20, owner)).not.toHaveProperty('installationPaymentReadiness');
+      expect(presentApiResponse(staff, owner)).not.toHaveProperty('installationPaymentReadiness');
+    }
+    f.job.canceledAt = new Date();
+    expect(await f.workflow.findJob(20, admin)).not.toHaveProperty('installationPaymentReadiness');
+  });
+
+  it('checks the approved legacy amount only at start and the estimate refund guard at both steps', async () => {
+    const f = fixture();
+    f.job.status = 'SCHEDULED';
+    f.estimate.paymentPlanSnapshot = null;
+    f.job.payments = [{ type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250' }];
+    f.estimate.payments = [...f.job.payments, { type: 'MATERIAL', ...partialRefund }];
+    f.tx.payment = { findMany: jest.fn(async () => f.estimate.payments.filter(p => p.type !== 'MATERIAL')) };
+    const read = async () => (await f.workflow.findJob(20, admin)).installationPaymentReadiness;
+    expect(await read()).toEqual({ schedule: true, start: false });
+    await expect(f.workflow.startJob(20, admin)).rejects.toThrow('fully paid');
+    f.estimate.manualDiscount = { scope: 'MULTIPLE', installation: { type: 'AMOUNT', value: '100' } };
+    f.job.payments.push({ type: 'INSTALLATION', ...creditedRefund });
+    expect(await read()).toEqual({ schedule: true, start: true });
+    f.estimate.payments.push({ type: 'INSTALLATION', ...partialRefund });
+    expect(await read()).toEqual({ schedule: false, start: false });
+    await expect(f.workflow.proposeAppointment(20, propose, admin)).rejects.toThrow('refund or balance');
+    await expect(f.workflow.startJob(20, admin)).rejects.toThrow('refund or balance');
+  });
+
   it('uses the credited principal and the approved quote for legacy installation status without a plan', async () => {
     const f = fixture();
     f.job.estimate.paymentPlanSnapshot = null;
@@ -160,6 +230,7 @@ describe('Installation scheduling follows the payment plan', () => {
     expect((await f.workflow.findJob(20, admin)).status).toBe('INSTALLATION_PAYMENT_PENDING');
     await expect(f.workflow.proposeAppointment(20, { type: 'INSTALLATION', startsAt: '2026-09-25T13:00:00Z' }, admin)).rejects.toThrow('paid before scheduling');
     f.job.status = 'SCHEDULED';
+    expect((await f.workflow.findJob(20, admin)).installationPaymentReadiness).toEqual({ schedule: false, start: false });
     await expect(f.workflow.startJob(20, admin)).rejects.toThrow('installments required before installation');
     expect(f.tx.installationAppointment.create).not.toHaveBeenCalled();
     expect(f.tx.order.update).not.toHaveBeenCalled();

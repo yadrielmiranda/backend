@@ -12,6 +12,12 @@ export class MaterialStoreIssueLineDto {
   @IsInt() @Min(1) @Max(1000000) quantity: number;
 }
 
+export class MaterialStoreIssuePreviewDto {
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(1000)
+  @ValidateNested({ each: true }) @Type(() => MaterialStoreIssueLineDto)
+  lines: MaterialStoreIssueLineDto[];
+}
+
 export class TechnicianMaterialStoreIssueDto extends MaterialRequestDto {
   @IsArray() @ArrayMinSize(1) @ArrayMaxSize(1000)
   @ValidateNested({ each: true }) @Type(() => MaterialStoreIssueLineDto)

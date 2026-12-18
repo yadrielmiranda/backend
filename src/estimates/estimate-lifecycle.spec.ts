@@ -1,6 +1,7 @@
 import Decimal from 'decimal.js';
 import { PaymentType } from '@prisma/client';
 import { EstimatesService } from './estimates.service';
+import { estimateLifecycleAction } from './estimate-lifecycle-policy';
 import { BadRequestException } from '@nestjs/common';
 import { EstimatePieceCalculatorService, EstimatePieceDimensionsNotAllowedException } from './calculation/estimate-piece-calculator.service';
 import { PaymentsService } from '@/payments/payments.service';
@@ -13,6 +14,40 @@ import { withAgreementTransaction } from '@/contracts/agreement-content';
 import { applyNetworkPricing } from '@/dealer-network/dealer-network';
 
 const dealer: any = { id: 7, role: { name: 'dealer' } };
+
+describe('private estimate lifecycle actions', () => {
+  const draft = { idUser: 7, status: { name: 'Active' }, payments: [], order: null, materialRevisions: [] };
+  const canceled = { ...draft, status: { name: 'Canceled' } };
+  it('reflects access, status, order and active material revisions', () => {
+    for (const name of ['admin', 'operator']) {
+      expect(estimateLifecycleAction(draft, { id: 9, role: { name } } as any)).toBe('cancel');
+    }
+    for (const actor of [{ ...dealer, id: 8 }, { id: 7, role: { name: 'client' } }]) {
+      expect(estimateLifecycleAction(draft, actor)).toBeNull();
+    }
+    expect(estimateLifecycleAction({ ...draft, status: { name: 'Expired' } }, dealer)).toBe('cancel');
+    expect(estimateLifecycleAction(canceled, dealer)).toBe('reactivate');
+    expect(estimateLifecycleAction({ ...canceled, promotionLockedAt: new Date() }, dealer)).toBeNull();
+    for (const row of [draft, canceled]) {
+      expect(estimateLifecycleAction({ ...row, order: { id: 1 } }, dealer)).toBeNull();
+      expect(estimateLifecycleAction({ ...row, materialRevisions: [{ id: 3 }] }, dealer)).toBeNull();
+    }
+  });
+  it.each([
+    { status: 'PAID' }, { status: 'REFUNDED' }, { paidAt: '2026-09-01' }, { netPaidBaseAmount: '1' },
+    { refundedAmount: '10' }, { refundCreditAmount: '2' }, { refundReviewPending: true },
+    { status: 'PENDING', _count: { receipts: 1 } }, { stripePaymentIntentId: 'pi_pending' },
+  ])('suppresses both actions for history or unresolved payment %j', payment => {
+    for (const row of [draft, canceled]) {
+      expect(estimateLifecycleAction({ ...row, payments: [payment] }, dealer)).toBeNull();
+    }
+  });
+  it('leaves closing an unpaid checkout to cancellation only', () => {
+    const payments = [{ status: 'PENDING', stripeSessionId: 'cs_1' }];
+    expect(estimateLifecycleAction({ ...draft, payments }, dealer)).toBe('cancel');
+    expect(estimateLifecycleAction({ ...canceled, payments }, dealer)).toBeNull();
+  });
+});
 const plan = {
   version: 1,
   name: 'Half now',

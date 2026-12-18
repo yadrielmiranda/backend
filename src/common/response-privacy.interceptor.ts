@@ -38,7 +38,7 @@ const referralAdministration = new Set([
 const paymentPlanAdministration = new Set([
   'materialOnlyUpfront', 'materialOnlyUpfrontApplied',
 ]);
-const orderBillingFields = new Set(['amount', 'price', 'saleSubtotal', 'payment', 'paymentId']);
+const orderBillingFields = new Set(['amount', 'price', 'saleSubtotal', 'payment', 'paymentId', 'materialReleasePaymentStatus', 'paymentAnchor']);
 const installationAdministration = new Set([
   'earningsReview',
   'networkProfitBreakdown',
@@ -102,6 +102,7 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
     }
     const estimate: any = source.dealerNetworkSnapshot ? source : source.estimate?.dealerNetworkSnapshot ? source.estimate : null;
     const snapshot = estimate ? networkSnapshot(estimate) : null;
+    let canSeeOrderBilling = staff || ((dealer || user?.role?.name === 'client') && user.id === source.userId);
     if (snapshot) {
       const canPay = snapshot.payerType === 'ACCOUNT_OWNER' && user?.id === snapshot.billingAccountId;
       const internalMember = snapshot.nodes.some(node => node.id === user?.id && node.mode === 'INTERNAL');
@@ -120,6 +121,7 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
         else if (user?.id !== snapshot.nodes[0].id) source.dealerEarnings = null;
       }
       const canSeeBilling = staff || canPay || internalMember;
+      canSeeOrderBilling = canSeeBilling;
       if (input === value && canSeeBilling && 'idEst' in source) orderBillingNetwork = snapshot;
       if (listIndex != null && (staff || dealer) && canSeeBilling && snapshot.payerType === 'ACCOUNT_OWNER') {
         const order = 'idEst' in source ? source : estimate.order;
@@ -148,6 +150,11 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
         }
       }
     }
+    if (!canSeeOrderBilling && 'idEst' in source) {
+      delete source.materialReleasePaymentStatus;
+      // Keep the list marker used by addEstimateDisplayAmounts, but not the billing link.
+      if ('paymentAnchor' in source) source.paymentAnchor = null;
+    }
     if ('username' in source && source.role?.name === 'dealer') {
       source.networkAccessBlocked = networkAccessBlocked(source);
       source.networkSalesBlocked = networkSalesBlocked(source);
@@ -169,6 +176,7 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
         (user?.role?.name === 'admin' || !referralAdministration.has(key)) &&
         (user?.role?.name === 'admin' || !paymentPlanAdministration.has(key)) &&
         (staff || field !== 'doorDesignSnapshot' || key !== 'unitPrice') &&
+        (staff || key !== 'installationPaymentReadiness') &&
         (staff || dealer || key !== 'internalNote') &&
         (key !== 'participantProfits' || (dealer && field === 'dealerNetwork')) &&
         key !== 'listAmounts' && key !== 'editorRevision' && key !== 'editorAmounts' &&

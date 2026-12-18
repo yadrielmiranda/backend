@@ -157,12 +157,16 @@ describe('Estimate list payment-link fulfillment readiness', () => {
     const stored = row({ payments: [payment({ status: 'EXPIRED', _count: { receipts: 1 } })] });
     const f = fixture([stored]);
     const [result] = await f.service.estimates({});
+    expect(result).not.toHaveProperty('lifecycleAction');
     expect(result).not.toHaveProperty('paymentLinkFulfillmentReady');
     expect(f.prisma.estimate.findMany.mock.calls[0][0].include).not.toHaveProperty('fulfillment');
     expect(result.materialPaymentLocked).toBe(true);
     const { _count, ...storedPayment } = stored.payments[0];
     expect(result.payments).toEqual([storedPayment]);
     expect(stored.payments[0]._count.receipts).toBe(1);
+    const [privateRow] = presentApiResponse(await f.list(), dealer);
+    expect(privateRow.lifecycleAction).toBeNull();
+    expect(privateRow.payments[0]).not.toHaveProperty('_count');
   });
 
   it('keeps the list available for corrupt choices and preserves all existing response fields', async () => {
@@ -173,7 +177,8 @@ describe('Estimate list payment-link fulfillment readiness', () => {
     const baseline = await f.service.estimates({});
     const actual = await f.list();
     expect(actual.map(item => item.paymentLinkFulfillmentReady)).toEqual([false, true]);
-    expect(actual.map(({ paymentLinkFulfillmentReady, paymentShortcut, ...item }) => item)).toEqual(baseline);
+    expect(actual.map(item => item.lifecycleAction)).toEqual(['cancel', 'cancel']);
+    expect(actual.map(({ paymentLinkFulfillmentReady, paymentShortcut, lifecycleAction, ...item }) => item)).toEqual(baseline);
     expect(presentApiResponse(actual, dealer)[1].paymentLinkFulfillmentReady).toBe(true);
     expect(JSON.stringify(actual)).not.toContain('2 Customer St');
     expect(JSON.stringify(rows)).toBe(before);

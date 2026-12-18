@@ -2,7 +2,7 @@ import {
   BadRequestException, Body, ConflictException, Controller, Get, Injectable, Logger, Param, ParseIntPipe,
   Post, Req, ServiceUnavailableException,
 } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
+import { type CompanyProfitPlan, Prisma } from '@prisma/client';
 import { Transform } from 'class-transformer';
 import { Equals, IsInt, IsUUID, Max, Min, ValidateIf } from 'class-validator';
 import { isDeepStrictEqual } from 'node:util';
@@ -13,6 +13,18 @@ import { recoverCompanyProfitReceipts } from './company-profit-recovery';
 import { companyProfitPartnerRoles } from './company-profit-accounts';
 
 const baseRates = { materialImpactBps: 5000, authenticYadrielBps: 5000, installationImpactBps: 10000 } as const;
+
+// Keep the display projection out of the persisted plan and its idempotency snapshot.
+export function profitDisplayRules(plan: Pick<CompanyProfitPlan, keyof typeof baseRates>) {
+  return {
+    materialImpactBps: plan.materialImpactBps,
+    materialAuthenticBps: 10000 - plan.materialImpactBps,
+    authenticYadrielBps: plan.authenticYadrielBps,
+    authenticAnthonyBps: 10000 - plan.authenticYadrielBps,
+    installationImpactBps: plan.installationImpactBps,
+  };
+}
+
 function invalid(code: string) { return new BadRequestException({ code, message: code }); }
 function conflict(code: string) { return new ConflictException({ code, message: code }); }
 function missingSchema() {
@@ -113,7 +125,7 @@ export class CompanyProfitPlanService {
         ]);
         if (!enrollment) return { drafts: [], accounts: [], latestPublishedPlanId: null, schemaPending: true };
         return { drafts, accounts: accounts.map(a => ({ ...a, role: a.role.name })), latestPublishedPlanId: latest?.id ?? null,
-          firstConfirmedPlanId: enrollment.firstConfirmedPlanId };
+          firstConfirmedPlanId: enrollment.firstConfirmedPlanId, initialRules: profitDisplayRules(baseRates) };
       });
     } catch (error) {
       if (!editorMigrationMissing(error)) throw error;

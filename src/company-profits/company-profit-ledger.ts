@@ -24,7 +24,7 @@ type Receipt = Prisma.PaymentReceiptGetPayload<{ include: typeof receiptInclude 
 type Capture = { stripeChargeId: string; effectiveAt: Date };
 type OrderShares = Pick<CompanyProfitOrder, 'materialImpactBps' | 'authenticYadrielBps' | 'yadrielUserId' | 'anthonyUserId' | 'dealerUserId' | 'subdealerUserId'>;
 // The original ledger predated editable rates. Its fixed rule is the migration default.
-const originalRates = { materialImpactBps: 5000, authenticYadrielBps: 5000, installationImpactBps: 10000 };
+export const originalRates = { materialImpactBps: 5000, authenticYadrielBps: 5000, installationImpactBps: 10000 } as const;
 const omitEditorRates = { materialImpactBps: true, authenticYadrielBps: true, installationImpactBps: true } as const;
 type MaterialAmounts = { material: number; dealer: number; subdealer: number };
 type Balances = MaterialAmounts & { installation: number; impactPlus: number; yadriel: number; anthony: number };

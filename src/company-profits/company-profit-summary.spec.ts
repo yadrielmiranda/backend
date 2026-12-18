@@ -6,10 +6,14 @@ import * as request from 'supertest';
 import { RolesGuard } from '@/auth/guards/roles/roles.guard';
 import { ResponsePrivacyInterceptor } from '@/common/response-privacy.interceptor';
 import { CompanyProfitsController, CompanyProfitsService } from './company-profits.module';
+import { CompanyProfitPlanController, CompanyProfitPlanService } from './company-profit-plans';
 
 describe('Company profit statement totals', () => {
   let app: INestApplication;
   const query = jest.fn();
+  const plans = jest.fn();
+  const initialRules = { materialImpactBps: 5000, materialAuthenticBps: 5000, authenticYadrielBps: 5000,
+    authenticAnthonyBps: 5000, installationImpactBps: 10000 };
   const emptyHistory = () => ({ findMany: jest.fn(async () => []) });
   const payouts = { ...emptyHistory(), groupBy: jest.fn() };
   const allocations = { ...emptyHistory(), groupBy: jest.fn() };
@@ -25,18 +29,20 @@ describe('Company profit statement totals', () => {
       $queryRaw: query,
       companyProfitEnrollment: { findUnique: async ({ select }) => select ? {
         firstConfirmedPlan: { validatedAt: new Date(), yadrielUserId: 91, anthonyUserId: 92 },
-      } : null },
-      user: { findUnique: async ({ where: { id } }) => ({
+      } : { firstConfirmedPlanId: null } },
+      user: { ...emptyHistory(), findUnique: async ({ where: { id } }) => ({
         id, role: { name: 'dealer' }, dealerMode: id === 9 ? 'EXTERNAL' : 'INTERNAL',
         parentDealerId: [8, 10].includes(id) ? 7 : null, parentDealer: { parentDealerId: id === 10 ? 6 : null },
       }) },
-      companyProfitPlan: emptyHistory(), companyProfitCapture: emptyHistory(), companyProfitEntry: emptyHistory(),
+      companyProfitPlan: { findMany: plans, findFirst: async () => null },
+      companyProfitPlanDraft: emptyHistory(), companyProfitCapture: emptyHistory(), companyProfitEntry: emptyHistory(),
       companyProfitExpense: emptyHistory(), companyProfitPayout: payouts, companyProfitExpenseAllocation: allocations,
     };
     const module = await Test.createTestingModule({
-      controllers: [CompanyProfitsController],
+      controllers: [CompanyProfitsController, CompanyProfitPlanController],
       providers: [
         { provide: CompanyProfitsService, useValue: new CompanyProfitsService(db) },
+        { provide: CompanyProfitPlanService, useValue: new CompanyProfitPlanService(db) },
         { provide: APP_GUARD, useClass: RolesGuard },
       ],
     }).compile();
@@ -50,9 +56,37 @@ describe('Company profit statement totals', () => {
   });
   afterAll(async () => { await app?.close(); });
   beforeEach(() => {
+    plans.mockReset().mockResolvedValue([]);
     query.mockReset().mockImplementation(async sql => Array.isArray(sql) ? [{ total: 2 }] : []);
     payouts.groupBy.mockReset().mockResolvedValue([]);
     allocations.groupBy.mockReset().mockResolvedValue([]);
+  });
+
+  it('returns initial terms for setup and shows each published version independently to admins only', async () => {
+    const editor = await get('plans/editor').expect(200);
+    expect(editor.body.initialRules).toEqual(initialRules);
+    plans.mockResolvedValue([
+      { version: 3, materialImpactBps: 6201, authenticYadrielBps: 0, installationImpactBps: 10000 },
+      { version: 2, materialImpactBps: 0, authenticYadrielBps: 10000, installationImpactBps: 10000 },
+    ]);
+    const { body } = await get('admin').expect(200);
+    expect(body.plans.map(plan => plan.displayRules)).toEqual([
+      { ...initialRules, materialImpactBps: 6201, materialAuthenticBps: 3799, authenticYadrielBps: 0, authenticAnthonyBps: 10000 },
+      { ...initialRules, materialImpactBps: 0, materialAuthenticBps: 10000, authenticYadrielBps: 10000, authenticAnthonyBps: 0 },
+    ]);
+    for (const role of ['operator', 'dealer', 'client', 'technician']) {
+      await get('plans/editor', role).expect(403);
+      await get('admin', role).expect(403);
+    }
+    expect((await get('me', 'dealer', 7).expect(200)).body).not.toHaveProperty('plans');
+  });
+
+  it('restores the original fixed percentages only when reading a pre-editor ledger', async () => {
+    plans.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('missing column', {
+      code: 'P2022', clientVersion: 'test', meta: { column: 'materialImpactBps' },
+    })).mockResolvedValueOnce([{ version: 1 }]);
+    const { body } = await get('admin').expect(200);
+    expect(body.plans).toMatchObject([{ version: 1, displayRules: initialRules }]);
   });
 
   it('sums full per-account balances even on an empty history page, without offsetting another account', async () => {

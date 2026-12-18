@@ -33,6 +33,23 @@ const cents = (value: Prisma.Decimal | number | string) => {
 };
 const paymentBalance = (sale: { total: Prisma.Decimal; paidAmount: Prisma.Decimal }) => Prisma.Decimal.max(0, sale.total.minus(sale.paidAmount));
 const payable = (sale: Sale) => ['CONFIRMED', 'DELIVERED'].includes(sale.status);
+const cardRangeMessage = 'Stripe card payments must be between $0.50 and $999,999.99. Please contact the store for another payment method.';
+const syncRequiredMessage = 'An administrator must sync Stripe payments for this sale before another payment can be opened.';
+const outsideCardRange = (amount: Prisma.Decimal) => amount.lt('0.50') || amount.gt('999999.99');
+const pendingCheckout = (sale: Sale) => sale.payments.find(p => p.status === 'PENDING');
+const needsCheckoutSync = (payment: MaterialPayment) =>
+  !payment.stripeSessionId && Date.now() - payment.createdAt.getTime() > 23 * 3600000;
+const deliveryBalanceDue = (sale: Sale) => sale.requireFullPayment && paymentBalance(sale).gt(0);
+
+// Used on reads and again under the sale lock. Reads never contact Stripe.
+function checkoutBlock(sale: Sale, balance: Prisma.Decimal, pending?: MaterialPayment) {
+  if (!payable(sale)) return 'This sale is not available for payment.';
+  if (sale.paidAmount.eq(0) && sale.expiresAt && sale.expiresAt <= new Date()) return 'This online reservation has expired. Start a new order after its inventory is released.';
+  if (balance.lte(0)) return 'This sale is already paid.';
+  if (outsideCardRange(balance)) return cardRangeMessage;
+  if (pending && needsCheckoutSync(pending)) return syncRequiredMessage;
+  return null;
+}
 const stripeId = (value: string | { id: string } | null | undefined) => typeof value === 'string' ? value : value?.id;
 const shoppingRoles = ['admin', 'operator', 'client', 'dealer'];
 const customerCheckoutRoles = ['client', 'dealer'];
@@ -79,10 +96,21 @@ export class MaterialsSalesService {
     if (!sale || sale.status === 'DRAFT') throw new NotFoundException('Material sale not found.');
     return sale;
   }
-  private view(sale: Sale, publicView = false) {
+  private view(sale: Sale, staff?: AuthUser) {
+    const publicView = !staff;
     const balance = paymentBalance(sale);
+    const pending = pendingCheckout(sale);
+    const confirmed = sale.status === 'CONFIRMED';
+    const checkoutError = confirmed && balance.gt(0) ? checkoutBlock(sale, balance, pending) : null;
     return {
       id: sale.id, code: sale.code, status: sale.status,
+      canPayByCard: confirmed && balance.gt(0) && !checkoutError,
+      checkoutError,
+      ...(staff && {
+        canRecordPayment: staff.role.name === 'admin' && confirmed && balance.gt(0) && !pending,
+        canDeliver: confirmed && !deliveryBalanceDue(sale),
+        canCancelSale: (confirmed || sale.status === 'DRAFT') && sale.paidAmount.eq(0),
+      }),
       customerName: sale.customerName, customerEmail: sale.customerEmail, customerPhone: sale.customerPhone,
       subtotal: sale.subtotal.toFixed(2), discountAmount: sale.discountAmount.toFixed(2), taxRate: sale.taxRate.toString(),
       taxAmount: sale.taxAmount.toFixed(2), total: sale.total.toFixed(2), paidAmount: sale.paidAmount.toFixed(2), balance: balance.toFixed(2),
@@ -98,10 +126,10 @@ export class MaterialsSalesService {
     this.staff(actor);
     const q = String(query.q ?? '').trim().slice(0, 200);
     const where: Prisma.MaterialSaleWhereInput = q ? { OR: [{ code: { contains: q } }, { customerName: { contains: q } }, { customerEmail: { contains: q } }] } : {};
-    return (await this.prisma.materialSale.findMany({ where, include: includeSale, orderBy: { id: 'desc' }, take: 200 })).map(s => this.view(s));
+    return (await this.prisma.materialSale.findMany({ where, include: includeSale, orderBy: { id: 'desc' }, take: 200 })).map(s => this.view(s, actor));
   }
-  async get(id: number, actor: AuthUser) { this.staff(actor); return this.view(await this.sale(this.prisma, id)); }
-  async getPublic(token: string) { return this.view(await this.tokenSale(token), true); }
+  async get(id: number, actor: AuthUser) { this.staff(actor); return this.view(await this.sale(this.prisma, id), actor); }
+  async getPublic(token: string) { return this.view(await this.tokenSale(token)); }
 
   async searchCustomers(actor: AuthUser, query: { q?: string } = {}) {
     this.staff(actor);
@@ -127,7 +155,7 @@ export class MaterialsSalesService {
     return sale.paidAmount.gt(0) || sale.payments.some(payment => payment.status === 'PAID' || payment.paidAt || payment.refundedAmount.gt(0));
   }
   private customerOrderView(sale: Sale) {
-    return { ...this.view(sale, true), publicUrl: `${this.frontend()}/public/material-sales/${sale.publicToken}`, canCancel: sale.status === 'CONFIRMED' && !!sale.expiresAt && !this.hasReceivedPayment(sale) };
+    return { ...this.view(sale), publicUrl: `${this.frontend()}/public/material-sales/${sale.publicToken}`, canCancel: sale.status === 'CONFIRMED' && !!sale.expiresAt && !this.hasReceivedPayment(sale) };
   }
   async getCustomerOrder(id: number, actor: AuthUser) {
     this.customer(actor);
@@ -236,7 +264,7 @@ export class MaterialsSalesService {
           presentationId, quantity, unitPriceCents: cents(unitPrice), lineTotalCents: cents(lineTotal),
         })),
         taxRate: taxRate.toString(), subtotalCents: cents(subtotal), taxAmountCents: cents(taxAmount), totalCents: cents(total),
-        previousTotal,
+        previousTotal, checkoutError: outsideCardRange(total) ? cardRangeMessage : null,
       };
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
   }
@@ -332,7 +360,7 @@ export class MaterialsSalesService {
         subtotal, taxRate, taxAmount, total, status: 'CONFIRMED', confirmedAt: new Date(), expiresAt: new Date(Date.now() + 30 * 60000),
         requireFullPayment: true, createdById: actor.id, lines: { create: lines },
       }, include: includeSale });
-      return { ...this.view(sale, true), publicUrl: `${this.frontend()}/public/material-sales/${sale.publicToken}` };
+      return this.customerOrderView(sale);
     });
   }
 
@@ -398,7 +426,7 @@ export class MaterialsSalesService {
         note: dto.note?.trim() || null, subtotal, discountAmount: 0, taxRate, taxAmount, total, requireFullPayment: true,
         createdById: actor.id, lines: { create: lines },
       }, include: includeSale });
-      return this.view(sale);
+      return this.view(sale, actor);
     });
   }
 
@@ -406,7 +434,7 @@ export class MaterialsSalesService {
     this.staff(actor);
     return this.transaction(async tx => {
       const sale = await this.sale(tx, id, true);
-      if (sale.status === 'CONFIRMED' || sale.status === 'DELIVERED') return this.view(sale);
+      if (sale.status === 'CONFIRMED' || sale.status === 'DELIVERED') return this.view(sale, actor);
       if (sale.status !== 'DRAFT') throw new ConflictException('Only a draft sale can be confirmed.');
       if (!sale.store.isActive) throw new ConflictException('The Store is inactive.');
       const productIds = [...new Set(sale.lines.map(l => l.productId))];
@@ -427,7 +455,7 @@ export class MaterialsSalesService {
       } catch (error) { if (error instanceof MaterialStockError) throw new ConflictException(error.message); throw error; }
       await tx.materialSale.update({ where: { id }, data: { status: 'CONFIRMED', confirmedAt: new Date(), version: { increment: 1 } } });
       await this.audit(tx, id, actor.id, 'Material sale confirmed; inventory reserved.');
-      return this.view(await this.sale(tx, id));
+      return this.view(await this.sale(tx, id), actor);
     });
   }
 
@@ -435,13 +463,13 @@ export class MaterialsSalesService {
     this.staff(actor);
     return this.inventory.operation(requestKey, { id }, actor.id, 'SALE_DELIVERY', async tx => {
       const sale = await this.sale(tx, id, true);
-      if (sale.status === 'DELIVERED') return this.view(sale);
+      if (sale.status === 'DELIVERED') return this.view(sale, actor);
       if (sale.status !== 'CONFIRMED') throw new ConflictException('Only a confirmed sale can be delivered.');
-      if (sale.requireFullPayment && paymentBalance(sale).gt(0)) throw new ConflictException('Full payment is required before delivery.');
+      if (deliveryBalanceDue(sale)) throw new ConflictException('Full payment is required before delivery.');
       await this.inventory.deliverSale(tx, sale, requestKey, actor.id);
       await tx.materialSale.update({ where: { id }, data: { status: 'DELIVERED', deliveredAt: new Date(), version: { increment: 1 } } });
       await this.audit(tx, id, actor.id, 'Material sale delivered.');
-      return this.view(await this.sale(tx, id));
+      return this.view(await this.sale(tx, id), actor);
     });
   }
 
@@ -450,14 +478,14 @@ export class MaterialsSalesService {
     await this.cancelCheckout(id);
     return this.transaction(async tx => {
       const sale = await this.sale(tx, id, true);
-      if (sale.status === 'CANCELED') return this.view(sale);
+      if (sale.status === 'CANCELED') return this.view(sale, actor);
       if (sale.status === 'DELIVERED') throw new ConflictException('Delivered sales cannot be canceled.');
       if (sale.paidAmount.gt(0)) throw new ConflictException('This sale has received payments. Refund them before canceling.');
       if (sale.payments.some(p => p.status === 'PENDING')) throw new ConflictException('A Stripe payment is still processing. Try again after its final status is confirmed.');
       await this.inventory.lockProducts(tx, sale.lines.map(l => l.productId));
       await tx.materialSale.update({ where: { id }, data: { status: 'CANCELED', canceledAt: new Date(), version: { increment: 1 } } });
       await this.audit(tx, id, actor.id, 'Material sale canceled; inventory reservations released.');
-      return this.view(await this.sale(tx, id));
+      return this.view(await this.sale(tx, id), actor);
     });
   }
 
@@ -472,17 +500,17 @@ export class MaterialsSalesService {
       const existing = await tx.materialPayment.findUnique({ where: { requestKey: dto.requestKey } });
       if (existing) {
         if (existing.requestHash !== requestHash || existing.saleId !== id) throw new ConflictException('This payment request was already used for different information.');
-        return this.view(sale);
+        return this.view(sale, actor);
       }
       if (!payable(sale)) throw new ConflictException('Confirm the sale before receiving payment.');
-      if (sale.payments.some(p => p.status === 'PENDING')) throw new ConflictException('Close the active Stripe checkout before recording another payment.');
+      if (pendingCheckout(sale)) throw new ConflictException('Close the active Stripe checkout before recording another payment.');
       if (amount.gt(paymentBalance(sale))) throw new BadRequestException('The payment exceeds the outstanding balance.');
       const paidAt = dto.paidAt ? new Date(dto.paidAt) : new Date();
       if (!Number.isFinite(paidAt.getTime()) || paidAt.getTime() > Date.now() + 60000) throw new BadRequestException('The payment date cannot be in the future.');
       await tx.materialPayment.create({ data: { saleId: id, requestKey: dto.requestKey, requestHash, status: 'PAID', source: 'MANUAL', amount, paymentMethod: dto.paymentMethod, reference: dto.reference?.trim() || null, note: dto.note?.trim() || null, recordedById: actor.id, paidAt } });
       await this.refreshPaid(tx, id);
       await this.audit(tx, id, actor.id, `Material payment received: $${amount.toFixed(2)} (${dto.paymentMethod}).`);
-      return this.view(await this.sale(tx, id));
+      return this.view(await this.sale(tx, id), actor);
     });
   }
 
@@ -498,7 +526,7 @@ export class MaterialsSalesService {
         const session = await this.stripe.checkout.sessions.retrieve(payment.stripeSessionId);
         this.validateSession(payment, sale, session);
         await this.reconcileSession(session);
-      } else if (Date.now() - payment.createdAt.getTime() > 23 * 3600000) {
+      } else if (needsCheckoutSync(payment)) {
         await this.recoverUnlinkedCheckout(sale, payment, actor.id);
       }
     }
@@ -546,12 +574,11 @@ export class MaterialsSalesService {
   private async checkout(id: number): Promise<{ url: string; sessionId: string }> {
     const { sale, payment } = await this.transaction(async tx => {
       const sale = await this.sale(tx, id, true);
-      if (!payable(sale)) throw new ConflictException('This sale is not available for payment.');
-      if (sale.paidAmount.eq(0) && sale.expiresAt && sale.expiresAt <= new Date()) throw new ConflictException('This online reservation has expired. Start a new order after its inventory is released.');
       const balance = paymentBalance(sale);
-      if (balance.lte(0)) throw new ConflictException('This sale is already paid.');
-      if (balance.lt('0.50') || balance.gt('999999.99')) throw new BadRequestException('Stripe card payments must be between $0.50 and $999,999.99. Please contact the store for another payment method.');
-      let payment = sale.payments.find(p => p.status === 'PENDING');
+      let payment = pendingCheckout(sale);
+      const blocked = checkoutBlock(sale, balance, payment);
+      if (blocked === cardRangeMessage) throw new BadRequestException(blocked);
+      if (blocked) throw new ConflictException(blocked);
       if (!payment) {
         const key = randomUUID();
         payment = await tx.materialPayment.create({ data: { saleId: id, requestKey: key, requestHash: hash({ id, balance: balance.toFixed(2), key }), source: 'STRIPE', paymentMethod: 'CARD', amount: balance, expiresAt: new Date(Date.now() + 60 * 60000) } });
@@ -571,7 +598,7 @@ export class MaterialsSalesService {
 
   private async resolveCheckout(sale: Sale, payment: MaterialPayment): Promise<Stripe.Checkout.Session> {
     if (payment.stripeSessionId) return this.stripe.checkout.sessions.retrieve(payment.stripeSessionId);
-    if (Date.now() - payment.createdAt.getTime() > 23 * 3600000) throw new ConflictException('An administrator must sync Stripe payments for this sale before another payment can be opened.');
+    if (needsCheckoutSync(payment)) throw new ConflictException(syncRequiredMessage);
     const returnUrl = `${this.frontend()}/public/material-sales/${sale.publicToken}`;
     let session: Stripe.Checkout.Session;
     try {

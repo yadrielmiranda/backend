@@ -56,6 +56,11 @@ export function materialAvailability(state: MaterialStockState) {
   };
 }
 
+/** Limit for a single issue field. Other packages and loose units share the same stock. */
+export function materialWithdrawalMaximum(availableQuantity: number, remainingBaseUnits: number, multiplier: number) {
+  return Math.max(0, Math.min(1000000, availableQuantity, Math.floor(remainingBaseUnits / multiplier)));
+}
+
 /** Withdraw base units by opening the smallest available packages only when needed. */
 export function withdrawMaterial(state: MaterialStockState, presentationId: number, quantity: number) {
   if (!integer(quantity) || quantity < 1) throw new MaterialStockError('Quantity must be a positive whole number.');

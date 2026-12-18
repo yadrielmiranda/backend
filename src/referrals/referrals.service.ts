@@ -41,6 +41,16 @@ export function referralBalances(earned: Decimal.Value, available: Decimal.Value
   };
 }
 
+// Only new withdrawals are subject to today's limits. A retry may already
+// have reserved the amount, so the existing request must be resolved first.
+function withdrawalLimits(balances: ReturnType<typeof referralBalances>, minimumWithdrawal: string) {
+  return {
+    minimum: Decimal.max('0.01', minimumWithdrawal),
+    maximum: new Decimal(balances.adjustmentDebt).gt(0)
+      ? new Decimal(0) : Decimal.min(MAX_AMOUNT, balances.available),
+  };
+}
+
 export function referralSummary(
   rewards: Array<{ profileId: number; earnedAmount: string; availableAmount: string }>,
   payouts: Array<{ profileId: number; status: string; amount: string; bankFee: string }>,
@@ -203,7 +213,11 @@ export class ReferralsService {
         db.referralPayout.count({ where: { profileId: profile.id } }),
       ]);
       const details = bank ? this.bankCipher.decrypt(bank.encryptedDetails, `profile:${profile.id}`) : null;
-      return { profile: profileDto(profile), balances, minimumWithdrawal: settings?.minimumWithdrawal.toString() ?? '0.00',
+      const minimumWithdrawal = settings?.minimumWithdrawal.toString() ?? '0.00';
+      const { minimum, maximum } = withdrawalLimits(balances, minimumWithdrawal);
+      return { profile: profileDto(profile), balances, minimumWithdrawal,
+        withdrawalRange: bank && minimum.lte(maximum)
+          ? { minimum: minimum.toFixed(2), maximum: maximum.toFixed(2) } : null,
         bank: bank ? { holderName: details.holderName, holderType: bank.holderType, bankName: bank.bankName, accountType: bank.accountType,
           accountLast4: bank.accountLast4, routingLast4: details.routingNumber.slice(-4), updatedAt: bank.updatedAt } : null,
         referrals: referrals.map(row => ({ id: row.id, firstName: row.referredUser.firstName, joinedAt: row.createdAt,
@@ -268,8 +282,9 @@ export class ReferralsService {
       }
       const balances = await this.balances(db, profile.id);
       const settings = await db.referralSettings.findUnique({ where: { id: 1 } });
-      if (amount.lt(settings?.minimumWithdrawal.toString() ?? '0')) throw new BadRequestException('The requested amount is below the minimum withdrawal.');
-      if (amount.gt(balances.available) || new Decimal(balances.adjustmentDebt).gt(0))
+      const { minimum, maximum } = withdrawalLimits(balances, settings?.minimumWithdrawal.toString() ?? '0');
+      if (amount.lt(minimum)) throw new BadRequestException('The requested amount is below the minimum withdrawal.');
+      if (amount.gt(maximum))
         throw new BadRequestException('The requested amount exceeds your available referral earnings.');
       const bank = await db.referralBankAccount.findUnique({ where: { profileId: profile.id } });
       if (!bank) throw new BadRequestException('Add your US bank account before requesting a withdrawal.');

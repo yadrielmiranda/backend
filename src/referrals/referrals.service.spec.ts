@@ -32,10 +32,12 @@ function fixture() {
       findUnique: jest.fn(async ({ where }) => ({ ...roleDefaults.find(row => row.role === where.role) })),
       upsert: jest.fn(async ({ where, create }) => { const existing = roleDefaults.find(row => row.role === where.role); if (existing) return existing; roleDefaults.push(create); return create; }),
       update: jest.fn(async ({ where, data }) => { const row = roleDefaults.find(row => row.role === where.role); const revision = row.revision + data.revision.increment; Object.assign(row, data, { revision }); return row; }) },
-    referralReward: { findMany: jest.fn(async () => []), aggregate: jest.fn(async () => ({ _sum: { earnedAmount: new Decimal(funds), availableAmount: new Decimal(funds) } })) },
+    referralAttribution: { findMany: jest.fn(async () => []), count: jest.fn(async () => 0) },
+    referralReward: { count: jest.fn(async () => 0), findMany: jest.fn(async () => []), aggregate: jest.fn(async () => ({ _sum: { earnedAmount: new Decimal(funds), availableAmount: new Decimal(funds) } })) },
     referralSettings: { findUnique: jest.fn(async () => ({ minimumWithdrawal: new Decimal(0) })) },
     referralBankAccount: { findUnique: jest.fn(async () => bank) },
     referralPayout: {
+      findMany: jest.fn(async () => []), count: jest.fn(async () => 0),
       findUnique: jest.fn(async ({ where }) => payouts.find(p => where.id != null ? p.id === where.id : p.requestKey === where.requestKey) ?? null),
       aggregate: jest.fn(async ({ where }) => ({ _sum: { amount: payouts.filter(p => p.profileId === where.profileId &&
         (typeof where.status === 'string' ? p.status === where.status : where.status.in.includes(p.status)))
@@ -75,14 +77,50 @@ describe('referral withdrawal accounting', () => {
 
   it('keeps calculation settings out of the dashboard and generalizes pending-cost status', async () => {
     const f = fixture();
-    f.db.referralAttribution = { findMany: jest.fn(async () => []), count: jest.fn(async () => 0) };
     f.db.referralReward.count = jest.fn(async () => 1);
     f.db.referralReward.findMany.mockImplementation(async ({ select }) => select ? [] : [{ id: 10, createdAt: new Date(), reason: 'PENDING_REAL_COST', earnedAmount: new Decimal(20), terms: { percent: '20' }, attribution: { referredUser: { firstName: 'Client' } } }]);
-    f.db.referralPayout.findMany = jest.fn(async () => []); f.db.referralPayout.count = jest.fn(async () => 0);
     const result = await f.service.dashboard(7);
+    expect(result.withdrawalRange).toEqual({ minimum: '0.01', maximum: '200.00' });
+    expect(result.minimumWithdrawal).toBe('0');
     expect(Object.keys(result.profile).sort()).toEqual(['code', 'enabled', 'linkCreatedAt']);
     expect(result.rewards[0]).toMatchObject({ status: 'PENDING_REVIEW', reason: 'PENDING_REVIEW' });
     expect(result.rewards[0]).not.toHaveProperty('terms');
+  });
+
+  it.each([
+    ['0.01', '0', { minimum: '0.01', maximum: '0.01' }],
+    ['100.01', '100.01', { minimum: '100.01', maximum: '100.01' }],
+    ['100.00', '100.01', null],
+    ['0.00', '0.00', null],
+    ['10000000000000000.99', '70368744177664.01', { minimum: '70368744177664.01', maximum: '9999999999999999.99' }],
+  ] as const)('uses the available %s and configured minimum %s without changing either label', async (funds, minimum, expected) => {
+    const f = fixture();
+    f.setFunds(funds);
+    f.db.referralSettings.findUnique.mockResolvedValue({ minimumWithdrawal: new Decimal(minimum) });
+    const result = await f.service.dashboard(7);
+    expect(result.withdrawalRange).toEqual(expected);
+    expect(result.balances.available).toBe(funds);
+    expect(result.minimumWithdrawal).toBe(new Decimal(minimum).toString());
+    if (expected) {
+      await expect(f.service.requestPayout(7, { amount: expected.maximum, requestKey }))
+        .resolves.toMatchObject({ amount: new Decimal(expected.maximum).toString() });
+    }
+  });
+
+  it('returns no range without a bank or with debt, preserving the order of withdrawal errors', async () => {
+    const f = fixture();
+    f.db.referralBankAccount.findUnique.mockResolvedValue(null);
+    f.db.referralSettings.findUnique.mockResolvedValue({ minimumWithdrawal: new Decimal('100.01') });
+    expect((await f.service.dashboard(7)).withdrawalRange).toBeNull();
+    await expect(f.service.requestPayout(7, { amount: '100', requestKey })).rejects.toThrow('below the minimum');
+    await expect(f.service.requestPayout(7, { amount: '200.01', requestKey })).rejects.toThrow('exceeds your available');
+    await expect(f.service.requestPayout(7, { amount: '200', requestKey })).rejects.toThrow('Add your US bank');
+    f.db.referralBankAccount.findUnique.mockResolvedValue(f.bank);
+    f.payouts.push({ profileId: 3, status: 'PAID', amount: new Decimal('200.01') });
+    const result = await f.service.dashboard(7);
+    expect(result.balances.adjustmentDebt).toBe('0.01');
+    expect(result.withdrawalRange).toBeNull();
+    expect(f.db.referralPayout.create).not.toHaveBeenCalled();
   });
 
   it('validates a public referral code without returning or separately querying the referrer name', async () => {
@@ -153,6 +191,23 @@ describe('referral withdrawal accounting', () => {
     expect(referralBalances('300', '200', '50', '100')).toEqual({ pending: '100.00', available: '50.00', reserved: '50.00', paid: '100.00', adjustmentDebt: '0.00' });
     expect(referralBalances('20', '20', '10', '100')).toMatchObject({ available: '0.00', adjustmentDebt: '90.00' });
   });
+
+  it.each(['0.01', '70368744177664.01', '9999999999999999.99'])(
+    'keeps the full decimal amount %s and returns an existing request after funds and bank change', async amount => {
+      const f = fixture();
+      f.setFunds(amount);
+      f.db.referralSettings.findUnique.mockResolvedValue({ minimumWithdrawal: new Decimal(amount) });
+      const first = await f.service.requestPayout(7, { amount, requestKey });
+      expect(first.amount).toEqual(amount);
+      f.setFunds('0.00');
+      f.db.referralBankAccount.findUnique.mockResolvedValue(null);
+      f.db.referralSettings.findUnique.mockResolvedValue({ minimumWithdrawal: new Decimal('9999999999999999.99') });
+      expect((await f.service.dashboard(7)).withdrawalRange).toBeNull();
+      await expect(f.service.requestPayout(7, { amount, requestKey })).resolves.toEqual(first);
+      expect(f.db.referralPayout.create).toHaveBeenCalledTimes(1);
+      expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('keeps one account correction separate from another account available earnings in the admin summary', () => {
     expect(referralSummary([

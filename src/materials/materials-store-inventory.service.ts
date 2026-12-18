@@ -4,7 +4,8 @@ import { PrismaService } from '@/prisma/prisma.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { MaterialsInventoryService } from './materials-inventory.service';
 import { MaterialStoreCountDto } from './materials-store-inventory.dto';
-import { materialAvailability, MaterialStockError, MaterialStockState } from './materials-stock';
+import { materialAvailability, materialWithdrawalMaximum, MaterialStockError, MaterialStockState } from './materials-stock';
+import { allowsMaterialDailyOperation } from './materials-operation-policy';
 import { assertMaterialsTechnician } from './materials-technician-access';
 
 type Tx = Prisma.TransactionClient;
@@ -122,7 +123,9 @@ export class MaterialsStoreInventoryService {
         const quantity = totals.get(presentation.id)!;
         if (!presentation.isActive && !quantity.quantity && !quantity.reservedQuantity) return [];
         const { productId: _productId, ...fields } = presentation;
-        return [{ ...fields, quantity: quantity.quantity, reservedQuantity: quantity.reservedQuantity, availableQuantity: quantity.availableQuantity }];
+        const withdrawalMaximum = product.isActive && presentation.isActive && allowsMaterialDailyOperation(product, presentation)
+          ? materialWithdrawalMaximum(quantity.availableQuantity, availability.availableBaseQuantity, presentation.multiplier) : 0;
+        return [{ ...fields, quantity: quantity.quantity, reservedQuantity: quantity.reservedQuantity, availableQuantity: quantity.availableQuantity, withdrawalMaximum }];
       }),
     };
   }

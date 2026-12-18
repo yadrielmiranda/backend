@@ -9,8 +9,8 @@ import { Roles } from '@/auth/roles.decorator';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { PrismaModule } from '@/prisma/prisma.module';
 import { PrismaService } from '@/prisma/prisma.service';
-import { reconcileCompanyProfit } from './company-profit-ledger';
-import { CompanyProfitPlanController, CompanyProfitPlanService } from './company-profit-plans';
+import { originalRates, reconcileCompanyProfit } from './company-profit-ledger';
+import { CompanyProfitPlanController, CompanyProfitPlanService, profitDisplayRules } from './company-profit-plans';
 import { automaticProfitCutoff, CompanyProfitRecovery, recoverCompanyProfitReceipts } from './company-profit-recovery';
 import { CompanyProfitExpensesController, CompanyProfitExpensesService } from './company-profit-expenses';
 import { accountExpenseHistory, adminExpenseHistory, hasExpenseTables } from './company-profit-expense-statements';
@@ -71,7 +71,7 @@ async function readPlans(db: Prisma.TransactionClient, legacySchema: boolean) {
     id: true, version: true, ruleVersion: true, effectiveAt: true, validatedAt: true, retiredAt: true,
     enabled: true, yadrielUserId: true, anthonyUserId: true,
   } });
-  return legacy.map(plan => ({ ...plan, materialImpactBps: 5000, authenticYadrielBps: 5000, installationImpactBps: 10000 }));
+  return legacy.map(plan => ({ ...plan, ...originalRates }));
 }
 
 // Aggregate in MySQL so balances cover the complete ledger, independently of history pagination.
@@ -172,7 +172,8 @@ export class CompanyProfitsService {
             AND (r.stripePaymentIntentId = v.stripeReference OR r.stripeSessionId = v.stripeReference))
           ORDER BY v.observedAt DESC, v.paymentId DESC, v.stripeReference LIMIT ${pageSize + 1} OFFSET ${skip}` : [],
       ]);
-      return { plans, cutoffAt, recoveryIncomplete, pendingCount, receiptReviewCount, expensesAvailable, expenses: pageOf(expenses),
+      return { plans: plans.map(plan => ({ ...plan, displayRules: profitDisplayRules(plan) })),
+        cutoffAt, recoveryIncomplete, pendingCount, receiptReviewCount, expensesAvailable, expenses: pageOf(expenses),
         pendingCaptures: pageOf(pending), receiptReviews: pageOf(reviews), unverifiedPayments: pageOf(unverified),
         captures: pageOf(captures).map(c => ({ ...c, authenticSubtotal: c.yadriel.plus(c.anthony).toFixed(2) })),
         entries: pageOf(entries), payouts: pageOf(payouts), balances: accountBalances, summary: statementSummary(accountBalances),

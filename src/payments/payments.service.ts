@@ -3,7 +3,7 @@ import { networkSnapshot, billingAccountId } from '@/dealer-network/dealer-netwo
 import { ensureEstimateOrder, initialPaymentConfirmed, paymentEstimateInclude, reconcileRevisedOrder, type PaymentWithEstimate } from './estimate-order';
 import { estimateNewBusinessBlocked } from '@/dealer-network/network-access';
 import { assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
-import { CANCELED_ESTIMATE, assertNoEstimatePaymentHistory } from '@/estimates/estimate-lifecycle-policy';
+import { CANCELED_ESTIMATE, assertNoEstimatePaymentHistory, needsPaymentReconciliation } from '@/estimates/estimate-lifecycle-policy';
 import {
   assertNewPaymentAllowed, estimateExpiredError, firstPaymentExpired, firstPaymentExpiresAt, hasPendingCheckout,
 } from '@/estimates/estimate-payment-expiry';
@@ -761,7 +761,7 @@ export class PaymentsService {
       where: { idEst: estimateId }, include: { receipts: { select: { id: true }, take: 1 } },
     });
     assertNoEstimatePaymentHistory(payments);
-    if (payments.some(payment => payment.stripePaymentIntentId && !payment.stripeSessionId))
+    if (needsPaymentReconciliation(payments, 'cancel'))
       throw new ConflictException('A payment needs reconciliation before this estimate can be canceled.');
     const sessions: Stripe.Checkout.Session[] = [];
     const assertUnpaid = (session: Stripe.Checkout.Session) => {
