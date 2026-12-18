@@ -1,4 +1,6 @@
 import { buildPublicEstimateData } from './public-estimate-data';
+import { withPublicReportAmounts } from './public-report-amounts';
+import { projectTotal } from '../reporting/estimate-report-amounts';
 import { reportFulfillmentSummary } from '@/deliveries/estimate-fulfillment-policy';
 import { withCurrentPaymentPlan } from '@/payment-plans/payment-schedule';
 import { canShareEstimate } from './estimate-share-access';
@@ -7,7 +9,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { BrandingType, Prisma } from '@prisma/client';
+import { BrandingType } from '@prisma/client';
 import { randomUUID } from 'crypto';
 
 import { PrismaService } from '@/prisma/prisma.service';
@@ -220,18 +222,17 @@ export class EstimatePublicShareService {
     const report = buildPublicEstimateData(currentEstimate, branding, pieces, pricingMode);
     const summary = reportFulfillmentSummary(currentEstimate);
     if (report.publicProjectTotal != null && summary?.deliveryTotal != null) {
-      report.publicProjectTotal = new Prisma.Decimal(report.publicProjectTotal)
-        .plus(summary.deliveryTotal).toDecimalPlaces(2).toNumber();
+      report.publicProjectTotal = projectTotal(report.publicProjectTotal, 0, summary.deliveryTotal);
       // A material-only schedule would reveal the separate fee by subtraction.
       delete report.paymentSchedule;
       delete report.paymentPlanTerms;
     }
-    return {
+    return withPublicReportAmounts({
       ...report,
       ...(summary && { fulfillmentSummary: pricingMode === 'total'
         ? { choice: summary.choice, deliveryTotal: null } : summary }),
       externalDealerPresentation: buildExternalDealerPresentation(currentEstimate, branding),
-    };
+    });
   }
 
   private buildCustomerDisplayName(estimate: {

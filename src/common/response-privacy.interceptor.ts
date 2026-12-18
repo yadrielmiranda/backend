@@ -8,12 +8,17 @@ import { networkAccessBlocked, networkSalesBlocked, hasExistingBusiness } from '
 import { dealerParticipantProfits } from './network-profit-breakdown';
 import { dealerCompanyMaterialProfit } from './material-profit-presentation';
 import { dealerReportViewer } from '@/estimates/reporting/dealer-report-viewer';
+import { buildPrivateReportAmounts } from '@/estimates/reporting/estimate-report-amounts';
+import { buildEditorAmounts } from '@/estimates/reporting/estimate-editor-amounts';
+import { addEstimateDisplayAmounts } from '@/estimates/reporting/estimate-display-amounts';
+import { dealerServiceProfits } from '@/estimates/reporting/dealer-service-profits';
 
 // The discount response forwards an already filtered network through the global interceptor.
 // This server-only marker preserves its rows for the same viewer on that second pass.
 const participantProfitViewer = Symbol('participantProfitViewer');
 const companyProfitViewer = Symbol('companyProfitViewer');
 const materialPricingViewer = Symbol('materialPricingViewer');
+const editorViewer = Symbol('editorViewer');
 const privateProfitDetail = Symbol('privateProfitDetail');
 export const PrivateProfitDetail = (mode: true | 'estimateOwner' = true) => SetMetadata(privateProfitDetail, mode);
 
@@ -78,6 +83,7 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
     if (Array.isArray(input)) return input.map(prepareNetwork);
     if (!record(input)) return input;
     let source: any = { ...input };
+    if ('idUser' in source) delete source.reportAmounts;
     const priorViewer = source.dealerNetwork?.[participantProfitViewer];
     if (source.dealerNetwork?.participantProfits && (!dealer || !priorViewer || priorViewer.id !== user?.id || priorViewer.parentDealerId !== user?.parentDealerId)) {
       const { participantProfits: _discarded, ...network } = source.dealerNetwork;
@@ -151,6 +157,7 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
         (staff || field !== 'doorDesignSnapshot' || key !== 'unitPrice') &&
         (staff || dealer || key !== 'internalNote') &&
         (key !== 'participantProfits' || (dealer && field === 'dealerNetwork')) &&
+        key !== 'listAmounts' && key !== 'editorRevision' && key !== 'editorAmounts' &&
         key !== 'dealerCompanyMaterialProfit' && key !== 'materialPricing' &&
         key !== 'noteAttachments' && // Private file metadata is served only by the estimate-scoped attachment routes.
         (user?.role?.name === 'admin' || !installationAdministration.has(key)) &&
@@ -195,6 +202,33 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
       output.dealerCompanyMaterialProfit = value.dealerCompanyMaterialProfit;
     }
   }
+  // Derive display amounts only from the current viewer's projection. The
+  // discount endpoint forwards that projection through this interceptor again.
+  if (privateDetail && record(value) && Number.isInteger(user?.id) &&
+      ['admin', 'operator', 'dealer', 'client'].includes(user.role?.name)) {
+    if ('idUser' in value && 'priceT' in value && Array.isArray(value.pieces)) {
+      output.reportAmounts = buildPrivateReportAmounts(output, user);
+      const revision = user.role.name === 'admin' || user.role.name === 'dealer' || user.id === value.idUser
+        ? value.editorRevision : undefined;
+      output.editorAmounts = buildEditorAmounts(output, user, record(revision) ? revision : undefined);
+      Object.defineProperty(output.editorAmounts, editorViewer, {
+        value: { id: user.id, role: user.role.name, parentDealerId: user.parentDealerId },
+      });
+    } else if (record(value.editorAmounts)) {
+      const viewer = (value.editorAmounts as { [editorViewer]?: { id: number; role: string; parentDealerId?: number | null } })[editorViewer];
+      if (viewer?.id === user.id && viewer.role === user.role.name && viewer.parentDealerId === user.parentDealerId) {
+        output.editorAmounts = value.editorAmounts;
+      }
+    } else if ('idEst' in value && output.estimate && user.role.name !== 'client') {
+      output.serviceEarnings = dealerServiceProfits({
+        ...output.estimate,
+        dealerModeSnapshot: output.estimate.dealerModeSnapshot ?? output.dealerModeSnapshot,
+        dealerEarnings: output.dealerEarnings,
+        subdealerEarnings: output.subdealerEarnings,
+      });
+    }
+  }
+  addEstimateDisplayAmounts(output, user);
   return output;
 }
 

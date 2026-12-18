@@ -3,6 +3,8 @@ import { Prisma } from '@prisma/client';
 import { EstimatesService } from './estimates.service';
 import { EstimateCustomerChargesService } from './estimate-customer-charges.service';
 import { EstimatePieceCalculatorService } from './calculation/estimate-piece-calculator.service';
+import { EstimatesController } from './estimates.controller';
+import { presentApiResponse } from '@/common/response-privacy.interceptor';
 
 const admin: any = { id: 1, role: { name: 'admin' } };
 const dealer: any = { id: 7, role: { name: 'dealer' } };
@@ -70,6 +72,37 @@ function fixture() {
 }
 
 describe('Saved estimates when their owner changes role or dealer mode', () => {
+  it('previews customer sales tax using the same saved pieces as header save, without changing terms', async () => {
+    const f = fixture();
+    f.tx.branding = { findFirst: jest.fn().mockResolvedValue(null) };
+    f.tx.sysConf = { findMany: jest.fn().mockResolvedValue([]) };
+    Object.assign(f.estimate(), {
+      paymentPlanSnapshot: null, customerCharges: [], dealerModeSnapshot: 'EXTERNAL',
+      taxRate: '0', customerTaxRate: '0', customerTaxAmount: '0', customerTotalPayable: '100.60',
+      priceT: '80', rateT: '50', totalPayable: '80', customerPriceT: '100.60',
+      pieces: [{ id: 1, idSyst: 1, idConf: 1, qty: 2, price: '40', rate: '25', customerPrice: '50.30', dealerMarkup: '0.2575' }],
+    });
+    const original = JSON.stringify(f.estimate());
+    const controller = new EstimatesController(f.service, null, null, null);
+    const preview = (actor: typeof dealer, rate: string) => controller.getDiscount(1, { user: actor } as any, rate);
+    const result = await preview(dealer, '7.5');
+    const shown = presentApiResponse(result, dealer, true);
+    expect(shown.editorAmounts.customer).toMatchObject({ subtotal: 100.60, taxAmount: 7.55, total: 108.15 });
+    expect(shown.editorAmounts.customerProjectTotal).toBe(108.15);
+    expect(shown.materialPricing.at(-1).total).toBe('108.15');
+    expect(presentApiResponse(result, admin, true)).not.toHaveProperty('editorAmounts');
+    expect((await preview(admin, '0')).editorAmounts.customerProjectTotal).toBe(100.60);
+    await expect(preview(dealer, '-2')).rejects.toThrow('Invalid customer tax');
+    await expect(preview({ id: 7, role: { name: 'client' } }, '7')).rejects.toThrow('Forbidden');
+    await expect(preview({ id: 44, role: { name: 'dealer' } }, '7')).rejects.toThrow('not found');
+    expect(JSON.stringify(f.estimate())).toBe(original);
+    expect(f.tx.$transaction).not.toHaveBeenCalled();
+    expect(f.tx.estimate.update).not.toHaveBeenCalled();
+    expect(f.calculate).not.toHaveBeenCalled();
+    f.estimate().order = { id: 4 };
+    await expect(preview(dealer, '7')).rejects.toThrow('already has an order');
+  });
+
   it('lets dealer and administrator list an old client estimate without changing its terms or amounts', async () => {
     const f = fixture(), original = JSON.stringify(f.estimate());
     for (const actor of [dealer, admin]) {

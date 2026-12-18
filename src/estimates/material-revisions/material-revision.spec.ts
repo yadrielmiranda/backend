@@ -63,6 +63,43 @@ function serviceFixture(e = beforeMeasurement()) {
 }
 
 describe('Material revisions require a protected estimate', () => {
+  it('compares only visible fields for current and historical revisions without changing stored terms', async () => {
+    const f = serviceFixture(estimate());
+    const originalSummary = {
+      material: '100.60', installation: '400.21', servicesAndFees: '19.99',
+      projectTotal: '520.80', customerProjectTotal: '811.49', paid: '250.00',
+      balance: '270.80', approvedCredit: '0.00',
+    };
+    const revisedSummary = {
+      ...originalSummary, material: '100.61', servicesAndFees: '0.00',
+      projectTotal: '500.82', customerProjectTotal: '810.00', balance: '250.82',
+    };
+    const saved = { version: 2, id: 2, items: [], activeSlot: 1, status: 'DRAFT', originalSummary, revisedSummary };
+    f.rows.push(saved, { ...saved, id: 1, version: 1, activeSlot: null, status: 'APPLIED' });
+    const before = JSON.stringify(f.rows);
+    const { current, history } = await f.service.get(35, admin);
+    expect(current!.differences).toEqual({
+      material: '0.01', installation: '0.00', servicesAndFees: '-19.99', projectTotal: '-19.98',
+      customerProjectTotal: '-1.49', paid: '0.00', approvedCredit: '0.00', balance: '-19.98',
+    });
+    expect(history[0].differences).toEqual(current!.differences);
+    f.e.dealerNetworkSnapshot = {
+      version: 1, billingAccountId: 3, billingIndex: 0,
+      nodes: [{ id: 3, mode: 'EXTERNAL' }, { id: dealer.id, mode: 'EXTERNAL' }],
+    };
+    const limited = await f.service.get(35, dealer);
+    expect(limited.current!.differences).toEqual({ customerProjectTotal: '-1.49' });
+    expect(limited.history[0].differences).toEqual({ customerProjectTotal: '-1.49' });
+    expect(JSON.stringify(f.rows)).toBe(before);
+    f.e.dealerNetworkSnapshot = null;
+    f.e.user.role.name = 'client';
+    const direct = await f.service.get(35, { id: dealer.id, role: { name: 'client' } });
+    expect(direct.current!.differences).not.toHaveProperty('customerProjectTotal');
+    expect(direct.current!.differences?.projectTotal).toBe('-19.98');
+    f.rows[0].revisedSummary = null;
+    expect((await f.service.get(35, admin)).current!.differences).toBeNull();
+  });
+
   it('preserves a saved draft design frame and resolves a legacy draft link on recalculation', async () => {
     const f = serviceFixture();
     await f.service.begin(35, { reason: 'Add a garage door' }, admin);

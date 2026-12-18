@@ -7,19 +7,12 @@ import {
   estimateDiscountConfig,
 } from '../discounts/estimate-discount';
 import { buildEstimateInstallationSummary } from '../reporting/estimate-installation-summary';
+import { reportAmounts } from '../reporting/estimate-report-amounts';
 import {
   buildEstimateCustomerChargeSummary,
   isExternalDealerEstimate,
 } from '../estimate-customer-charges.summary';
 import type { CustomerReportPricingMode } from '../dto/create-estimate-public-token.dto';
-
-function numberValue(value: unknown) {
-  const n = Number(value ?? 0);
-  return Number.isFinite(n) ? n : 0;
-}
-function roundMoney(value: number) {
-  return Math.round((value + Number.EPSILON) * 100) / 100;
-}
 
 function publicEnergySnapshot(value: any) {
   if (!value || value.schemaVersion !== 1) return null;
@@ -63,13 +56,6 @@ export function buildPublicEstimateData(
     )
     ? calculatedCustomerChargesSummary
     : null;
-  const customerServiceTotal = fullCustomerChargesSummary
-    ? numberValue(fullCustomerChargesSummary.customerTotal)
-    : numberValue(fullInstallationSummary?.installationTotal) +
-      (fullInstallationSummary?.permitIncluded
-        ? numberValue(fullInstallationSummary.permitFee)
-        : 0) +
-      numberValue(fullInstallationSummary?.cityFee);
   const publicProjectTotalIncomplete = fullCustomerChargesSummary
     ? fullCustomerChargesSummary.customerTotalIncomplete
     : Boolean(
@@ -78,15 +64,15 @@ export function buildPublicEstimateData(
             (fullInstallationSummary.permitIncluded &&
               fullInstallationSummary.cityFee == null)),
       );
-  const publicProjectTotal = roundMoney(
-    numberValue(
-      customerDiscount?.material.total ?? estimate.customerTotalPayable,
-    ) +
-      customerServiceTotal -
-      numberValue(customerDiscount?.installation.discount) -
-      numberValue(customerDiscount?.permit.discount) -
-      numberValue(customerDiscount?.city.discount),
-  );
+  // Snapshots exclude delivery. The live link adds it separately after redaction.
+  const publicProjectTotal = pricingMode === 'total'
+    ? reportAmounts({
+        customerTotalPayable: estimate.customerTotalPayable,
+        installationSummary: fullInstallationSummary,
+        customerChargesSummary: fullCustomerChargesSummary,
+        manualDiscountSummary: customerDiscount,
+      }).customerProjectTotal
+    : undefined;
   // When a dealer sets customer prices, keep status/scope metadata while
   // removing company installation costs from the public response.
   const hideSystemInstallationPrices = Boolean(fullCustomerChargesSummary);
@@ -199,8 +185,7 @@ export function buildPublicEstimateData(
     installationSummary,
     customerChargesSummary,
     publicPricingMode: pricingMode,
-    publicProjectTotal:
-      pricingMode === 'total' ? publicProjectTotal : undefined,
+    publicProjectTotal,
     publicProjectTotalIncomplete:
       pricingMode === 'total' ? publicProjectTotalIncomplete : undefined,
 

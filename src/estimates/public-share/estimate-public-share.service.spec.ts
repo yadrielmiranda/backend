@@ -2,6 +2,7 @@ import { EstimatePublicShareService } from './estimate-public-share.service';
 import { buildPublicEstimateData } from './public-estimate-data';
 import { EstimateCustomerChargesService } from '../estimate-customer-charges.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
+import { presentApiResponse } from '@/common/response-privacy.interceptor';
 
 function sharedEstimateFixture() {
   return {
@@ -169,6 +170,24 @@ function buildService(estimate = sharedEstimateFixture()) {
 }
 
 describe('EstimatePublicShareService customer pricing modes', () => {
+  it.each(['INTERNAL', 'EXTERNAL', null])('uses saved %s pricing after an account change on both HTTP views', async mode => {
+    const estimate = sharedEstimateFixture();
+    estimate.user.dealerMode = mode === 'INTERNAL' ? 'EXTERNAL' : 'INTERNAL';
+    Object.assign(estimate, {
+      dealerModeSnapshot: mode, totalPayable: '224.70', priceT: '210.00', taxRate: '0.07',
+      manualDiscount: { scope: 'MATERIAL', type: 'AMOUNT', value: '20.00' },
+    });
+    const { service } = buildService(estimate);
+    const detailed = presentApiResponse(await service.findPublicEstimateByToken('detailed-token'));
+    const total = presentApiResponse(await service.findPublicEstimateByToken('total-token'));
+    expect(detailed).not.toHaveProperty('idUser');
+    expect(total).not.toHaveProperty('reportAmounts');
+    expect(detailed.reportAmounts.customerProjectTotal).toBe(total.publicProjectTotal);
+    expect(detailed.reportAmounts.customer.total).toBe(mode === 'INTERNAL' ? 258.89 : 280.29);
+    expect(detailed.reportAmounts.customer.manualNetDiscount).toBe(mode === 'INTERNAL' ? 20 : 0);
+    expect(detailed.reportAmounts).not.toHaveProperty('internal');
+  });
+
   it.each(['INTERNAL', 'EXTERNAL'])('keeps accepted delivery separate from %s material prices and agreement snapshots', async mode => {
     const estimate = sharedEstimateFixture();
     const address = { street: 'Private delivery street', city: 'Miami', state: 'FL', postalCode: '33175' };
@@ -189,10 +208,12 @@ describe('EstimatePublicShareService customer pricing modes', () => {
     const detailed = await service.findPublicEstimateByToken('detailed-token');
     expect(detailed.fulfillmentSummary).toEqual({ choice: 'DELIVERY', deliveryTotal: '100.25' });
     expect(detailed.customerTotalPayable).toBe('280.29');
+    expect(detailed).toMatchObject({ reportAmounts: { customerProjectTotal: 380.54 } });
     expect(detailed.customerTaxAmount).toBe('18.34');
     if (mode === 'INTERNAL') expect(detailed.paymentSchedule?.total).toBe('280.29');
     const total = await service.findPublicEstimateByToken('total-token');
     expect(total.publicProjectTotal).toBe(380.54);
+    expect(total).not.toHaveProperty('reportAmounts');
     expect(total.fulfillmentSummary).toEqual({ choice: 'DELIVERY', deliveryTotal: null });
     expect(total).not.toHaveProperty('paymentSchedule');
     expect(total).not.toHaveProperty('paymentPlanTerms');
@@ -307,6 +328,7 @@ describe('EstimatePublicShareService customer pricing modes', () => {
     expect(detailed.manualDiscountSummary.discount).toBe('180.53');
     expect(detailed.manualDiscountSummary.projectTotal).toBe('1624.76');
     expect(detailed.manualDiscountSummary.material.total).toBe('252.26');
+    expect(detailed.reportAmounts.customerProjectTotal).toBe(1624.76);
     const total: any = await service.findPublicEstimateByToken('total-token');
     expect(total.manualDiscountSummary).toBeUndefined();
     expect(total.publicProjectTotal).toBe(1624.76);
@@ -338,6 +360,8 @@ describe('EstimatePublicShareService customer pricing modes', () => {
 
     const detailed = await service.findPublicEstimateByToken('detailed-token');
     expect(detailed.pieces[0].regularCustomerPrice).toBe('300.00');
+    expect(detailed.pieces[0]).toMatchObject({ regularCustomerSubtotal: '300.00' });
+    expect(detailed.pieces[0]).not.toHaveProperty('regularSubtotal');
     expect(detailed.pieces[0]).not.toHaveProperty('regularPrice');
     expect(detailed.pieces[0]).not.toHaveProperty('promotionSnapshot');
 
@@ -346,6 +370,7 @@ describe('EstimatePublicShareService customer pricing modes', () => {
       'regularCustomerPrice',
     );
     expect(totalOnly.pieces[0]).not.toHaveProperty('regularPrice');
+    expect(totalOnly.pieces[0]).not.toHaveProperty('regularCustomerSubtotal');
 
     Object.assign(estimate.pieces[0], { promotionSnapshot: null });
     const ordinary = await service.findPublicEstimateByToken('detailed-token');
@@ -474,6 +499,13 @@ describe('EstimatePublicShareService customer pricing modes', () => {
     const result = await service.findPublicEstimateByToken('detailed-token');
 
     expect(result.customerChargesSummary?.customerTotal).toBe('1875.00');
+    expect(result).toMatchObject({ reportAmounts: {
+      customerProjectTotal: 2155.29, customerServiceCharges: 1875,
+    } });
+    for (const field of ['company', 'profit', 'serviceEarnings', 'internal', 'internalCharges',
+      'ownerProjectTotal', 'internalProjectTotal', 'installationBase', 'installationAfterDiscount']) {
+      expect(result).not.toHaveProperty('reportAmounts.' + field);
+    }
     expect(result.customerChargesSummary?.lines).toEqual(
       expect.arrayContaining([
         expect.objectContaining({

@@ -29,7 +29,7 @@ import {
 
 import {
   buildEstimateCustomerChargeSummary, buildSystemCustomerChargeSources,
-  customerChargeDealerMode, isInternalDealerEstimate, systemCustomerChargeKey,
+  customerChargeDealerMode, isInternalDealerEstimate, systemCustomerAmount, systemCustomerChargeKey,
   type CustomerChargeRecord, type EstimateClassification,
 } from './estimate-customer-charges.summary';
 export * from './estimate-customer-charges.summary';
@@ -96,10 +96,10 @@ export class EstimateCustomerChargesService {
     return this.summaryFromEstimate(estimate);
   }
 
-  private async assertDealerCanEdit(
+  private async loadEditableEstimate(
     estimateId: number,
     actor: AuthUser,
-    db: Prisma.TransactionClient = this.prisma,
+    db: Prisma.TransactionClient,
   ) {
     const estimate = await this.loadEstimate(estimateId, db);
 
@@ -132,6 +132,12 @@ export class EstimateCustomerChargesService {
       );
     }
 
+    return { estimate, dealerMode };
+  }
+
+  private async assertDealerCanEdit(estimateId: number, actor: AuthUser, db: Prisma.TransactionClient) {
+    // Only the write transaction can synchronize a legacy classification.
+    const { estimate, dealerMode } = await this.loadEditableEstimate(estimateId, actor, db);
     if (estimate.dealerModeSnapshot !== dealerMode) {
       await db.estimate.update({
         where: { id: estimate.id },
@@ -143,13 +149,10 @@ export class EstimateCustomerChargesService {
     return estimate;
   }
 
-  async upsertSystemCharge(
-    estimateId: number,
+  private resolveSystemSource(
+    estimate: NonNullable<Awaited<ReturnType<typeof this.loadEstimate>>>,
     dto: UpsertSystemCustomerChargeDto,
-    actor: AuthUser,
   ) {
-    return withAgreementTransaction(this.prisma, estimateId, async (db) => {
-    const estimate = await this.assertDealerCanEdit(estimateId, actor, db);
     const internal = isInternalDealerEstimate(estimate);
     if (internal && (dto.usedInCustomerQuote === false ||
       ![EstimateCustomerChargePricingMode.PERCENTAGE, EstimateCustomerChargePricingMode.AMOUNT].includes(dto.pricingMode as 'PERCENTAGE' | 'AMOUNT') ||
@@ -181,6 +184,33 @@ export class EstimateCustomerChargesService {
       );
     }
 
+    return { source, internal };
+  }
+
+  async previewSystemCharge(
+    estimateId: number,
+    dto: UpsertSystemCustomerChargeDto,
+    actor: AuthUser,
+  ) {
+    const { estimate } = await this.loadEditableEstimate(estimateId, actor, this.prisma);
+    const { source } = this.resolveSystemSource(estimate, dto);
+    return {
+      customerAmount: systemCustomerAmount(source.systemAmount, {
+        pricingMode: dto.pricingMode,
+        pricingValue: dto.value,
+      }),
+    };
+  }
+
+  async upsertSystemCharge(
+    estimateId: number,
+    dto: UpsertSystemCustomerChargeDto,
+    actor: AuthUser,
+  ) {
+    return withAgreementTransaction(this.prisma, estimateId, async (db) => {
+    const estimate = await this.assertDealerCanEdit(estimateId, actor, db);
+    const { source, internal } = this.resolveSystemSource(estimate, dto);
+    const { sourceKey } = source;
     await db.estimateCustomerCharge.upsert({
       where: {
         estimateId_sourceKey: {

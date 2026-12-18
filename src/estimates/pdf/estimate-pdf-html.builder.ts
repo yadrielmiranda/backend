@@ -3,7 +3,10 @@ import { paymentRowDescription, paymentRowTitle, paymentScheduleNotice } from '.
 import { matchingPieceDesignSnapshot, pieceFrameColorName } from '@/pieces/piece-frame-color';
 import { pieceHasSolidGarageDesign } from '@/pieces/piece-design';
 import { publicDoorDesignContent } from '@/door-designs/door-design-presentation';
-import { networkSnapshot, networkMaterialProfit, billingEstimate } from '@/dealer-network/dealer-network';
+import { networkSnapshot, networkMaterialProfit } from '@/dealer-network/dealer-network';
+import { reportAmounts, reportCompanyAmounts, reportProfit, type reportMaterialTotals } from '../reporting/estimate-report-amounts';
+import { dealerServiceProfits } from '../reporting/dealer-service-profits';
+import { piecePromotionTotals } from '../reporting/estimate-display-amounts';
 import { materialPricingColumns, type MaterialPricingColumn } from '@/dealer-network/material-pricing';
 import { calculateEstimateDiscount, estimateDiscountConfig } from '../discounts/estimate-discount';
 import type { Branding } from '@prisma/client';
@@ -14,10 +17,6 @@ import { dealerCompanyMaterialProfit } from '@/common/material-profit-presentati
 import type { EstimateWithRelations, PdfView } from '../estimates.service';
 import { isExternalDealerEstimate } from '../estimate-customer-charges.service';
 import { buildExternalDealerPresentation } from '../reporting/estimate-report-issuer';
-import {
-  calculateMaterialFinancials,
-  resolveMaterialSaleSubtotal,
-} from '../../orders/order-material-financials';
 
 type ReportKind =
   | 'client'
@@ -25,14 +24,7 @@ type ReportKind =
   | 'dealer-customer-total'
   | 'dealer'
   | 'admin';
-type MaterialTotals = {
-  manualNetDiscount?: number;
-  discount?: number;
-  subtotal: number;
-  taxRate: number;
-  taxAmount: number;
-  total: number;
-};
+type MaterialTotals = ReturnType<typeof reportMaterialTotals>;
 type PieceDiagramRenders = Readonly<Record<string, string>>;
 type PieceReportDetails = {
   productName: string;
@@ -114,30 +106,6 @@ const formatMoney = (value: unknown) =>
     maximumFractionDigits: 2,
   });
 
-const estimatedMaterialProfitability = (
-  estimate: EstimateWithRelations,
-  ownerIsDealer: boolean,
-) => {
-  estimate = billingEstimate(estimate);
-  const dealerMode = ownerIsDealer ? estimate.dealerModeSnapshot : null;
-  const saleSubtotal = resolveMaterialSaleSubtotal({
-    dealerMode,
-    priceT: estimate.priceT,
-    customerPriceT: estimate.customerPriceT,
-  });
-  const financials = calculateMaterialFinancials({
-    saleSubtotal,
-    factoryRate: estimate.rateT,
-  });
-
-  return {
-    saleChannel: ownerIsDealer
-      ? `${estimate.dealerModeSnapshot ?? 'EXTERNAL'} DEALER`
-      : 'DIRECT CLIENT',
-    saleSubtotal: saleSubtotal.toNumber(),
-    estimatedProfit: financials.totalProfit.toNumber(),
-  };
-};
 
 const formatDate = (value: unknown, locale: EstimatePdfLocale) => {
   if (!value) return '';
@@ -411,7 +379,7 @@ const promotionPrice = (amount: number, originalAmount?: number) => {
 
 const originalMaterialSubtotal = (totals: MaterialTotals) =>
   Number(totals.discount) > 0
-    ? originalPrice(totals.subtotal + totals.discount!)
+    ? originalPrice(totals.beforePromotion)
     : formatMoney(totals.subtotal);
 
 const materialSubtotal = (totals: MaterialTotals) =>
@@ -633,33 +601,7 @@ export class EstimatePdfHtmlBuilder {
       .filter(Boolean)
       .join(', ');
 
-    const internalMaterial: MaterialTotals = {
-      discount: numberValue(estimate.discountAmount),
-      subtotal: numberValue(estimate.priceT),
-      taxRate: numberValue(estimate.taxRate),
-      taxAmount: numberValue(estimate.taxAmount),
-      total: numberValue(estimate.totalPayable),
-    };
-    const customerMaterial: MaterialTotals = {
-      discount: hideDealerPromotions
-        ? 0
-        : numberValue(estimate.customerDiscountAmount),
-      subtotal: numberValue(estimate.customerPriceT),
-      taxRate: numberValue(estimate.customerTaxRate),
-      taxAmount: numberValue(estimate.customerTaxAmount),
-      total: numberValue(estimate.customerTotalPayable),
-    };
     const manualDiscount = hideDealerPromotions || !canViewNetworkBilling ? null : estimate.manualDiscountSummary ?? calculateEstimateDiscount(estimate);
-    const manualMaterial = manualDiscount?.payer === 'CUSTOMER' ? customerMaterial : internalMaterial;
-    if (manualDiscount) {
-      manualMaterial.taxAmount = Number(manualDiscount.material.tax);
-      manualMaterial.total = Number(manualDiscount.material.total);
-      manualMaterial.manualNetDiscount = Number(manualDiscount.material.netDiscount);
-    }
-    const serviceDiscount = Number(manualDiscount?.installation.discount ?? 0) + Number(manualDiscount?.permit.discount ?? 0) + Number(manualDiscount?.city.discount ?? 0);
-    const selectedMaterial = customerFacing
-      ? customerMaterial
-      : internalMaterial;
     const installationSummary = estimate.installationSummary ?? null;
     const hasCustomerChargeAdjustments = estimate.customerChargesSummary?.lines.some(
       line => line.origin === 'DEALER' || line.customerAmount !== line.systemAmount,
@@ -670,38 +612,26 @@ export class EstimatePdfHtmlBuilder {
     const customerVisibleServiceLines =
       customerCharges?.lines.filter((line) => line.usedInCustomerQuote) ??
       [];
-    const installationTotal = numberValue(
-      installationSummary?.installationTotal,
+    const ownerLevel = savedOwner?.level;
+    const projectCostColumn = pricingColumns?.find(column => ownerLevel ? column.level === ownerLevel : column.level !== 'CUSTOMER')
+      ?? pricingColumns?.find(column => column.isYourCost);
+    const amounts = reportAmounts(estimate, {
+      manual: manualDiscount, charges: customerCharges, ownerPricing: projectCostColumn,
+      hidePromotions: hideDealerPromotions,
+    });
+    const {
+      internal: internalMaterial, customer: customerMaterial, serviceDiscount, internalCharges,
+      customerServiceCharges, internalProjectTotal, customerProjectTotal, deliveryTotal,
+    } = amounts;
+    const selectedMaterial = customerFacing ? customerMaterial : internalMaterial;
+    const { material: dealerMaterialProfit, services: dealerServiceProfit, total: dealerProjectProfit } = reportProfit(
+      amounts, networkMaterialProfit(estimate, viewerId, manualDiscount?.material.netDiscount ?? 0),
+      !network || viewerId === estimate.idUser || reportKind === 'admin',
     );
-    const permitFee = installationSummary?.permitIncluded
-      ? numberValue(installationSummary.permitFee)
-      : 0;
-    const cityFee = numberValue(installationSummary?.cityFee);
-    const sharedCharges = roundMoney(installationTotal + permitFee + cityFee);
-    const customerServiceCharges = (customerCharges
-      ? numberValue(customerCharges.customerTotal)
-      : sharedCharges) - (manualDiscount?.payer === "CUSTOMER" ? serviceDiscount : 0);
-    const internalCharges = sharedCharges - (manualDiscount?.payer === "ACCOUNT_OWNER" ? serviceDiscount : 0);
-    const dealerMaterialProfit = Number(networkMaterialProfit(estimate, viewerId, manualDiscount?.material.netDiscount ?? 0) ?? roundMoney(
-      customerMaterial.subtotal - (customerMaterial.manualNetDiscount ?? 0) -
-        (internalMaterial.subtotal - (internalMaterial.manualNetDiscount ?? 0)),
-    ));
-    const dealerServiceProfit = network && viewerId !== estimate.idUser && reportKind !== 'admin' ? 0 : roundMoney(customerServiceCharges - internalCharges);
-    const dealerProjectProfit = roundMoney(dealerMaterialProfit + dealerServiceProfit);
-    // The accepted delivery price is a separate future charge, outside materials and earnings.
     const fulfillment = estimate.order ? null : estimate.fulfillmentSummary;
     const hasInstallation = Boolean(installationSummary ||
       (estimate.installationJob && estimate.installationJob.status !== 'CANCELED'));
-    const deliveryTotal = fulfillment?.choice === 'DELIVERY' && !hasInstallation
-      ? Math.max(0, roundMoney(numberValue(fulfillment.deliveryTotal)))
-      : 0;
     const includesDelivery = deliveryTotal > 0;
-    const internalProjectTotal = roundMoney(
-      internalMaterial.total + internalCharges + deliveryTotal,
-    );
-    const customerProjectTotal = roundMoney(
-      customerMaterial.total + customerServiceCharges + deliveryTotal,
-    );
     const selectedProjectTotal = customerFacing ? customerProjectTotal : internalProjectTotal;
     const cityFeePending = Boolean(
       installationSummary?.permitIncluded &&
@@ -764,10 +694,9 @@ export class EstimatePdfHtmlBuilder {
                   ? undefined
                   : Number(piece.regularPrice)
               : undefined;
-            const originalSubtotal =
-              originalUnitPrice == null
-                ? undefined
-                : originalUnitPrice * numberValue(piece.qty);
+            const promotion = piecePromotionTotals(piece);
+            const savedOriginal = customerFacing ? promotion.regularCustomerSubtotal : promotion.regularSubtotal;
+            const originalSubtotal = originalUnitPrice == null || savedOriginal == null ? undefined : Number(savedOriginal);
             const details = buildPieceReportDetails(piece, t);
             const detailLines = details.detailLines
               .map(
@@ -855,7 +784,7 @@ export class EstimatePdfHtmlBuilder {
             <tbody>
               ${internalMaterial.discount || customerMaterial.discount ? `<tr><td>${t('Before promotion')}</td><td class="right">${originalMaterialSubtotal(internalMaterial)}</td><td class="right">${originalMaterialSubtotal(customerMaterial)}</td></tr><tr class="promotion-discount"><td>${t('Promotion discount')}</td><td class="right">−${formatMoney(internalMaterial.discount ?? 0)}</td><td class="right">−${formatMoney(customerMaterial.discount ?? 0)}</td></tr>` : ''}
               <tr><td>${t('Material subtotal')}</td><td class="right">${materialSubtotal(internalMaterial)}</td><td class="right">${materialSubtotal(customerMaterial)}</td></tr>
-              ${internalMaterial.manualNetDiscount || customerMaterial.manualNetDiscount ? `<tr><td>${t('Additional discount')}</td><td class="right">−${formatMoney(internalMaterial.manualNetDiscount ?? 0)}</td><td class="right">−${formatMoney(customerMaterial.manualNetDiscount ?? 0)}</td></tr><tr><td>${t('Subtotal after discount')}</td><td class="right"><span class="promotion-current">${formatMoney(internalMaterial.subtotal - (internalMaterial.manualNetDiscount ?? 0))}</span></td><td class="right"><span class="promotion-current">${formatMoney(customerMaterial.subtotal - (customerMaterial.manualNetDiscount ?? 0))}</span></td></tr>` : ''}
+              ${internalMaterial.manualNetDiscount || customerMaterial.manualNetDiscount ? `<tr><td>${t('Additional discount')}</td><td class="right">−${formatMoney(internalMaterial.manualNetDiscount ?? 0)}</td><td class="right">−${formatMoney(customerMaterial.manualNetDiscount ?? 0)}</td></tr><tr><td>${t('Subtotal after discount')}</td><td class="right"><span class="promotion-current">${formatMoney(internalMaterial.afterDiscount)}</span></td><td class="right"><span class="promotion-current">${formatMoney(customerMaterial.afterDiscount)}</span></td></tr>` : ''}
               <tr><td>${t('Sales Tax')}</td><td class="right">${formatMoney(internalMaterial.taxAmount)}<small>${(internalMaterial.taxRate * 100).toFixed(2)}%</small></td><td class="right">${formatMoney(customerMaterial.taxAmount)}<small>${(customerMaterial.taxRate * 100).toFixed(2)}%</small></td></tr>
               <tr class="table-total"><td>${t('Material total')}</td><td class="right">${formatMoney(internalMaterial.total)}</td><td class="right">${formatMoney(customerMaterial.total)}</td></tr>
             </tbody>
@@ -867,7 +796,7 @@ export class EstimatePdfHtmlBuilder {
           <div class="card-body">
             ${selectedMaterial.discount ? summaryRow(t('Before promotion'), originalMaterialSubtotal(selectedMaterial)) + summaryRow(t('Promotion discount'), '−' + formatMoney(selectedMaterial.discount), { extraClass: 'promotion-discount' }) : ''}
             ${summaryRow(t('Material subtotal'), materialSubtotal(selectedMaterial))}
-            ${selectedMaterial.manualNetDiscount ? summaryRow(t('Additional discount'), '−' + formatMoney(selectedMaterial.manualNetDiscount)) + summaryRow(t('Subtotal after discount'), formatMoney(selectedMaterial.subtotal - selectedMaterial.manualNetDiscount), { strong: true, extraClass: 'promotion-subtotal' }) : ''}
+            ${selectedMaterial.manualNetDiscount ? summaryRow(t('Additional discount'), '−' + formatMoney(selectedMaterial.manualNetDiscount)) + summaryRow(t('Subtotal after discount'), formatMoney(selectedMaterial.afterDiscount), { strong: true, extraClass: 'promotion-subtotal' }) : ''}
             ${summaryRow(`${t('Sales Tax')} (${(selectedMaterial.taxRate * 100).toFixed(2)}%)`, formatMoney(selectedMaterial.taxAmount))}
             <div class="row-divider">${summaryRow(t('Material total'), formatMoney(selectedMaterial.total), { strong: true })}</div>
           </div>
@@ -941,8 +870,8 @@ export class EstimatePdfHtmlBuilder {
         installationSummary.installationAmount == null
           ? t('Pending')
           : Number(manualDiscount?.installation.discount) > 0
-            ? originalPrice(numberValue(installationSummary.installationAmount) - numberValue(installationSummary.installationSurcharge))
-            : formatMoney(numberValue(installationSummary.installationAmount) - numberValue(installationSummary.installationSurcharge));
+            ? originalPrice(amounts.installationBase)
+            : formatMoney(amounts.installationBase);
       const rows = [
         summaryRow(
           t('Installation'),
@@ -965,7 +894,7 @@ export class EstimatePdfHtmlBuilder {
         if (numberValue(manualDiscount?.installation.discount) > 0) {
           rows.push(
             summaryRow(t('Additional discount · Installation'), '−' + formatMoney(manualDiscount!.installation.discount)),
-            summaryRow(t('Installation total'), formatMoney(numberValue(installationSummary.installationTotal) - numberValue(manualDiscount!.installation.discount)), { strong: true }),
+            summaryRow(t('Installation total'), formatMoney(amounts.installationAfterDiscount), { strong: true }),
           );
         }
 
@@ -1077,18 +1006,13 @@ export class EstimatePdfHtmlBuilder {
       ${(!customerCharges || comparisonView) && cityFeePending ? `<p class="notice warning">${t('Final total is pending the City Fee.')}</p>` : ''}
       ${!customerCharges && preliminaryInstallation && !installationAmountPending ? `<p class="notice">${t('Installation is proposed and is not yet confirmed.')}</p>` : ''}
       ${customerCharges?.customerTotalIncomplete && customerFacing ? `<p class="notice warning">${t('Customer service pricing is incomplete.')}</p>` : ''}`;
-    const ownerLevel = savedOwner?.level;
-    const projectCostColumn = pricingColumns?.find(column => ownerLevel ? column.level === ownerLevel : column.level !== 'CUSTOMER')
-      ?? pricingColumns?.find(column => column.isYourCost);
     const costAccount = projectCostColumn && !projectCostColumn.isYourCost
       ? projectCostColumn.name || t(materialLevelLabels[projectCostColumn.level])
       : fallbackOwner?.username || (fallbackOwner && t(materialLevelLabels[fallbackOwner.level]));
     const projectCostLabel = costAccount
       ? `${t(includesDelivery ? 'Project Cost Including Delivery' : 'Project cost')} · ${costAccount}`
       : t(includesDelivery ? 'Your Project Cost Including Delivery' : 'Your Project Cost');
-    const projectCostValue = projectCostColumn
-      ? projectCostColumn.total == null ? t('Pending') : formatMoney(roundMoney(Number(projectCostColumn.total) + internalCharges + deliveryTotal))
-      : formatMoney(internalProjectTotal);
+    const projectCostValue = amounts.ownerProjectTotal == null ? t('Pending') : formatMoney(amounts.ownerProjectTotal);
     const customerTotalLabel = t(includesDelivery ? 'Customer Project Total Including Delivery' : 'Customer Project Total');
     const projectTotalLabel = incompleteTotal
       ? t(includesDelivery ? 'Current Project Total Including Delivery' : 'Current Project Total')
@@ -1108,17 +1032,16 @@ export class EstimatePdfHtmlBuilder {
     const earningsAmount = (earnings: { amount: string | null; status: string }) =>
       earnings.amount != null ? formatMoney(earnings.amount)
         : earnings.status === 'PENDING_COST' ? t('Earnings pending confirmation') : t('Pending real factory cost');
-    const ownServiceCharges = estimate.customerChargesSummary;
-    const ownServiceProfit = ownServiceCharges && !ownServiceCharges.systemTotalIncomplete &&
-      !ownServiceCharges.customerTotalIncomplete && !ownServiceCharges.lines.some(line => line.needsReview)
-      ? roundMoney(numberValue(ownServiceCharges.customerTotal) - numberValue(ownServiceCharges.systemTotal)) : null;
     const earningsCard = (earnings: { amount: string | null; status: string }, label: 'Dealer' | 'Subdealer', includeOwnServices: boolean) => {
       if (!includeOwnServices) return `
         <section class="dealer-profit keep-together" aria-label="${t(`${label} material earnings`)}">
           <div class="dealer-profit-heading"><strong>${t(`${label} material earnings`)}</strong><span class="dealer-profit-total${Number(earnings.amount) < 0 ? ' loss' : ''}">${earningsAmount(earnings)}</span></div>
           <p>${t('Sales tax, installation and services excluded.')}</p>
         </section>`;
-      const total = earnings.amount == null || ownServiceProfit == null ? null : roundMoney(Number(earnings.amount) + ownServiceProfit);
+      const { dealer: ownServiceProfit, dealerTotal: total } = dealerServiceProfits({
+        dealerModeSnapshot: estimate.dealerModeSnapshot, dealerEarnings: earnings,
+        customerChargesSummary: estimate.customerChargesSummary,
+      });
       const totalText = total == null ? t('Earnings pending confirmation') : formatMoney(total);
       const servicesText = ownServiceProfit == null ? t('Pending confirmation') : formatMoney(ownServiceProfit);
       return `
@@ -1194,11 +1117,13 @@ export class EstimatePdfHtmlBuilder {
       </section>` : dealerCompanyProfit ? `<section class="card dealer-profit keep-together company-material-row" aria-label="${t('Company net material profit')}">
         <div class="dealer-profit-heading"><strong>${t('Company net material profit')}</strong><span>${companyMaterialAmount}</span></div></section>` : '';
 
-    const profitability = estimatedMaterialProfitability(
-      manualDiscount ? { ...estimate, ...(manualDiscount.payer === 'CUSTOMER' ? { customerPriceT: manualDiscount.material.subtotal } : { priceT: manualDiscount.material.subtotal }) } as unknown as EstimateWithRelations : estimate,
-      ownerIsDealer,
-    );
-    const saleChannelLabel = locale === 'en' ? profitability.saleChannel
+    const profitability = reportCompanyAmounts({
+      ...estimate, manualDiscountSummary: manualDiscount, materialProfits,
+    }, Boolean(network), 'pdf');
+    const billingMode = network
+      ? (network.payerType === 'CUSTOMER' ? 'INTERNAL' : 'EXTERNAL')
+      : estimate.dealerModeSnapshot ?? 'EXTERNAL';
+    const saleChannelLabel = locale === 'en' ? ownerIsDealer ? `${billingMode} DEALER` : 'DIRECT CLIENT'
       : !ownerIsDealer ? t('Direct client')
         : internalDealer ? t('Internal dealer') : t('External dealer');
     const hasProcessingCost = materialProfits?.processingCostStatus != null;
@@ -1214,9 +1139,9 @@ export class EstimatePdfHtmlBuilder {
             <div class="profit-heading"><strong>${t('Material financial summary')}</strong><small>${t('Installation profit is not included in these figures.')}</small></div>
             <div class="profit-grid">
               <div class="profit-metric"><span>${t('Sale channel')}</span><strong>${escapeHtml(saleChannelLabel)}</strong></div>
-              <div class="profit-metric"><span>${t('Material sale subtotal')}</span><strong>${formatMoney(network ? estimate.order?.saleSubtotal ?? manualDiscount?.material.subtotal ?? estimate.networkBillingPriceT : materialProfits ? estimate.order?.saleSubtotal ?? profitability.saleSubtotal : profitability.saleSubtotal)}</strong></div>
-              <div class="profit-metric"><span>${internalDealer ? t('App base price (before markups)') : t('Estimated factory cost')}</span><strong>${formatMoney(materialProfits ? estimate.order?.rate ?? estimate.rateT : estimate.rateT)}</strong></div>
-              <div class="profit-metric"><span>${internalDealer ? t('Expected material profit') : t('Estimated material profit')}</span><strong>${formatMoney(materialProfits?.expectedProfit ?? profitability.estimatedProfit)}</strong></div>
+              <div class="profit-metric"><span>${t('Material sale subtotal')}</span><strong>${formatMoney(profitability.materialSaleSubtotal)}</strong></div>
+              <div class="profit-metric"><span>${internalDealer ? t('App base price (before markups)') : t('Estimated factory cost')}</span><strong>${formatMoney(profitability.factoryRate)}</strong></div>
+              <div class="profit-metric"><span>${internalDealer ? t('Expected material profit') : t('Estimated material profit')}</span><strong>${formatMoney(profitability.estimatedCompanyProfit)}</strong></div>
               ${materialProfits ? `
                 <div class="profit-metric"><span>${hasProcessingCost ? t('Gross real material profit') : t('Real material profit')}</span><strong>${materialProfits.realProfit == null ? t('Pending real factory cost') : formatMoney(materialProfits.realProfit)}</strong></div>
                 ${hasProcessingCost ? `

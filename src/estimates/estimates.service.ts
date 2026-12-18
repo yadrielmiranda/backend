@@ -948,10 +948,10 @@ export class EstimatesService {
   // --- estimate (Get Single) ---
   async estimate(
     where: Prisma.EstimateWhereUniqueInput,
-    { refreshDraftPlan = true } = {},
+    { refreshDraftPlan = true, customerTaxPercent }: { refreshDraftPlan?: boolean; customerTaxPercent?: string } = {},
     viewer?: AuthUser,
   ): Promise<EstimateWithRelations | null> {
-    const estimate = await this.prisma.estimate.findUnique({
+    const persisted = await this.prisma.estimate.findUnique({
       where,
       include: {
         user: { include: { role: true, parentDealer: { select: networkParentSelect } } },
@@ -963,7 +963,16 @@ export class EstimatesService {
         customerCharges: {
           orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
         },
-        installationJob: { select: estimateInstallationLifecycleSelect },
+        installationJob: { select: {
+          ...estimateInstallationLifecycleSelect,
+          quotes: {
+            ...estimateInstallationLifecycleSelect.quotes,
+            select: {
+              ...estimateInstallationLifecycleSelect.quotes.select,
+              revision: { select: { status: true, revisedTotals: true } },
+            },
+          },
+        } },
         pieces: {
           orderBy: { id: 'asc' },
           include: {
@@ -1000,9 +1009,28 @@ export class EstimatesService {
       },
     });
 
-    if (!estimate) return null;
+    if (!persisted) return null;
+    const estimate = customerTaxPercent === undefined ? persisted : { ...persisted };
 
-    if (refreshDraftPlan && canRefreshDraftEarningsPlan(estimate)) {
+    // A tax preview only changes this response. Use the same saved unit prices
+    // and guards as a header save, without syncing a plan or persisting totals.
+    if (customerTaxPercent !== undefined) {
+      if (!viewer || !await canAccessOwner(this.prisma, estimate.idUser, viewer)) {
+        throw new NotFoundException(`Estimate with ID #${estimate.id} not found.`);
+      }
+      if (!['dealer', 'operator', 'admin'].includes(viewer?.role?.name ?? '') ||
+          !(estimate.dealerModeSnapshot || estimate.dealerNetworkSnapshot)) throw new ForbiddenException();
+      if (typeof customerTaxPercent !== 'string' || !/^\d{1,8}(?:\.\d{1,2})?$/.test(customerTaxPercent)) {
+        throw new BadRequestException('Invalid customer tax percentage.');
+      }
+      await this.assertEstimateCanBeEdited(estimate, estimate.id, viewer.id, this.prisma);
+      const totals = this.pieceCalculator.calculateEstimateTotalsFromPersistedPieces(
+        estimate.pieces, new Decimal(estimate.taxRate.toString()), new Decimal(customerTaxPercent).div(100),
+      );
+      estimate.customerTaxRate = totals.customerTaxRate;
+      estimate.customerTaxAmount = totals.customerTaxAmount;
+      estimate.customerTotalPayable = totals.customerTotalPayable;
+    } else if (refreshDraftPlan && canRefreshDraftEarningsPlan(estimate)) {
       await this.prisma.$transaction(tx => refreshDraftEarningsPlan(tx, estimate));
     }
 
@@ -1037,9 +1065,13 @@ export class EstimatesService {
     // A non-owner operator cannot fetch the installation. Its report quote
     // excludes rejected revisions, so use the same lock as a material update.
     const operatorView = viewer?.role?.name === 'operator' && viewer.id !== estimate.idUser;
+    const revision = estimate.installationJob?.quotes?.[0]?.revision;
+    const proposed = !operatorView && installationSummary && revision &&
+      (revision.status === 'PENDING_ADMIN_APPROVAL' || revision.status === 'PENDING_CUSTOMER_APPROVAL');
 
     return {
       ...(estimateResult as any),
+      ...(proposed && { editorRevision: revision.revisedTotals }),
       firstPaymentExpiresAt: firstPaymentExpiresAt(estimate),
       ...(fulfillmentSummary && { fulfillmentSummary }),
       ...(operatorView && {
@@ -1128,7 +1160,7 @@ export class EstimatesService {
     });
   }
 
-  async findOneForUser(id: number, user: AuthUser, options?: { refreshDraftPlan: boolean }) {
+  async findOneForUser(id: number, user: AuthUser, options?: { refreshDraftPlan: boolean; customerTaxPercent?: string }) {
     const estimate = await this.estimate({ id }, options, user);
     if (!estimate)
       throw new NotFoundException(`Estimate with ID #${id} not found.`);

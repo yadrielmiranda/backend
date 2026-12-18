@@ -201,29 +201,29 @@ export function buildSystemCustomerChargeSources(
   return lines;
 }
 
-function calculateCustomerAmount(
+export function systemCustomerAmount(
   systemAmount: number | null,
-  override: CustomerChargeRecord | undefined,
+  override: Pick<CustomerChargeRecord, 'pricingMode' | 'pricingValue'> | undefined,
 ) {
   if (
     !override ||
     override.pricingMode === EstimateCustomerChargePricingMode.SAME
   ) {
-    return systemAmount;
+    return systemAmount === null ? null : moneyString(systemAmount);
   }
 
   const value = numberValue(override.pricingValue);
   if (override.pricingMode === EstimateCustomerChargePricingMode.FINAL) {
-    return roundMoney(value);
+    return moneyString(value);
   }
 
   if (systemAmount === null) return null;
 
   if (override.pricingMode === EstimateCustomerChargePricingMode.PERCENTAGE) {
-    return roundMoney(systemAmount * (1 + value / 100));
+    return moneyString(systemAmount * (1 + value / 100));
   }
 
-  return roundMoney(systemAmount + value);
+  return moneyString(systemAmount + value);
 }
 
 export function buildEstimateCustomerChargeSummary(params: {
@@ -257,11 +257,6 @@ export function buildEstimateCustomerChargeSummary(params: {
           numberValue(savedOverride.pricingValue) < 0));
       const override = incompatibleOverride ? undefined : savedOverride;
       const usedInCustomerQuote = internal || override?.usedInCustomerQuote !== false;
-      const customerAmount = calculateCustomerAmount(
-        source.systemAmount,
-        override,
-      );
-
       return {
         id: override?.id ?? null,
         origin: EstimateCustomerChargeOrigin.SYSTEM,
@@ -273,8 +268,7 @@ export function buildEstimateCustomerChargeSummary(params: {
           source.systemAmount === null
             ? null
             : moneyString(source.systemAmount),
-        customerAmount:
-          customerAmount === null ? null : moneyString(customerAmount),
+        customerAmount: systemCustomerAmount(source.systemAmount, override),
         pricingMode: override?.pricingMode ?? (internal ? EstimateCustomerChargePricingMode.AMOUNT : null),
         pricingValue: override
           ? Number(override.pricingValue).toFixed(4)

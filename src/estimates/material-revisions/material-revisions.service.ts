@@ -61,6 +61,21 @@ const summaryFields = (summary: any, dealerPricing: boolean, canSeeBilling = tru
   ...(dealerPricing ? { customerProjectTotal: summary.customerProjectTotal, customerTotalIncomplete: summary.customerTotalIncomplete } : {}),
 } : null;
 
+// Restrict both sides first. A customer-only comparison must never reveal
+// changes to the billing account's materials, payments or balance.
+function summaryDifferences(before: ReturnType<typeof summaryFields>, after: ReturnType<typeof summaryFields>) {
+  if (!before || !after) return null;
+  const keys = ['material', 'installation', 'servicesAndFees', 'projectTotal',
+    'customerProjectTotal', 'paid', 'approvedCredit', 'balance'] as const;
+  const differences: Partial<Record<typeof keys[number], string>> = {};
+  for (const key of keys) {
+    if (before[key] != null && after[key] != null) {
+      differences[key] = new Decimal(after[key]).minus(before[key]).toFixed(2);
+    }
+  }
+  return differences;
+}
+
 @Injectable()
 export class MaterialRevisionsService {
   constructor(
@@ -177,6 +192,8 @@ export class MaterialRevisionsService {
     const dealerPricing = estimate.user.role.name === 'dealer';
     const canEdit = revision.status === 'DRAFT' && this.editorAllowed(estimate, revision, actor);
     const canApprove = revision.status === 'PENDING_APPROVAL' && estimate.idUser === actor.id;
+    const original = summaryFields(revision.originalSummary, dealerPricing, canSeeBilling);
+    const revised = summaryFields(revision.revisedSummary, dealerPricing, canSeeBilling);
     return {
       id: revision.id, version: revision.version, status: revision.status, reason: revision.reason,
       createdAt: revision.createdAt, submittedAt: revision.submittedAt, approvedAt: revision.approvedAt,
@@ -185,8 +202,7 @@ export class MaterialRevisionsService {
       canEdit, canApprove,
       reviewToken: revision.activeSlot === 1 && (canEdit || canApprove) ? materialRevisionReviewToken(revision, actor.id) : undefined,
       canCancel: revision.activeSlot === 1 && (isPrivileged(actor) || estimate.idUser === actor.id),
-      original: summaryFields(revision.originalSummary, dealerPricing, canSeeBilling),
-      revised: summaryFields(revision.revisedSummary, dealerPricing, canSeeBilling),
+      original, revised, differences: summaryDifferences(original, revised),
       customer: revision.proposal?.customer ?? null,
       originalCustomer: revision.proposal?.originalCustomer ?? null,
       items: (revision.items as MaterialRevisionItemSnapshot[]).map(item => ({

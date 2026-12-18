@@ -49,6 +49,79 @@ function fixture(mode: 'INTERNAL' | 'EXTERNAL' = 'INTERNAL') {
   return { db, estimate, service: new EstimateCustomerChargesService(db) };
 }
 
+describe('customer charge preview', () => {
+  it.each([
+    { pricingMode: 'PERCENTAGE', value: 12.3456, expected: '1123.46' },
+    { pricingMode: 'AMOUNT', value: 125.05, expected: '1125.05' },
+    { pricingMode: 'SAME', value: 0, expected: '1000.00' },
+    { pricingMode: 'FINAL', value: 0, expected: '0.00' },
+  ] as const)('uses the same company source and price as save for $pricingMode', async ({ pricingMode, value, expected }) => {
+    const f = fixture('EXTERNAL');
+    const input = { ...rule, pricingMode, value, systemAmount: 1 };
+    const preview = await f.service.previewSystemCharge(f.estimate.id, input, dealer);
+    expect(preview).toEqual({ customerAmount: expected });
+    expect(f.db.$queryRaw).not.toHaveBeenCalled();
+    expect(f.db.estimateCustomerCharge.upsert).not.toHaveBeenCalled();
+    expect(f.estimate.customerCharges).toHaveLength(0);
+    const saved = await f.service.upsertSystemCharge(f.estimate.id, input, dealer);
+    expect(saved?.lines[0].customerAmount).toBe(preview.customerAmount);
+  });
+
+  it('resolves service and permit costs by source and preserves pending City Fee', async () => {
+    const f = fixture('EXTERNAL');
+    f.estimate.installationJob.quotes[0].lines = [
+      { origin: 'USER_SELECTED', serviceId: 22, serviceNameSnapshot: 'Cleanup', adjustedAmount: '100.00' },
+    ];
+    f.estimate.installationJob.permit = { permitFeeSnapshot: '1500', cityFee: null };
+    const preview = (dto: Parameters<typeof f.service.previewSystemCharge>[1]) =>
+      f.service.previewSystemCharge(f.estimate.id, dto, admin);
+    await expect(preview(rule)).resolves.toEqual({ customerAmount: '1025.00' });
+    await expect(preview({ ...rule, source: 'INSTALLATION_SERVICE', sourceRefId: 22 })).resolves.toEqual({ customerAmount: '225.00' });
+    await expect(preview({ ...rule, source: 'INSTALLATION_SERVICE', sourceRefId: 23 })).rejects.toThrow('not available');
+    await expect(preview({ ...rule, source: 'PERMIT' })).resolves.toEqual({ customerAmount: '1625.00' });
+    await expect(preview({ ...rule, source: 'CITY_FEE' })).rejects.toThrow('final customer price');
+    await expect(preview({ ...rule, source: 'CITY_FEE', pricingMode: 'SAME' })).resolves.toEqual({ customerAmount: null });
+    await expect(preview({ ...rule, source: 'CITY_FEE', pricingMode: 'FINAL' })).resolves.toEqual({ customerAmount: '125.00' });
+    f.estimate.installationJob.status = 'CANCELED';
+    await expect(preview(rule)).rejects.toThrow('not available');
+  });
+
+  it('uses saved subdealer terms without writing to a legacy estimate or opening access to its parent', async () => {
+    const f = fixture('EXTERNAL');
+    f.estimate.dealerNetworkSnapshot = {
+      version: 1, nodes: [{ id: 2, mode: 'INTERNAL' }, { id: dealer.id, mode: 'INTERNAL' }],
+      billingIndex: 2, billingAccountId: dealer.id,
+    };
+    await expect(f.service.previewSystemCharge(f.estimate.id, rule, dealer)).resolves.toEqual({ customerAmount: '1125.00' });
+    await expect(f.service.previewSystemCharge(f.estimate.id, { ...rule, pricingMode: 'FINAL' }, dealer)).rejects.toThrow('must stay included');
+    await expect(f.service.previewSystemCharge(f.estimate.id, rule, { ...dealer, id: 2 })).rejects.toThrow('not found');
+    expect(f.db.estimate.update).not.toHaveBeenCalled();
+    expect(f.estimate.dealerModeSnapshot).toBe('EXTERNAL');
+  });
+
+  it('restricts distributor previews to the owner and admin', async () => {
+    const f = fixture('EXTERNAL');
+    f.estimate.dealerNetworkSnapshot = {
+      version: 1, nodes: [{ id: 2, mode: 'INTERNAL' }, { id: 4, mode: 'INTERNAL' }, { id: dealer.id, mode: 'EXTERNAL' }],
+      billingIndex: 2, billingAccountId: dealer.id,
+    };
+    for (const actor of [dealer, admin]) {
+      await expect(f.service.previewSystemCharge(f.estimate.id, { ...rule, pricingMode: 'FINAL' }, actor)).resolves.toEqual({ customerAmount: '125.00' });
+    }
+    for (const actor of [{ ...dealer, id: 4 }, { ...dealer, id: 2 }, { ...dealer, role: { name: 'client' } }] as const) {
+      await expect(f.service.previewSystemCharge(f.estimate.id, rule, actor)).rejects.toThrow('not found');
+    }
+  });
+
+  it('respects the existing checkout and order locks', async () => {
+    const f = fixture();
+    f.estimate.payments = [{ status: 'PENDING' }];
+    await expect(f.service.previewSystemCharge(f.estimate.id, rule, dealer)).rejects.toThrow('cannot change after payment');
+    f.estimate.order = { id: 12 };
+    await expect(f.service.previewSystemCharge(f.estimate.id, rule, admin)).rejects.toThrow('locked');
+  });
+});
+
 describe('customer charge editing permissions and internal rules', () => {
   it.each([dealer, admin])('lets $role.name edit internal installation and custom charges', async actor => {
     const f = fixture();

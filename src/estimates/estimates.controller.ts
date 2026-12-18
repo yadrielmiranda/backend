@@ -63,9 +63,13 @@ export class EstimatesController {
 
   @Get(':id/discount')
   @PrivateProfitDetail()
-  async getDiscount(@Param('id', ParseIntPipe) id: number, @Req() req: Request) {
+  async getDiscount(@Param('id', ParseIntPipe) id: number, @Req() req: Request,
+    @Query('customerTaxPercent') customerTaxPercent?: string) {
     const user = req.user as AuthUser;
-    const estimate = presentApiResponse(await this.estimatesService.findOneForUser(id, user), user, true);
+    const raw = customerTaxPercent === undefined
+      ? await this.estimatesService.findOneForUser(id, user)
+      : await this.estimatesService.findOneForUser(id, user, { refreshDraftPlan: false, customerTaxPercent });
+    const estimate = presentApiResponse(raw, user, true);
     const job = estimate.installationJob;
     return {
       ...(user.role?.name === 'operator' && user.id !== estimate.idUser && {
@@ -80,6 +84,7 @@ export class EstimatesController {
       ...(estimate.networkProfitBreakdown ? { networkProfitBreakdown: estimate.networkProfitBreakdown } : {}),
       ...(estimate.dealerCompanyMaterialProfit ? { dealerCompanyMaterialProfit: estimate.dealerCompanyMaterialProfit } : {}),
       ...(estimate.materialPricing ? { materialPricing: estimate.materialPricing } : {}),
+      ...(estimate.editorAmounts && { editorAmounts: estimate.editorAmounts }),
       paymentSchedule: estimate.paymentSchedule ?? null,
     };
   }
@@ -526,6 +531,15 @@ export class EstimatesController {
       id,
       req.user as AuthUser,
     );
+  }
+
+  @Post(':id/customer-charges/system/preview')
+  previewSystemCustomerCharge(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpsertSystemCustomerChargeDto,
+    @Req() req: Request,
+  ) {
+    return this.estimateCustomerChargesService.previewSystemCharge(id, dto, req.user as AuthUser);
   }
 
   @Put(':id/customer-charges/system')

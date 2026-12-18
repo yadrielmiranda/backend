@@ -20,6 +20,7 @@ import type { Request, Response } from 'express';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { Roles } from '@/auth/roles.decorator';
 import { Public } from '@/auth/public.decorator';
+import { withPublicReportAmounts } from '@/estimates/public-share/public-report-amounts';
 import { ContractsService } from './contracts.service';
 import { PrepareAgreementDto, SignAgreementDto } from './contracts.dto';
 
@@ -136,13 +137,14 @@ export class PublicContractsController {
     res.set('Cache-Control', 'private, no-store');
     return this.service.publicInfo(token, agreementId);
   }
-  @Get('agreements/:id/snapshot') snapshot(
+  @Get('agreements/:id/snapshot') async snapshot(
     @Param('token') token: string,
     @Param('id', ParseUUIDPipe) id: string,
     @Res({ passthrough: true }) res: Response,
   ) {
     res.set('Cache-Control', 'private, no-store');
-    return this.service.publicSnapshot(token, id);
+    const snapshot = await this.service.publicSnapshot(token, id);
+    return withPublicReportAmounts(snapshot as Record<string, unknown>);
   }
   @Get('agreements/:id/:kind/pdf')
   async document(
