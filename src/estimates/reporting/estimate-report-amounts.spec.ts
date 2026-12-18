@@ -54,15 +54,19 @@ describe('project amounts at the estimate HTTP boundary', () => {
     check(subdealer, { id: 10, role: { name: 'admin' } }, { subdealer: 600, subdealerTotal: 617 });
   });
 
-  it('preserves separate admin report sources for external orders with booked prices', () => {
-    const ordered = { ...project, materialProfits: { expectedProfit: '325.00' },
-      order: { saleSubtotal: '950.00', rate: '625.00' } };
-    expect(reportCompanyAmounts(ordered as any, false, 'details')).toEqual({
+  it('keeps the estimated margin independent of order costs, including zero and negative values', () => {
+    const order = { saleSubtotal: '950.00', rate: '625.00' };
+    const company = (overrides: object) => reportCompanyAmounts({ ...project, order, ...overrides } as any);
+    expect(company({ materialProfits: { expectedProfit: '325.00' } })).toEqual({
       materialSaleSubtotal: 900, factoryRate: 589.11, estimatedCompanyProfit: 310.89,
     });
-    expect(reportCompanyAmounts(ordered as any, false, 'pdf')).toEqual({
-      materialSaleSubtotal: 950, factoryRate: 625, estimatedCompanyProfit: 325,
+    expect(company({ dealerNetwork: { level: 'SUBDEALER' }, networkBillingPriceT: '760', manualDiscountSummary: null })).toEqual({
+      materialSaleSubtotal: 760, factoryRate: 589.11, estimatedCompanyProfit: 170.89,
     });
+    expect(company({ manualDiscountSummary: { payer: 'ACCOUNT_OWNER', material: { subtotal: '0.00' } } })).toEqual({
+      materialSaleSubtotal: 0, factoryRate: 589.11, estimatedCompanyProfit: -589.11,
+    });
+    expect(company({ priceT: '0.00', rateT: '0.00', manualDiscountSummary: null }).estimatedCompanyProfit).toBe(0);
   });
 
   it('keeps an external dealer discount in their own margin', () => {

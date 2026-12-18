@@ -1117,9 +1117,10 @@ export class EstimatePdfHtmlBuilder {
       </section>` : dealerCompanyProfit ? `<section class="card dealer-profit keep-together company-material-row" aria-label="${t('Company net material profit')}">
         <div class="dealer-profit-heading"><strong>${t('Company net material profit')}</strong><span>${companyMaterialAmount}</span></div></section>` : '';
 
-    const profitability = reportCompanyAmounts({
-      ...estimate, manualDiscountSummary: manualDiscount, materialProfits,
-    }, Boolean(network), 'pdf');
+    const profitability = reportKind === 'admin'
+      ? reportCompanyAmounts(estimate.manualDiscountSummary === undefined
+          ? { ...estimate, manualDiscountSummary: manualDiscount } : estimate)
+      : null;
     const billingMode = network
       ? (network.payerType === 'CUSTOMER' ? 'INTERNAL' : 'EXTERNAL')
       : estimate.dealerModeSnapshot ?? 'EXTERNAL';
@@ -1133,7 +1134,7 @@ export class EstimatePdfHtmlBuilder {
       : materialProfits?.realProfit == null ? t('Pending real factory cost') : t('Pending dealer earnings');
     const showDealerEarnings = internalDealer || Boolean(earningsReport?.dealerEarnings || subdealerEarnings);
     const adminProfitability =
-      reportKind === 'admin'
+      profitability
         ? `
           <div class="card profitability keep-together">
             <div class="profit-heading"><strong>${t('Material financial summary')}</strong><small>${t('Installation profit is not included in these figures.')}</small></div>

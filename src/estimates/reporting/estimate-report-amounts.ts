@@ -1,5 +1,6 @@
 import Decimal from 'decimal.js';
 import type { AuthUser } from '@/auth/types/auth-user.type';
+import { calculateMaterialProfitBases } from '@/common/material-profit-bases';
 import type { MaterialPricingColumn } from '@/dealer-network/material-pricing';
 import type { EstimateDiscountSummary } from '../discounts/estimate-discount';
 import type { EstimateWithRelations } from '../estimates.service';
@@ -104,24 +105,30 @@ export function reportProfit(
   return { material: money(material), services: money(services), total: money(material.plus(services)) };
 }
 
-// The admin PDF historically uses the order's booked amounts when a profit
-// report exists. View Details uses the estimate for external and direct sales.
-export function reportCompanyAmounts(estimate: Source, network: boolean, view: 'details' | 'pdf' = 'details') {
+// The estimate's projected margin always uses its own quoted amounts. Actual
+// costs, payments and settled earnings belong to the separate financial report.
+type CompanyQuote = Pick<Source, 'user' | 'dealerNetwork' | 'dealerNetworkSnapshot' | 'networkBillingPriceT' |
+  'dealerModeSnapshot' | 'customerPriceT' | 'priceT' | 'rateT' | 'manualDiscountSummary'>;
+
+export function reportCompanyAmounts(estimate: CompanyQuote) {
+  const network = estimate.dealerNetwork || estimate.dealerNetworkSnapshot;
   const internalDealer = estimate.user?.role?.name === 'dealer' && estimate.dealerModeSnapshot === 'INTERNAL';
+  const quoteSale = network ? estimate.networkBillingPriceT
+    : internalDealer ? estimate.customerPriceT : estimate.priceT;
   const manual = estimate.manualDiscountSummary;
-  const pdf = view === 'pdf';
-  const useOrder = pdf ? Boolean(estimate.materialProfits) : internalDealer;
-  const factory = decimal(useOrder ? estimate.order?.rate ?? estimate.rateT : estimate.rateT);
-  const estimateSale = internalDealer
-    ? manual?.payer === 'CUSTOMER' ? manual.material.subtotal : estimate.customerPriceT
-    : manual?.payer === 'ACCOUNT_OWNER' ? manual.material.subtotal : estimate.priceT;
-  const sale = decimal(network
-    ? estimate.order?.saleSubtotal ?? manual?.material.subtotal ?? estimate.networkBillingPriceT
-    : useOrder ? estimate.order?.saleSubtotal ?? estimateSale : estimateSale);
-  const basis = network && pdf ? decimal(estimate.networkBillingPriceT) : sale;
-  const profit = (pdf || internalDealer || network) && estimate.materialProfits
-    ? decimal(estimate.materialProfits.expectedProfit) : basis.minus(factory);
-  return { factoryRate: money(factory), materialSaleSubtotal: money(sale), estimatedCompanyProfit: money(profit) };
+  // Network discounts already use the payer selected by billingEstimate.
+  const discountedSale = network || manual?.payer === (internalDealer ? 'CUSTOMER' : 'ACCOUNT_OWNER')
+    ? manual?.material.subtotal : undefined;
+  const saleSubtotal = decimal(discountedSale ?? quoteSale);
+  const factoryRate = decimal(estimate.rateT);
+  const { expectedProfit } = calculateMaterialProfitBases({
+    customerPrice: saleSubtotal, appBasePrice: factoryRate, dealerPrice: saleSubtotal,
+  });
+  return {
+    factoryRate: money(factoryRate),
+    materialSaleSubtotal: money(saleSubtotal),
+    estimatedCompanyProfit: money(expectedProfit),
+  };
 }
 
 // Called only after network and role filtering. A masked discount, commission
@@ -154,6 +161,6 @@ export function buildPrivateReportAmounts(estimate: Source, viewer: AuthUser) {
       profit: reportProfit(values, network?.materialProfit, !network || network.viewerIsOwner),
       serviceEarnings: dealerServiceProfits(estimate),
     }),
-    ...(staff && { company: reportCompanyAmounts(estimate, Boolean(network)) }),
+    ...(staff && { company: reportCompanyAmounts(estimate) }),
   };
 }
