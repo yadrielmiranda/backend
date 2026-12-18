@@ -8,6 +8,7 @@ import {
   paymentIsCovered,
 } from '@/payments/payment-accounting';
 import { discountedInstallationTotal } from '@/estimates/discounts/estimate-discount';
+import { isInstallationCanceled } from '@/installation/installation-flow-policy';
 import { assertWarehouseFulfillment } from './factory-fulfillment';
 import { installationDestination } from './warehouse-installation';
 
@@ -68,6 +69,15 @@ export async function assertWarehouseRelease(
     );
   }
   assertWarehouseFulfillment(order, 'RELEASE');
+  const installation = order.estimate.installationJob;
+  // Older cancellations could leave a delivery method with no installation to fulfill it.
+  if (order.fulfillmentMethod === 'INSTALLATION_DELIVERY' &&
+      ['Preparing for pickup', 'Ready to pick up'].includes(order.status.name) &&
+      (!installation || isInstallationCanceled(installation))) {
+    throw new BadRequestException(
+      'This order is no longer assigned to an active installation. Review Pickup or Delivery before releasing parts.',
+    );
+  }
   if (order.fulfillmentMethod === 'UNDECIDED')
     throw new BadRequestException(
       'Choose Pickup or Delivery on the order before releasing parts.',
@@ -77,7 +87,6 @@ export async function assertWarehouseRelease(
     throw new BadRequestException(
       'Material payment must be covered before releasing parts.',
     );
-  const installation = order.estimate.installationJob;
   if (!schedule && installation && installation.status !== 'CANCELED') {
     const paid = installation.payments.reduce(
       (sum, p) =>

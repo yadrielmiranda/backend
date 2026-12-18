@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { GlobalParameterKey, PaymentMethod, PaymentType, Prisma } from '@prisma/client';
 import Stripe from 'stripe';
 import { PaymentsService } from '@/payments/payments.service';
+import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
 import { reconcileRevisedOrder } from '@/payments/estimate-order';
 import { InstallationWorkflowService, SCHEDULE_DEPOSIT_TERMS } from '@/installation/installation-workflow.service';
 import {
@@ -287,6 +288,91 @@ function fixture({
   };
   return { ledger, refunds, intent, stripe, estimate, tx, service, workflow, notifications, actor, manual, approve, createSession };
 }
+
+describe('Delivery charges after installation cancellation', () => {
+  const item = { type: PaymentType.DELIVERY, sequence: 1 };
+  const dto = { ...item, estimateId: 1 };
+  function project(mode: string, refunded: boolean) {
+    const f = fixture({ mode });
+    const delivery = { id: 71, orderId: 22, sequence: 1, type: 'INSTALLATION_OVERRIDE',
+      status: refunded ? 'READY_TO_SCHEDULE' : 'PAYMENT_DUE', total: decimal(120) };
+    f.estimate.installationJob.status = 'CANCELED';
+    f.estimate.paymentPlanSnapshot = null;
+    f.estimate.status.name = 'Ordered';
+    f.estimate.order = { id: 22, number: 'OR22', status: { name: 'Preparing for pickup' },
+      deliveries: [delivery], extraCharges: [] };
+    if (refunded) f.estimate.payments.push({
+      id: 10, idEst: 1, ...item, deliveryId: delivery.id, status: 'REFUNDED', baseAmount: decimal(120),
+      netPaidBaseAmount: decimal(0), refundedAmount: decimal(120), refundCreditAmount: decimal(30),
+    });
+    f.tx.orderDelivery = {
+      findFirst: jest.fn(async ({ where }) => f.estimate.order.deliveries.find(d => d.sequence === where.sequence)),
+      findUnique: jest.fn(async ({ where }) => f.estimate.order.deliveries.find(d => d.id === where.id)),
+    };
+    return { ...f, delivery, controller: new PaymentsController(f.service) };
+  }
+
+  it.each([false, true])('excludes only the orphan charge from offers, notices and all payment routes (refund %s)', async refunded => {
+    const f = project('INTERNAL', refunded);
+    f.estimate.order.deliveries.push({
+      ...f.delivery, id: 72, sequence: 2, type: 'PRE_DELIVERY', status: 'PAYMENT_DUE', total: decimal(50),
+    });
+    const before = JSON.stringify(f.estimate.payments);
+    await expect(f.controller.getPublicPaymentContext('customer-link')).resolves.toMatchObject({
+      payments: [{ type: 'DELIVERY', sequence: 2, baseAmount: '50.00' }],
+    });
+    await expect(readInstallmentNoticeEligibility(f.tx, 1)).resolves.toMatchObject({
+      installments: [{ key: 'delivery:2', amount: '50.00' }],
+    });
+    await expect(f.controller.createPublicCheckoutSession('customer-link', item)).rejects.toThrow('requires staff review');
+    await expect(f.controller.createPublicCheckoutSession('customer-link', {
+      items: [item, { ...item, sequence: 2 }], expectedBalance: refunded ? 140 : 170,
+    })).rejects.toThrow('A selected payment is no longer available');
+    await expect(f.controller.recordManualPayment({
+      ...dto, ...confirmedPayment([1, refunded ? 9000 : 12000]), method: PaymentMethod.CASH,
+      fundsVerified: true, reference: 'cash-receipt',
+    }, { user: { id: 1, role: { name: 'admin' } } } as any)).rejects.toThrow('requires staff review');
+    const g = project('EXTERNAL', refunded);
+    await expect(g.controller.createCheckoutSession(dto, { user: g.actor } as any)).rejects.toThrow('requires staff review');
+    expect(JSON.stringify(f.estimate.payments)).toBe(before);
+    for (const test of [f, g]) {
+      expect(test.tx.payment.upsert).not.toHaveBeenCalled();
+      expect(test.createSession).not.toHaveBeenCalled();
+    }
+  });
+
+  it('does not resume or modify an existing checkout after the installation is canceled', async () => {
+    const f = project('EXTERNAL', false);
+    f.estimate.installationJob.status = 'APPROVED';
+    const checkout = () => f.controller.createCheckoutSession(dto, { user: f.actor } as any);
+    await checkout();
+    expect(f.estimate.payments[1]).toMatchObject({ deliveryId: 71, status: 'PENDING', stripeSessionId: 'cs_simulated' });
+    const retrieve = jest.spyOn(f.stripe.checkout.sessions, 'retrieve').mockResolvedValue({
+      id: 'cs_simulated', status: 'open', payment_status: 'unpaid', url: 'https://example.test/checkout',
+    } as any);
+    const expire = jest.spyOn(f.stripe.checkout.sessions, 'expire').mockResolvedValue({} as any);
+    f.estimate.installationJob.status = 'CANCELED';
+    await expect(checkout()).rejects.toThrow('requires staff review');
+    expect(retrieve).not.toHaveBeenCalled();
+    expect(expire).not.toHaveBeenCalled();
+    expect(f.createSession).toHaveBeenCalledTimes(1);
+    expect(f.estimate.payments[1]).toMatchObject({ deliveryId: 71, status: 'PENDING', stripeSessionId: 'cs_simulated' });
+  });
+
+  it('checks the delivery sequence for an older refund without a delivery id and allows active installations', async () => {
+    const f = project('INTERNAL', true);
+    f.estimate.payments[1].deliveryId = null;
+    const offers = async () => (await f.controller.getPublicPaymentContext('customer-link')).payments;
+    f.estimate.installationJob = null;
+    expect(await offers()).toEqual([]);
+    f.estimate.installationJob = { id: 3, status: 'APPROVED', quotes: [], canceledAt: new Date() };
+    expect(await offers()).toEqual([]);
+    f.estimate.installationJob.canceledAt = null;
+    expect(await offers()).toMatchObject([{ ...item, baseAmount: '90.00' }]);
+    f.delivery.status = 'CANCELED';
+    expect(await offers()).toEqual([]);
+  });
+});
 
 describe('First payment fulfillment through the payment controller', () => {
   const destination = { street: '201 Test Road', city: 'Miami', state: 'FL', postalCode: '33101' };

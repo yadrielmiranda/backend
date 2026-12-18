@@ -1,5 +1,6 @@
 import { billingAccountId, billingEstimate } from '@/dealer-network/dealer-network';
 import { fulfillmentInclude } from '@/deliveries/estimate-fulfillment-policy';
+import { requiresInstallationDeliveryReview } from '@/deliveries/installation-delivery-payment';
 import { assertNetworkEstimateCanProceed } from '@/dealer-network/network-access';
 import { assertNoPendingMaterialRevision } from '@/estimates/material-revisions/material-revision-policy';
 import { assertEstimateNotCanceled } from '@/estimates/estimate-lifecycle-policy';
@@ -367,6 +368,13 @@ export async function getCheckoutPaymentContext(
     description = `Extra charge #${extraCharge.sequence} — Order #${estimate.order.number}`;
   } else {
     throw new BadRequestException(`Unsupported payment type: ${type}.`);
+  }
+
+  // Reviewed refunds bypass PAYMENT_DUE. Check both paths before offering or collecting money.
+  if (type === PaymentType.DELIVERY && requiresInstallationDeliveryReview(
+    delivery ?? estimate.order?.deliveries.find(item => item.sequence === paymentSequence), job,
+  )) {
+    throw new ConflictException('This delivery with installation requires staff review before payment.');
   }
 
   const scheduledNoCharge = type === PaymentType.INSTALLMENT && baseAmount.eq(0);

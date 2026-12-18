@@ -2,6 +2,7 @@ import { OrdersService } from './orders.service';
 import { OrdersController } from './orders.controller';
 import { presentApiResponse } from '@/common/response-privacy.interceptor';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
+import { Prisma } from '@prisma/client';
 
 function fixture(estimateFulfillment?: any) {
   const estimate = {
@@ -38,10 +39,27 @@ function fixture(estimateFulfillment?: any) {
     estimate: { findUnique: jest.fn().mockResolvedValue(estimate) },
     user: { findMany: jest.fn().mockResolvedValue([]), findUnique: jest.fn() },
   };
-  return { db, estimate, service: new OrdersService(db as any, {} as any, {} as any, {} as any) };
+  return { db, order, estimate, service: new OrdersService(db as any, {} as any, {} as any, {} as any) };
 }
 
 describe('Order customer installation prices', () => {
+  it('omits the canceled installation delivery link and keeps unrelated payments available', async () => {
+    const { service, estimate, order } = fixture();
+    estimate.installationJob.status = 'CANCELED';
+    const delivery = { id: 17, sequence: 1, type: 'INSTALLATION_OVERRIDE', status: 'PAYMENT_DUE', total: new Prisma.Decimal(120) };
+    order.deliveries.push(delivery);
+    const anchor = async () => (await service.findAll())[0].paymentAnchor;
+    expect(await anchor()).toBeNull();
+    delivery.status = 'READY_TO_SCHEDULE';
+    estimate.payments.push({ type: 'DELIVERY', sequence: 1, deliveryId: 17, status: 'REFUNDED',
+      baseAmount: delivery.total, refundedAmount: delivery.total, netPaidBaseAmount: new Prisma.Decimal(0) });
+    expect(await anchor()).toBeNull();
+    order.deliveries.push({ ...delivery, id: 18, sequence: 2, type: 'STANDARD', status: 'PAYMENT_DUE' });
+    expect(await anchor()).toBe('order-additional-payments');
+    delivery.type = 'REDELIVERY';
+    expect(await anchor()).toBe('estimate-payment');
+  });
+
   it.each(['CANCELED', null])('preserves %s installation state without reporting obsolete charges', async status => {
     const { service, estimate } = fixture();
     if (status) estimate.installationJob.status = status;
@@ -50,6 +68,15 @@ describe('Order customer installation prices', () => {
     for (const order of [await service.findOneForUser(1, operator), ...await service.findAllForUser(operator)]) {
       expect(order.estimate.installationJob).toEqual(status ? { id: 3, status } : null);
       expect(order.estimate.installationSummary).toBeNull();
+    }
+  });
+
+  it('keeps an older cancellation visible to operators without disclosing the cancellation details', async () => {
+    const { service, estimate } = fixture();
+    Object.assign(estimate.installationJob, { canceledAt: new Date(), cancellationReason: 'Private' });
+    const operator = { id: 2, role: { name: 'operator' } } as const;
+    for (const order of [await service.findOneForUser(1, operator), ...await service.findAllForUser(operator)]) {
+      expect(order.estimate.installationJob).toEqual({ id: 3, status: 'CANCELED' });
     }
   });
 

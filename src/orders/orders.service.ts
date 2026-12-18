@@ -38,6 +38,7 @@ import {
 } from './dto/order-extra-charge.dto';
 import {
   canCreateInstallationExtraCharge,
+  isInstallationCanceled,
   nextManualOrderStatus,
 } from '@/installation/installation-flow-policy';
 import { calculateEstimateDiscount, discountedInstallationTotal } from '@/estimates/discounts/estimate-discount';
@@ -48,6 +49,7 @@ import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-
 import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 import type { StandardDeliveryQuote } from '@/deliveries/standard-delivery-quote';
 import { canViewEstimateFulfillment } from '@/deliveries/estimate-fulfillment-policy';
+import { requiresInstallationDeliveryReview } from '@/deliveries/installation-delivery-payment';
 import { isConfirmedAddressLocation } from '@/common/address-location';
 
 const EXTRA_CHARGE_ALREADY_ANSWERED =
@@ -110,9 +112,11 @@ const orderListInclude = {
 
 // Keep the complete job for pricing and payment checks. The operator's order
 // view only needs its identity and stage alongside the commercial summary.
-function operatorEstimate<T extends { installationJob: { id: number; status: InstallationJobStatus } | null }>(estimate: T) {
+function operatorEstimate<T extends { installationJob: { id: number; status: InstallationJobStatus; canceledAt: Date | null } | null }>(estimate: T) {
   const { installationJob: job, ...summary } = estimate;
-  return { ...summary, installationJob: job ? { id: job.id, status: job.status } : null };
+  return { ...summary, installationJob: job ? {
+    id: job.id, status: isInstallationCanceled(job) ? InstallationJobStatus.CANCELED : job.status,
+  } : null };
 }
 
 function withOrderEstimateSummary(estimate: Prisma.OrderGetPayload<{ include: typeof orderDetailsInclude }>['estimate']) {
@@ -156,13 +160,16 @@ async function withOrderListSummary(db: Prisma.TransactionClient, order: Prisma.
   const legacyInstallationDue = !schedule && activeInstallation &&
     job.status === InstallationJobStatus.INSTALLATION_PAYMENT_PENDING &&
     discountedInstallationTotal(estimate, job).gt(installationCredit);
-  const additionalPaymentDue = legacyInstallationDue || order.deliveries.some(unpaid) ||
+  const additionalPaymentDue = legacyInstallationDue ||
+    order.deliveries.some(d => unpaid(d) && !requiresInstallationDeliveryReview(d, job)) ||
     (activeInstallation && order.extraCharges.some(unpaid));
   let paymentAnchor: 'estimate-payment' | 'order-additional-payments' | null = null;
   if (!['Canceled', 'Cancelled'].includes(order.status.name)) {
     if (schedule?.next?.status === 'DUE' || order.estimate.payments.some(p =>
       !(job?.status === 'CANCELED' && p.type === PaymentType.INSTALLATION_DEPOSIT) &&
       p.type !== PaymentType.INSTALLMENT && !p.refundReviewPending && hasRefundHistory(p) &&
+      !(p.type === PaymentType.DELIVERY && order.deliveries.some(d =>
+        (d.id === p.deliveryId || d.sequence === p.sequence) && requiresInstallationDeliveryReview(d, job))) &&
       remainingRefundBalance(p).gt(0) && (!schedule || [PaymentType.DELIVERY, PaymentType.EXTRA].includes(p.type as any)))) {
       paymentAnchor = 'estimate-payment';
     } else if (additionalPaymentDue) {
@@ -387,34 +394,35 @@ export class OrdersService {
       }
     }
 
+    const preparing = statusWillChange && nextStatus?.name === 'Preparing for pickup';
     const data: Prisma.OrderUpdateInput = {
       ...(updateOrderDto.statusId !== undefined && {
         statusId: updateOrderDto.statusId,
       }),
       ...(statusWillChange && { updateStatus: new Date() }),
-      ...(statusWillChange &&
-        nextStatus?.name === 'Preparing for pickup' && {
-          fulfillmentMethod:
-            current.estimate.installationJob &&
-            current.estimate.installationJob.status !==
-              InstallationJobStatus.CANCELED
-              ? OrderFulfillmentMethod.INSTALLATION_DELIVERY
-              : OrderFulfillmentMethod.UNDECIDED,
-          fulfillmentSelectedAt:
-            current.estimate.installationJob &&
-            current.estimate.installationJob.status !==
-              InstallationJobStatus.CANCELED
-              ? new Date()
-              : null,
-          pickupCompletedAt: null,
-        }),
     };
 
     const updated = await this.prisma.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${current.idEst} FOR UPDATE`;
-      const live = await tx.order.findUnique({ where: { id }, select: { statusId: true, updatedAt: true } });
+      const live = await tx.order.findUnique({
+        where: { id },
+        select: {
+          statusId: true, updatedAt: true,
+          ...(preparing && { estimate: { select: { installationJob: { select: { status: true, canceledAt: true } } } } }),
+        },
+      });
       if (!live || live.statusId !== current.statusId || live.updatedAt.getTime() !== current.updatedAt.getTime())
         throw new ConflictException('This order changed. Refresh it before updating its status.');
+      // An installation can be canceled before preparation without updating the order itself.
+      const job = preparing ? live.estimate.installationJob : current.estimate.installationJob;
+      const installationActive = Boolean(job && !isInstallationCanceled(job));
+      if (preparing) {
+        data.fulfillmentMethod = installationActive
+          ? OrderFulfillmentMethod.INSTALLATION_DELIVERY
+          : OrderFulfillmentMethod.UNDECIDED;
+        data.fulfillmentSelectedAt = installationActive ? new Date() : null;
+        data.pickupCompletedAt = null;
+      }
       if (statusWillChange) await assertMaterialReadyForFactory(tx, current.idEst);
       const before = statusWillChange ? await readInstallmentNoticeEligibility(tx, current.idEst) : null;
       const saved = await tx.order.update({
@@ -448,8 +456,7 @@ export class OrdersService {
           orderNumber: saved.number,
           statusName: saved.status.name,
           fulfillmentMethod: saved.fulfillmentMethod,
-          installationActive: Boolean(current.estimate.installationJob
-            && current.estimate.installationJob.status !== InstallationJobStatus.CANCELED),
+          installationActive,
         };
         await sendNewInstallmentNotices(tx, this.notificationsService, before, after, {
           status: {

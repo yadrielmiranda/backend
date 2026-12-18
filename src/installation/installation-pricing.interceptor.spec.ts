@@ -135,6 +135,13 @@ function expectCommercial(result: any) {
 }
 
 describe('installation pricing response privacy', () => {
+  it('keeps the receipt count used by delivery cancellation internal', () => {
+    const payment = { type: 'DELIVERY', status: 'FAILED', _count: { receipts: 1 } };
+    const result = presentInstallationPricing({ delivery: { payment } }, user('dealer'));
+    expect(result.delivery.payment).toEqual({ type: 'DELIVERY', status: 'FAILED' });
+    expect(payment._count.receipts).toBe(1);
+  });
+
   it('keeps dealer customer pricing off technician jobs while preserving sanitized public quotes', () => {
     const customerChargesSummary = { customerTotal: '1250.00', lines: [] };
     const source = { ...job, customerChargesSummary,

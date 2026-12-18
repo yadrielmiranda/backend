@@ -156,6 +156,7 @@ export function presentInstallationPricing(
       Object.entries(source)
         .filter(
           ([key]) =>
+            !(key === '_count' && source.type === 'DELIVERY' && record(source._count) && 'receipts' in source._count) &&
             key !== 'customerCharges' &&
             (key !== 'customerChargesSummary' || !('estimate' in source && Array.isArray(source.quotes)) ||
               ['admin', 'operator', 'dealer'].includes(user?.role?.name ?? '')) &&

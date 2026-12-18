@@ -15,6 +15,7 @@ import {
 import Decimal from "decimal.js";
 import { hasEstimatePaymentHistory, isMaterialPaymentLocked } from "@/estimates/estimate-lifecycle-policy";
 import { decimalAmount, paidPrincipal, paymentIsCovered } from "@/payments/payment-accounting";
+import { installationDeliveryChange, type CancellationOrder, type CancellationPayment } from "./installation-delivery-cancellation";
 
 export function canViewAllInstallations(
   roleName: string | null | undefined,
@@ -305,9 +306,9 @@ export function installationCancellationState<T extends InstallationPayment>(job
   status: InstallationJobStatus;
   payments: T[];
   estimate: {
-    order: unknown;
+    order: CancellationOrder | null;
     paymentPlanSnapshot: unknown;
-    payments: Pick<Payment, "status" | "stripeSessionId" | "stripePaymentIntentId">[];
+    payments: CancellationPayment[];
   };
 }) {
   const { status, payments, estimate } = job;
@@ -328,7 +329,9 @@ export function paidInstallationCancellationAccess(
   staff: boolean,
   materialRevisionPending: boolean,
 ) {
-  const unavailable = { canCancelPaidInstallation: false, paidInstallationCancellationBlock: null };
+  const unavailable = {
+    canCancelPaidInstallation: false, paidInstallationCancellationBlock: null, installationDeliveryCancellation: null,
+  };
   if (!staff || job.status === InstallationJobStatus.CANCELED) return unavailable;
   const state = installationCancellationState(job);
   if (!state.deposit) {
@@ -343,7 +346,14 @@ export function paidInstallationCancellationAccess(
   if (job.estimate.paymentPlanSnapshot && materialRevisionPending) {
     return { ...unavailable, paidInstallationCancellationBlock: "MATERIAL_REVISION" as const };
   }
-  return { canCancelPaidInstallation: true, paidInstallationCancellationBlock: null };
+  const delivery = installationDeliveryChange(job.estimate.order, job.estimate.payments);
+  if (delivery.action === 'review') {
+    return { ...unavailable, paidInstallationCancellationBlock: 'INSTALLATION_DELIVERY_REVIEW' as const };
+  }
+  return {
+    canCancelPaidInstallation: true, paidInstallationCancellationBlock: null,
+    installationDeliveryCancellation: delivery.action === 'reset' ? delivery.confirmation : null,
+  };
 }
 
 export function canEditUnpaidWaivedInstallation(job: {

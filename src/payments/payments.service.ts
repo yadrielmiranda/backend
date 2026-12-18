@@ -213,7 +213,7 @@ export class PaymentsService {
         estimate: {
           select: {
             idUser: true,
-            installationJob: { select: { status: true } },
+            installationJob: { select: { status: true, canceledAt: true } },
           },
         },
       },
@@ -231,8 +231,7 @@ export class PaymentsService {
     }
 
     const installationActive = Boolean(
-      order.estimate.installationJob &&
-        order.estimate.installationJob.status !== InstallationJobStatus.CANCELED,
+      order.estimate.installationJob && !isInstallationCanceled(order.estimate.installationJob),
     );
     // A replay can repair a real status transition today. Compare that transition
     // in isolation instead of treating the old captured payment as a new one.

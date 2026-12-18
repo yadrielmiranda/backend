@@ -361,7 +361,10 @@ describe('Installation quote decisions refer to the proposal that was reviewed',
     await respond(f, owner, 'APPROVED', opened.reviewToken);
     const applied = copy(f.state.revisions[0]);
     expect(applied.appliedAt).toBeTruthy();
-    f.state.estimate.order = { id: 9, number: 'SYNTHETIC', status: { name: 'Preparing for pickup' } };
+    f.state.estimate.order = {
+      id: 9, number: 'SYNTHETIC', status: { name: 'Preparing for pickup' },
+      fulfillmentMethod: 'INSTALLATION_DELIVERY', deliveries: [],
+    };
     f.state.estimate.status.name = 'Ordered';
     const before = copy(f.state);
 
@@ -689,7 +692,7 @@ describe('Corrections to proposed replacements and removals', () => {
     await remove(f);
     await expect(f.controller.proposeMeasurementPiece(40, 20, { action: 'RESTORE', quoteId: 50 }, { user: owner } as never))
       .rejects.toThrow(/Only company staff/);
-    f.state.estimate.order = { id: 17 };
+    f.state.estimate.order = { id: 17, fulfillmentMethod: 'UNDECIDED', deliveries: [] };
     const before = copy(f.state);
     await expect(restore(f)).rejects.toThrow(/order/i);
     expect(copy(f.state)).toEqual(before);
@@ -1025,7 +1028,9 @@ describe('Combined remeasurement and added pieces', () => {
     await assert.rejects(() => add(f), /accept the remeasurement schedule/);
   });
   it('keeps order changes on the existing order revision flow', async () => {
-    const f = fixture(); f.state.estimate.order = { id: 9 }; await assert.rejects(() => add(f), /Revise order/);
+    const f = fixture();
+    f.state.estimate.order = { id: 9, fulfillmentMethod: 'UNDECIDED', deliveries: [] };
+    await assert.rejects(() => add(f), /Revise order/);
   });
   it('does not edit an original or foreign unit through the addition endpoint', async () => {
     const f = fixture(); await add(f);

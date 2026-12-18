@@ -11,6 +11,7 @@ import {
   IsIn,
   IsInt,
   IsNumber,
+  IsObject,
   IsOptional,
   IsString,
   Matches,
@@ -340,11 +341,30 @@ export class RespondInstallationAppointmentDto {
   note?: string;
 }
 
+class InstallationDeliveryCancellationDto {
+  @IsInt()
+  @Min(1)
+  deliveryId: number;
+
+  @IsString()
+  @Matches(/^\d{1,10}\.\d{2}$/)
+  amount: string;
+
+  @IsDateString()
+  updatedAt: string;
+}
+
 export class CancelInstallationDto {
   @IsOptional()
   @IsString()
   @MaxLength(1000)
   reason?: string;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => InstallationDeliveryCancellationDto)
+  installationDeliveryCancellation?: InstallationDeliveryCancellationDto;
 }
 
 // Las piezas nuevas y las medidas comparten la revisión de la cotización vigente.

@@ -147,6 +147,15 @@ describe('Accepted estimate delivery after order conversion', () => {
     expect(f.db.orderDelivery.create).toHaveBeenCalledTimes(1);
   });
 
+  it('allows pickup after a legacy cancellation even if a later permit edit changed the status', async () => {
+    const f = fixture(false);
+    f.order.fulfillmentMethod = 'INSTALLATION_DELIVERY';
+    f.order.estimate.installationJob = { status: 'SCHEDULED', canceledAt: new Date() };
+    await f.service.selectPickup(40, admin);
+    expect(f.order.fulfillmentMethod).toBe('CUSTOMER_PICKUP');
+    expect(f.db.orderDelivery.create).not.toHaveBeenCalled();
+  });
+
   it('invalidates the old quote on pickup and requires a new price even at the original destination', async () => {
     const f = fixture();
     await f.service.selectPickup(40, admin);

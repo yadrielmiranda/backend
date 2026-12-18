@@ -49,6 +49,18 @@ describe('manual warehouse release selection', () => {
     }
   });
 
+  it.each(['Preparing for pickup', 'Ready to pick up'])('blocks an orphaned installation delivery at %s without moving stock', async stage => {
+    for (const job of [null, { status: 'CANCELED' }, { status: 'SCHEDULED', canceledAt: new Date() }]) {
+      const f = fixture();
+      f.order.fulfillmentMethod = 'INSTALLATION_DELIVERY';
+      f.order.status.name = stage;
+      f.order.estimate.installationJob = job;
+      const before = f.snapshot();
+      await expect(f.service.releaseWarehousePo(poRelease(), admin)).rejects.toThrow('Review Pickup or Delivery');
+      expect(f.snapshot()).toEqual(before);
+    }
+  });
+
   it('records installation provenance and an unsigned summary from the exact-PO endpoint', async () => {
     const f = fixture();
     f.order.fulfillmentMethod = 'INSTALLATION_DELIVERY';

@@ -1,7 +1,9 @@
-import { HttpException, NotFoundException } from '@nestjs/common';
+import { ConflictException, HttpException, NotFoundException, ValidationPipe } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { defaultPlan } from '@/payment-plans/payment-plan';
+import { CancelInstallationDto } from './dto/installation-workflow.dto';
 import { InstallationPricingService } from './installation-pricing.service';
+import { InstallationWorkflowController } from './installation-workflow.controller';
 import { InstallationWorkflowService } from './installation-workflow.service';
 
 const admin = { id: 1, role: { name: 'admin' } } as const;
@@ -266,6 +268,285 @@ describe('Admin cancellation after the installation deposit is paid', () => {
     await expect(f.workflow.cancelInstallation(f.job.id, {}, operator)).resolves.toMatchObject({
       ...unavailable, status: 'CANCELED',
     });
+  });
+
+  describe('delivery with installation on an existing order', () => {
+    const confirmation = { deliveryId: 8, amount: '120.00', updatedAt: '2026-12-10T18:00:00.000Z' };
+    const confirmed = { reason: 'Materials only', installationDeliveryCancellation: confirmation };
+    const req = { user: admin } as never;
+
+    function legacy(stage = 'Preparing for pickup') {
+      const f = paidFixture();
+      f.quote.status = 'APPROVED';
+      f.job.status = 'INSTALLATION_PAYMENT_PENDING';
+      f.estimate.status.name = 'Ordered';
+      f.estimate.paymentPlanSnapshot = null;
+      f.job.payments[0].installationJobId = f.job.id;
+      f.estimate.payments.push({ id: 52, type: 'MATERIAL', status: 'PAID', baseAmount: dec(1000) });
+      const delivery = {
+        id: 8, orderId: 10, sequence: 2, type: 'INSTALLATION_OVERRIDE', status: 'PAYMENT_DUE',
+        total: dec(120), updatedAt: new Date(confirmation.updatedAt), scheduledFor: null,
+        paidAt: null, completedAt: null, canceledAt: null, payment: null, internalReason: 'Internal only',
+      };
+      const order = {
+        id: 10, idEst: f.estimate.id, status: { name: stage }, number: 'ORD-10',
+        fulfillmentMethod: 'INSTALLATION_DELIVERY', fulfillmentSelectedAt: new Date(0),
+        pickupCompletedAt: null, deliveries: [delivery], extraCharges: [],
+      };
+      f.estimate.order = order;
+      f.tx.globalParameter = { findUnique: jest.fn(async () => null) };
+      f.tx.order = {
+        updateMany: jest.fn(async ({ data }) => { Object.assign(order, data); return { count: 1 }; }),
+      };
+      f.tx.orderDelivery = {
+        findFirst: jest.fn(async ({ where }) => order.deliveries.find(d => d.sequence === where.sequence)),
+        updateMany: jest.fn(async ({ where, data }) => {
+          const target = order.deliveries.find(d => d.id === where.id && d.status === where.status);
+          if (!target) return { count: 0 };
+          Object.assign(target, data);
+          return { count: 1 };
+        }),
+      };
+      const controller = new InstallationWorkflowController(f.workflow);
+      const cancel = (dto: CancelInstallationDto = confirmed) => controller.cancelInstallation(f.job.id, dto, req);
+      return { ...f, delivery, order, controller, cancel };
+    }
+
+    function expectNoCancellation(f: ReturnType<typeof legacy>) {
+      expect(f.tx.orderDelivery.updateMany).not.toHaveBeenCalled();
+      expect(f.tx.order.updateMany).not.toHaveBeenCalled();
+      expect(f.tx.installationJob.update).not.toHaveBeenCalled();
+      expect(f.tx.installationJob.delete).not.toHaveBeenCalled();
+      expect(f.tx.installationAppointment.updateMany).not.toHaveBeenCalled();
+      expect(f.tx.installationQuote.updateMany).not.toHaveBeenCalled();
+      expect(f.tx.estimateRevision.updateMany).not.toHaveBeenCalled();
+      expect(f.logs.log).not.toHaveBeenCalled();
+      expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+    }
+
+    it('accepts the displayed confirmation through the API and rejects malformed references', async () => {
+      const pipe = new ValidationPipe({
+        transform: true, whitelist: true, transformOptions: { enableImplicitConversion: true },
+      });
+      const validate = (data: unknown) => pipe.transform(data, { type: 'body', metatype: CancelInstallationDto });
+      await expect(validate(confirmed)).resolves.toEqual(confirmed);
+      await expect(validate({ reason: 'Materials only' })).resolves.toEqual({ reason: 'Materials only' });
+      for (const invalid of [{ deliveryId: 0 }, { amount: 'abc' }, { updatedAt: 'invalid' }]) {
+        await expect(validate({ installationDeliveryCancellation: { ...confirmation, ...invalid } }))
+          .rejects.toMatchObject({ status: 400 });
+      }
+    });
+
+    it.each(['Preparing for pickup', 'Ready to pick up'])('closes only the reviewed override in %s', async stage => {
+      const f = legacy(stage);
+      const prior = { ...f.delivery, id: 6, sequence: 1, status: 'CANCELED', canceledAt: new Date(0) };
+      f.order.deliveries.unshift(prior);
+      const expected = { ...available, installationDeliveryCancellation: confirmation };
+      await expect(f.controller.findOne(f.job.id, req)).resolves.toMatchObject(expected);
+      await expect(f.controller.findByEstimate(f.estimate.id, req)).resolves.toMatchObject(expected);
+      await expect(f.cancel()).resolves.toMatchObject({ status: 'CANCELED' });
+      expect(f.order).toMatchObject({
+        status: { name: stage }, fulfillmentMethod: 'UNDECIDED', fulfillmentSelectedAt: null,
+      });
+      expect(f.delivery).toMatchObject({ status: 'CANCELED', canceledAt: expect.any(Date), total: dec(120) });
+      expect(prior.canceledAt).toEqual(new Date(0));
+      expect(f.job.payments).toMatchObject([{ type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: dec(250) }]);
+      expect(f.estimate.totalPayable).toEqual(dec(1000));
+      expect(f.estimate.payments[1]).toMatchObject({ type: 'MATERIAL', status: 'PAID', baseAmount: dec(1000) });
+      expect(f.tx.estimateFulfillment.delete).not.toHaveBeenCalled();
+      const locks = f.tx.$queryRaw.mock.calls.map(([sql]) => sql.join(''));
+      expect(locks[0]).toMatch(/FROM Estimate .*FOR UPDATE/);
+      expect(locks[1]).toMatch(/FROM `Order` .*FOR UPDATE/);
+      expect(f.logs.log).toHaveBeenCalledWith(expect.objectContaining({
+        entityType: 'Order', entityId: f.order.id, userId: admin.id,
+        before: expect.objectContaining({ deliveryId: 8, deliveryStatus: 'PAYMENT_DUE', amount: '120.00' }),
+        after: expect.objectContaining({ deliveryId: 8, deliveryStatus: 'CANCELED', fulfillmentMethod: 'UNDECIDED' }),
+      }), f.tx);
+      expect(f.notifications.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+        recipientId: owner.id, actionUrl: `/orders/${f.order.id}`, message: expect.stringContaining('$120.00'),
+      }));
+      expect(f.notifications.createAndSend.mock.calls[0][0].message).not.toContain('Internal only');
+      await f.cancel();
+      expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+      expect(f.tx.orderDelivery.updateMany).toHaveBeenCalledTimes(1);
+      expect(f.tx.order.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('clears the included delivery even without a separate charge, retaining the order status', async () => {
+      const f = legacy();
+      f.order.deliveries = [];
+      await expect(f.cancel({})).resolves.toMatchObject({ status: 'CANCELED' });
+      expect(f.order).toMatchObject({
+        status: { name: 'Preparing for pickup' }, fulfillmentMethod: 'UNDECIDED', fulfillmentSelectedAt: null,
+      });
+      expect(f.tx.orderDelivery.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('preserves a separate redelivery when the reviewed override is canceled', async () => {
+      const f = legacy();
+      const redelivery = { ...f.delivery, id: 9, sequence: 3, type: 'REDELIVERY' };
+      f.order.deliveries.push(redelivery);
+      await expect(f.cancel()).resolves.toMatchObject({ status: 'CANCELED' });
+      expect(f.delivery.status).toBe('CANCELED');
+      expect(redelivery.status).toBe('PAYMENT_DUE');
+      expect(f.tx.orderDelivery.updateMany).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['PRE_DELIVERY', 'STANDARD', 'REDELIVERY'])('preserves independent %s deliveries', async type => {
+      const f = legacy(type === 'REDELIVERY' ? 'Delivered' : 'Ready to pick up');
+      f.delivery.type = type;
+      f.order.fulfillmentMethod = 'COMPANY_DELIVERY';
+      await expect(f.cancel({})).resolves.toMatchObject({ status: 'CANCELED' });
+      expect(f.tx.orderDelivery.updateMany).not.toHaveBeenCalled();
+      expect(f.tx.order.updateMany).not.toHaveBeenCalled();
+    });
+
+    it.each(['PRE_DELIVERY', 'STANDARD'])('preserves an active %s and flags competing primary charges', async type => {
+      const f = legacy();
+      const independent = { ...f.delivery, id: 9, sequence: 3, type };
+      f.order.deliveries.push(independent);
+      await expect(f.controller.findOne(f.job.id, req)).resolves.toMatchObject({
+        canCancelPaidInstallation: false, paidInstallationCancellationBlock: 'INSTALLATION_DELIVERY_REVIEW',
+      });
+      await expect(f.cancel()).rejects.toBeInstanceOf(ConflictException);
+      expectNoCancellation(f);
+      f.order.deliveries = [independent];
+      await expect(f.cancel({})).resolves.toMatchObject({ status: 'CANCELED' });
+      expect(f.tx.order.updateMany).not.toHaveBeenCalled();
+      expect(f.tx.orderDelivery.updateMany).not.toHaveBeenCalled();
+    });
+
+    it('keeps existing order plans and the owner restriction ahead of any delivery confirmation', async () => {
+      const f = legacy();
+      await expect(f.workflow.findJob(f.job.id, owner)).resolves.toMatchObject({
+        ...unavailable, installationDeliveryCancellation: null,
+      });
+      await expect(f.workflow.cancelInstallation(f.job.id, confirmed, owner)).rejects.toThrow('only company staff');
+      f.estimate.paymentPlanSnapshot = { version: 1, name: 'Default', planId: 1, definition: defaultPlan };
+      await expect(f.controller.findOne(f.job.id, req)).resolves.toMatchObject({
+        canCancelPaidInstallation: false, paidInstallationCancellationBlock: 'ORDER_WITH_PLAN',
+      });
+      await expect(f.cancel()).rejects.toThrow('payment plan');
+      expectNoCancellation(f);
+    });
+
+    it('lets the operator who owns the order confirm the charge displayed to them', async () => {
+      const f = legacy();
+      const operator = { id: owner.id, role: { name: 'operator' } };
+      f.estimate.user.role = operator.role;
+      const request = { user: operator } as never;
+      await expect(f.controller.findOne(f.job.id, request)).resolves.toMatchObject({
+        ...available, installationDeliveryCancellation: confirmation,
+      });
+      await expect(f.controller.cancelInstallation(f.job.id, confirmed, request)).resolves.toMatchObject({
+        status: 'CANCELED',
+      });
+      expect(f.delivery.status).toBe('CANCELED');
+    });
+
+    it('preserves the open checkout restriction for delivery payments', async () => {
+      const f = legacy();
+      f.delivery.payment = { type: 'DELIVERY', status: 'PENDING', stripeSessionId: 'cs_active' };
+      f.estimate.payments.push(f.delivery.payment);
+      await expect(f.controller.findOne(f.job.id, req)).resolves.toMatchObject({
+        canCancelPaidInstallation: false, paidInstallationCancellationBlock: 'OPEN_CHECKOUT',
+      });
+      await expect(f.cancel()).rejects.toMatchObject({ status: 400 });
+      expectNoCancellation(f);
+    });
+
+    it.each(['CANCELED', 'EXPIRED', 'FAILED'])('accepts an unused %s payment attempt', async status => {
+      const f = legacy();
+      f.delivery.payment = { type: 'DELIVERY', status, stripeSessionId: 'cs_closed', _count: { receipts: 0 } };
+      f.estimate.payments.push(f.delivery.payment);
+      await expect(f.cancel()).resolves.toMatchObject({ status: 'CANCELED' });
+      expect(f.delivery.status).toBe('CANCELED');
+    });
+
+    it.each([
+      ['paid', { status: 'READY_TO_SCHEDULE', paidAt: new Date(0), payment: { status: 'PAID' } }],
+      ['scheduled', { status: 'SCHEDULED', scheduledFor: new Date(0) }],
+      ['date reserved', { scheduledFor: new Date(0) }],
+      ['completed', { status: 'COMPLETED', completedAt: new Date(0) }],
+      ['pending payment without a session', { payment: { status: 'PENDING' } }],
+      ['partial payment', { payment: { status: 'FAILED', netPaidBaseAmount: dec(30) } }],
+      ['credit', { payment: { status: 'EXPIRED', refundCreditAmount: dec(40) } }],
+      ['refund', { payment: { status: 'REFUNDED', refundedAmount: dec(120) } }],
+      ['refund review', { payment: { status: 'FAILED', refundReviewPending: true } }],
+      ['earlier receipt', { payment: { status: 'CANCELED', _count: { receipts: 1 } } }],
+    ] as const)('requires review before cancellation with %s', async (_, fields) => {
+      const f = legacy();
+      Object.assign(f.delivery, fields);
+      if (f.delivery.payment) f.estimate.payments.push({ type: 'DELIVERY', ...f.delivery.payment });
+      const blocked = { canCancelPaidInstallation: false, paidInstallationCancellationBlock: 'INSTALLATION_DELIVERY_REVIEW' };
+      await expect(f.controller.findOne(f.job.id, req)).resolves.toMatchObject(blocked);
+      await expect(f.controller.findByEstimate(f.estimate.id, req)).resolves.toMatchObject(blocked);
+      await expect(f.cancel()).rejects.toBeInstanceOf(ConflictException);
+      expectNoCancellation(f);
+    });
+
+    it('requires review when a payment matches the delivery by sequence but has lost its link', async () => {
+      const f = legacy();
+      f.estimate.payments.push({
+        type: 'DELIVERY', sequence: f.delivery.sequence, deliveryId: null, status: 'REFUNDED', refundedAmount: dec(120),
+      });
+      await expect(f.controller.findOne(f.job.id, req)).resolves.toMatchObject({
+        canCancelPaidInstallation: false, paidInstallationCancellationBlock: 'INSTALLATION_DELIVERY_REVIEW',
+      });
+      await expect(f.cancel()).rejects.toBeInstanceOf(ConflictException);
+      expectNoCancellation(f);
+    });
+
+    it('keeps the original order selection when its conditional reset loses', async () => {
+      const f = legacy();
+      f.order.deliveries = [];
+      f.tx.order.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(f.cancel({})).rejects.toBeInstanceOf(ConflictException);
+      expect(f.tx.installationJob.update).not.toHaveBeenCalled();
+      expect(f.logs.log).not.toHaveBeenCalled();
+      expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+    });
+
+    it('requires confirmation and rejects a new charge appearing after the last read', async () => {
+      const f = legacy();
+      await expect(f.cancel({})).rejects.toBeInstanceOf(ConflictException);
+      f.order.deliveries = [];
+      f.prisma.$transaction.mockImplementationOnce(async work => {
+        f.order.deliveries.push(f.delivery);
+        return work(f.tx);
+      });
+      await expect(f.cancel({})).rejects.toBeInstanceOf(ConflictException);
+      expectNoCancellation(f);
+    });
+
+    it('aborts the cancellation when the conditional delivery update fails', async () => {
+      const f = legacy();
+      f.tx.orderDelivery.updateMany.mockResolvedValueOnce({ count: 0 });
+      await expect(f.cancel()).rejects.toBeInstanceOf(ConflictException);
+      expect(f.tx.installationJob.update).not.toHaveBeenCalled();
+      expect(f.logs.log).not.toHaveBeenCalled();
+      expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+    });
+
+    it.each(['amount', 'version', 'replacement', 'removal', 'payment', 'checkout'])(
+      'checks for a concurrent %s before any mutation', async change => {
+        const f = legacy();
+        f.prisma.$transaction.mockImplementationOnce(async work => {
+          if (change === 'amount') f.delivery.total = dec(121);
+          if (change === 'version') f.delivery.updatedAt = new Date(0);
+          if (change === 'replacement') f.delivery.id++;
+          if (change === 'removal') f.order.deliveries = [];
+          if (change === 'payment') f.delivery.paidAt = new Date(0);
+          if (change === 'checkout') {
+            f.delivery.payment = { type: 'DELIVERY', status: 'PENDING', stripeSessionId: 'cs_active' };
+            f.estimate.payments.push(f.delivery.payment);
+          }
+          return work(f.tx);
+        });
+        await expect(f.cancel()).rejects.toMatchObject({ status: change === 'checkout' ? 400 : 409 });
+        expectNoCancellation(f);
+      },
+    );
   });
 
   it('retains the record and payment, stores the reason and cancels appointments', async () => {

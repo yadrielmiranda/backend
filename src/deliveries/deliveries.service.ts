@@ -4,6 +4,7 @@ import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-
 import { sendNewInstallmentNotices } from '@/payments/installment-notices';
 import { companySalesTaxRate } from '@/dealer-network/dealer-network';
 import { assertScheduleMilestone } from '@/payment-plans/payment-schedule';
+import { isInstallationCanceled } from '@/installation/installation-flow-policy';
 import { assertDirectFactoryPickup, recordDirectFactoryPickup } from '@/warehouse/factory-fulfillment';
 import {
   BadRequestException,
@@ -16,7 +17,6 @@ import {
   DeliveryStatus,
   DeliveryType,
   GlobalParameterKey,
-  InstallationJobStatus,
   OrderFulfillmentMethod,
   PaymentStatus,
   PaymentType,
@@ -91,10 +91,7 @@ const isStaff = (role: string | null | undefined) =>
   role === 'admin' || role === 'operator';
 
 const hasActiveInstallation = (order: DeliveryOrder) =>
-  Boolean(
-    order.estimate.installationJob &&
-      order.estimate.installationJob.status !== InstallationJobStatus.CANCELED,
-  );
+  Boolean(order.estimate.installationJob && !isInstallationCanceled(order.estimate.installationJob));
 
 const activeDelivery = (status: DeliveryStatus) =>
   status !== DeliveryStatus.CANCELED;
@@ -246,10 +243,7 @@ export class DeliveriesService {
   ) {
     if (await assertScheduleMilestone(tx, order.idEst, 'RELEASE')) return;
     const installation = order.estimate.installationJob;
-    if (
-      !installation ||
-      installation.status === InstallationJobStatus.CANCELED
-    ) {
+    if (!installation || isInstallationCanceled(installation)) {
       return;
     }
     const quote = installation.quotes[0];

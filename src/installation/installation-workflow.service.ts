@@ -12,6 +12,12 @@ import { CANCELED_ESTIMATE, assertEstimateNotCanceled, estimatePaymentLockSelect
 import { randomUUID } from 'crypto';
 import { PromotionsService } from '@/promotions/promotions.service';
 import { installationAddress } from './installation-address';
+import {
+  cancellationOrderSelect,
+  cancelInstallationDelivery,
+  deliveryCancellationChanged,
+  installationDeliveryChange,
+} from './installation-delivery-cancellation';
 import { operationalInstallationListWhere } from './installation-list-visibility';
 import type { InstallationDuplicationSource } from './installation-duplication';
 import { Inject } from '@nestjs/common';
@@ -327,7 +333,7 @@ const jobInclude = {
           status: true,
           deliveries: {
             orderBy: { sequence: 'asc' as const },
-            include: { payment: true },
+            include: { payment: { include: paymentReceiptCount } },
           },
         },
       },
@@ -2867,7 +2873,10 @@ export class InstallationWorkflowService {
           where: { id: jobId },
           include: {
             payments: true,
-            estimate: { include: { status: true, order: true, payments: { select: estimatePaymentLockSelect } } },
+            estimate: { include: {
+              status: true, order: { select: cancellationOrderSelect },
+              payments: { select: { ...estimatePaymentLockSelect, stripePaymentIntentId: true, sequence: true, deliveryId: true } },
+            } },
             quotes: { orderBy: { version: 'desc' }, take: 1 },
           },
         });
@@ -2885,6 +2894,11 @@ export class InstallationWorkflowService {
         if (current.status === InstallationJobStatus.DEPOSIT_PAYMENT_PENDING &&
           isInstallationRequestLocked(current.estimate.payments)) {
           throw new BadRequestException('Installation can only be removed before payment starts.');
+        }
+        // Removing an unpaid draft must never bypass the decision about an existing delivery.
+        if (dto.installationDeliveryCancellation || (current.estimate.order && current.estimate.paymentPlanSnapshot) ||
+            installationDeliveryChange(current.estimate.order, current.estimate.payments).action !== 'keep') {
+          throw deliveryCancellationChanged();
         }
         const estimate = await tx.estimate.findUnique({
           where: { id: job.estimateId },
@@ -2929,27 +2943,54 @@ export class InstallationWorkflowService {
       );
     }
 
-    const previousPlan = await this.withAgreementJobTransaction(jobId, async (tx) => {
-      // El bloqueo del estimado serializa la cancelación con la creación de la orden y los cobros.
+    const { previousPlan, delivery } = await this.withAgreementJobTransaction(jobId, async (tx) => {
+      // Same lock order as delivery selection and scheduling: estimate first, then order.
+      if (job.estimate.order) {
+        await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${job.estimate.order.id} FOR UPDATE`;
+      }
       const current = await tx.installationJob.findUnique({
         where: { id: jobId },
         select: {
-          status: true,
+          status: true, canceledAt: true, estimateId: true,
           payments: { select: { type: true, status: true, receipts: { select: { stripeChargeId: true } } } },
           estimate: { select: {
-            order: { select: { id: true } }, paymentPlanSnapshot: true,
-            payments: { select: { status: true, stripeSessionId: true, stripePaymentIntentId: true } },
+            idUser: true, order: { select: cancellationOrderSelect }, paymentPlanSnapshot: true,
+            payments: { select: {
+              status: true, stripeSessionId: true, stripePaymentIntentId: true,
+              type: true, sequence: true, deliveryId: true,
+            } },
           } },
         },
       });
       const state = current && installationCancellationState(current);
-      if (!current || current.status !== job.status || !state?.deposit || state.orderWithPlan || state.installationPaid) {
+      if (!current || current.estimateId !== job.estimateId || current.status !== job.status || isInstallationCanceled(current) ||
+          !state?.deposit || state.orderWithPlan || state.installationPaid) {
         throw new BadRequestException('Installation or its payments changed. Reload the estimate before canceling installation.');
       }
+      if (current.estimate.order?.id !== job.estimate.order?.id) throw deliveryCancellationChanged();
+      if (current.estimate.order) await this.assertAccess(current, user);
       if (state.openCheckout) {
         throw new BadRequestException('Cancel the open checkout before canceling installation.');
       }
       if (current.estimate.paymentPlanSnapshot) await assertNoPendingMaterialRevision(tx, job.estimateId);
+      const canceledAt = new Date();
+      const delivery = await cancelInstallationDelivery(
+        tx, current.estimate.order, current.estimate.payments, dto.installationDeliveryCancellation, canceledAt,
+      );
+      if (delivery) {
+        await this.logs.log({
+          action: 'UPDATE', entityType: 'Order', entityId: delivery.orderId, userId: user.id,
+          message: `Delivery with installation removed when Installation #${jobId} was canceled.`,
+          before: {
+            fulfillmentMethod: OrderFulfillmentMethod.INSTALLATION_DELIVERY,
+            ...(delivery.charge && { deliveryId: delivery.charge.deliveryId, amount: delivery.charge.amount, deliveryStatus: DeliveryStatus.PAYMENT_DUE }),
+          },
+          after: {
+            fulfillmentMethod: OrderFulfillmentMethod.UNDECIDED,
+            ...(delivery.charge && { deliveryId: delivery.charge.deliveryId, deliveryStatus: DeliveryStatus.CANCELED }),
+          },
+        }, tx);
+      }
       // Cerrar solo propuestas sin aplicar. Las decisiones previas y las revisiones
       // de material independientes conservan su historial y su estado.
       await tx.installationQuote.updateMany({
@@ -2977,7 +3018,7 @@ export class InstallationWorkflowService {
         where: { id: jobId },
         data: {
           status: InstallationJobStatus.CANCELED,
-          canceledAt: new Date(),
+          canceledAt,
           cancellationReason: dto.reason?.trim() || null,
         },
       });
@@ -2985,7 +3026,7 @@ export class InstallationWorkflowService {
         await refreshMaterialProcessingCost(tx, job.estimateId);
         await reconcileCompanyProfit(tx, job.estimateId);
       }
-      return current.estimate.paymentPlanSnapshot;
+      return { previousPlan: current.estimate.paymentPlanSnapshot, delivery };
     }, { installmentNotices: { notifications: this.notifications } });
 
     await this.logs.log({
@@ -3001,11 +3042,13 @@ export class InstallationWorkflowService {
       },
     });
     const result = await this.findJob(jobId, user);
+    const chargeNotice = delivery?.charge ? ` The unpaid $${delivery.charge.amount} delivery charge was canceled.` : '';
+    const selectionNotice = delivery ? ' Choose pickup or delivery.' : '';
     await this.notifyInstallationOwner({
       ownerId: result.estimate.idUser,
       actorId: user.id,
       jobId,
-      message: `Installation was canceled for Estimate #${result.estimate.number}.`,
+      message: `Installation was canceled for Estimate #${result.estimate.number}.${chargeNotice}${selectionNotice}`,
       actionLabel: 'View project',
       dedupeKey: `installation:${jobId}:canceled:owner`,
       actionUrl: result.estimate.order

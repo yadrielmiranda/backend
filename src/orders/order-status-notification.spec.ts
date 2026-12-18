@@ -91,6 +91,20 @@ describe('Pickup and delivery choice notification', () => {
     expect(isOwnerProjectNotification(f.notifications.createAndSend.mock.calls[0][0])).toBe(true);
   });
 
+  it('uses the cancellation committed while waiting to start preparation for both selection and notification', async () => {
+    const f = fixture('In production', 'INSTALLATION_PAYMENT_PENDING');
+    f.db.order.findUnique.mockResolvedValueOnce(structuredClone(f.order));
+    f.db.$queryRaw.mockImplementationOnce(async () => {
+      f.order.estimate.installationJob = { id: 4, status: 'CANCELED', canceledAt: new Date() };
+      return [{ id: f.order.idEst }];
+    });
+    await f.orders.update(1, { statusId: 4 }, actor);
+    expect(f.order).toMatchObject({ fulfillmentMethod: 'UNDECIDED', fulfillmentSelectedAt: null });
+    expect(f.notifications.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      actionUrl: '/orders/1#pickup-delivery',
+    }), f.db);
+  });
+
   it('keeps the normal status message for an order with active installation', async () => {
     const f = fixture('In production', 'INSTALLATION_PAYMENT_PENDING');
     await f.orders.update(1, { statusId: 4 }, actor);
@@ -219,6 +233,17 @@ describe('Pickup and delivery choice notification', () => {
     expect(await f.advance()).toBe(false);
     expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
     expect(isOwnerProjectNotification(f.notifications.createAndSend.mock.calls[0][0])).toBe(true);
+  });
+
+  it('does not restore a canceled installation on automatic advancement when an older status is inconsistent', async () => {
+    const f = fixture('Awaiting release', 'INSTALLATION_PAYMENT_PENDING');
+    f.order.estimate.installationJob.canceledAt = new Date();
+    schedule.mockResolvedValue({ canRelease: true } as any);
+    await f.advance();
+    expect(f.order).toMatchObject({ fulfillmentMethod: 'UNDECIDED', fulfillmentSelectedAt: null });
+    expect(f.notifications.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      actionUrl: '/orders/1#pickup-delivery',
+    }), f.db);
   });
 
   it('keeps the normal automatic message and installation delivery when installation is active', async () => {
