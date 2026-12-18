@@ -35,6 +35,13 @@ export const paidPrincipal = (payment: AccountedPayment) =>
       ? decimalAmount(payment.baseAmount)
       : new Decimal(0);
 
+// Remeasurement retains the net principal only, excluding fees and refund credits.
+export function netInstallationDeposit(payments: readonly (AccountedPayment & { type: string })[]) {
+  const net = payments.reduce((sum, payment) => payment.type === 'INSTALLATION_DEPOSIT'
+    ? sum.plus(paidPrincipal(payment)) : sum, new Decimal(0));
+  return Decimal.max(0, net).toDecimalPlaces(2);
+}
+
 export const hasRefundHistory = (payment?: AccountedPayment | null) =>
   Boolean(
     payment &&

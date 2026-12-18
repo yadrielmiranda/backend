@@ -12,6 +12,12 @@ import { Roles } from '@/auth/roles.decorator';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { DeliveriesService } from './deliveries.service';
 import { CreateDeliveryDto, ScheduleDeliveryDto } from './dto/delivery.dto';
+import { withDeliveryAmounts } from './order-delivery-amounts';
+
+function withPickupAmounts(result: Awaited<ReturnType<DeliveriesService['selectPickup']>>) {
+  const { canceledDelivery } = result;
+  return canceledDelivery ? { ...result, canceledDelivery: withDeliveryAmounts(canceledDelivery) } : result;
+}
 
 @Controller('orders')
 export class DeliveriesController {
@@ -22,7 +28,7 @@ export class DeliveriesController {
     @Param('orderId', ParseIntPipe) orderId: number,
     @Req() req: Request,
   ) {
-    return this.deliveries.selectPickup(orderId, req.user as AuthUser);
+    return this.deliveries.selectPickup(orderId, req.user as AuthUser).then(withPickupAmounts);
   }
 
   @Post(':orderId/fulfillment/factory-pickup')
@@ -34,7 +40,7 @@ export class DeliveriesController {
     return this.deliveries.selectFactoryPickup(
       orderId,
       req.user as AuthUser,
-    );
+    ).then(withPickupAmounts);
   }
 
   @Post(':orderId/fulfillment/pickup/complete')
@@ -52,7 +58,7 @@ export class DeliveriesController {
     @Body() dto: CreateDeliveryDto,
     @Req() req: Request,
   ) {
-    return this.deliveries.createDelivery(orderId, dto, req.user as AuthUser);
+    return this.deliveries.createDelivery(orderId, dto, req.user as AuthUser).then(withDeliveryAmounts);
   }
 
   @Patch('deliveries/:deliveryId/schedule')
@@ -66,7 +72,7 @@ export class DeliveriesController {
       deliveryId,
       dto,
       req.user as AuthUser,
-    );
+    ).then(withDeliveryAmounts);
   }
 
   @Post('deliveries/:deliveryId/complete')
@@ -75,6 +81,6 @@ export class DeliveriesController {
     @Param('deliveryId', ParseIntPipe) deliveryId: number,
     @Req() req: Request,
   ) {
-    return this.deliveries.completeDelivery(deliveryId, req.user as AuthUser);
+    return this.deliveries.completeDelivery(deliveryId, req.user as AuthUser).then(withDeliveryAmounts);
   }
 }

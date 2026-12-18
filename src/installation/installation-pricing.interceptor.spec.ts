@@ -10,7 +10,7 @@ import { InstallationCatalogService } from './installation-catalog.service';
 import { InstallationWorkflowController } from './installation-workflow.controller';
 import { InstallationWorkflowService } from './installation-workflow.service';
 import { presentInstallationPricing } from './installation-pricing.interceptor';
-import { presentApiResponse } from '@/common/response-privacy.interceptor';
+import { presentApiResponse, ResponsePrivacyInterceptor } from '@/common/response-privacy.interceptor';
 
 const user = (name: RoleName): AuthUser => ({ id: 7, role: { name } });
 const decimal = (value: string) => new Prisma.Decimal(value);
@@ -75,6 +75,7 @@ const quote = {
 };
 const job = {
   id: 64,
+  estimateId: 66,
   status: 'APPROVED',
   quotes: [quote, { ...quote, id: 2, version: 1 }],
   estimate: {
@@ -202,6 +203,34 @@ describe('installation pricing response privacy', () => {
     expect(result.estimate.rateT).toEqual(decimal('500'));
     expect(result.estimate.user).not.toHaveProperty('password');
     expect(JSON.stringify(job)).toBe(before);
+  });
+
+  it('keeps quote-level amounts tied to each saved version, even for admin comparisons', () => {
+    const revision = {
+      ...quote, baseSubtotal: decimal('699.89'), total: decimal('793.00'), installationSurcharge: decimal('25'),
+      providerCostSnapshot: { schema: 1, total: '780.02' },
+      lines: [{ ...line, occurrences: 3 }],
+    };
+    const history = { ...job, quotes: [revision, { ...quote, id: 2, version: 1 }] };
+    const result = presentInstallationPricing(history, user('admin'));
+    expect(result.quotes[0]).toMatchObject({
+      additionalInstallationCharge: '68.00', profileIncrease: '0.11', companyGrossMargin: '12.98',
+      lines: [{ unitPrice: '233.333333' }],
+    });
+    expect(result.quotes[1]).toMatchObject({
+      additionalInstallationCharge: '0.00', profileIncrease: '0.00', companyGrossMargin: null,
+      lines: [{ unitPrice: '700.000000' }],
+    });
+    for (const role of ['operator', 'dealer', 'client', 'technician'] as const) {
+      const projected = presentInstallationPricing(history, user(role));
+      for (const row of projected.quotes) {
+        expect(row).not.toHaveProperty('profileIncrease');
+        expect(row).not.toHaveProperty('companyGrossMargin');
+        expect(row).not.toHaveProperty('providerCostSnapshot');
+      }
+      expect(projected.quotes[0].lines[0].unitPrice).toBe('233.333333');
+      expect(projected.quotes[0].additionalInstallationCharge).toBe('68.00');
+    }
   });
 
   it('uses the final line amount for unit prices and preserves minimum charges', () => {
@@ -335,6 +364,7 @@ describe('installation pricing HTTP boundaries', () => {
       ],
     }).compile();
     app = module.createNestApplication();
+    app.useGlobalInterceptors(new ResponsePrivacyInterceptor());
     // Simula la identidad ya autenticada; utiliza el guard de roles y los controladores reales.
     app.use((req: any, _res: any, next: () => void) => {
       req.user = user(req.headers['x-test-role'] as RoleName);
@@ -354,6 +384,7 @@ describe('installation pricing HTTP boundaries', () => {
         .set('x-test-role', 'client')
         .expect(200);
       expect(response.body.quotes[0].lines[0].unitPrice).toBe('700.000000');
+      expect(response.body.installationAmounts).toMatchObject({ installationBase: '700.00', total: '700.00' });
       expect(response.body.quotes[0]).not.toHaveProperty('profileNameSnapshot');
       const admin = await request(app.getHttpServer())
         .get(`/${path}`)
@@ -362,7 +393,10 @@ describe('installation pricing HTTP boundaries', () => {
       expect(admin.body.quotes[0]).toMatchObject({
         pricingDetailsVisible: true,
         profileNameSnapshot: 'Client Installation',
+        profileIncrease: '0.00',
+        lines: [{ unitPrice: '700.000000' }],
       });
+      expect(admin.body.installationAmounts).toEqual(response.body.installationAmounts);
     },
   );
 
@@ -378,6 +412,8 @@ describe('installation pricing HTTP boundaries', () => {
       .expect(201);
     expect(rebuilt.body.quotes[0].lines[0]).not.toHaveProperty('rate');
     expect(rebuilt.body.quotes[0].lines[0].unitPrice).toBe('700.000000');
+    expect(rebuilt.body.installationAmounts.total).toBe('700.00');
+    expect(rebuilt.body.quotes[0]).not.toHaveProperty('profileIncrease');
   });
 
   it.each<RoleName>(['client', 'dealer', 'operator'])(

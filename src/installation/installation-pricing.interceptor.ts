@@ -7,7 +7,7 @@ import {
 import { map } from 'rxjs/operators';
 import Decimal from 'decimal.js';
 import type { AuthUser } from '@/auth/types/auth-user.type';
-import { buildEstimateInstallationSummary } from '@/estimates/reporting/estimate-installation-summary';
+import { installationQuoteExtras } from '@/estimates/reporting/estimate-installation-summary';
 
 type RecordValue = Record<string, any>;
 
@@ -39,6 +39,8 @@ const internalFields = new Set([
   'markupOverride',
   'installationPriceProfileId',
   'providerCostSnapshot',
+  'companyGrossMargin',
+  'profileIncrease',
   'profileRateAdjustmentsSnapshot',
   'rateAdjustmentSnapshot',
   'saleRate',
@@ -50,9 +52,12 @@ const credentialFields = new Set([
   'refreshTokenHash',
 ]);
 
-function publicQuote(quote: RecordValue, user: AuthUser | undefined) {
+function presentQuote(quote: RecordValue, user: AuthUser | undefined) {
+  const admin = user?.role?.name === 'admin';
   const lines = quote.lines.map((line: RecordValue) => {
     const quantity = Math.max(1, Number(line.occurrences) || 1);
+    const unitPrice = new Decimal(String(line.adjustedAmount)).div(quantity).toFixed(6);
+    if (admin) return { ...line, unitPrice };
     const requested = line.origin === 'USER_SELECTED';
     return {
       ...pick(line, [
@@ -77,9 +82,7 @@ function publicQuote(quote: RecordValue, user: AuthUser | undefined) {
             'lengthIn',
           ])
         : {}),
-      unitPrice: new Decimal(String(line.adjustedAmount))
-        .div(quantity)
-        .toFixed(6),
+      unitPrice,
       isRequestedService: requested,
       canRemove:
         (quote.status === 'DRAFT' || (quote.status === 'SUPERSEDED' && !quote.submittedAt && user?.role?.name === 'operator')) &&
@@ -91,12 +94,26 @@ function publicQuote(quote: RecordValue, user: AuthUser | undefined) {
     (sum: Decimal, line: RecordValue) => sum.add(String(line.adjustedAmount)),
     new Decimal(0),
   );
-  const summary = buildEstimateInstallationSummary({
-    status: 'REQUESTED',
-    quotes: [quote],
-    permit: null,
-  } as Parameters<typeof buildEstimateInstallationSummary>[0]);
-
+  const total = new Decimal(String(quote.total));
+  const amounts = {
+    lines,
+    additionalServices: installationQuoteExtras(quote.lines, quote.serviceMinimumsSnapshot),
+    // Muestra el importe restante sin revelar las reglas de mínimos que lo originaron.
+    additionalInstallationCharge: Decimal.max(
+      0, total.minus(linesTotal).minus(String(quote.installationSurcharge ?? 0)),
+    ).toFixed(2),
+  };
+  if (admin) {
+    const providerCost = quote.providerCostSnapshot?.total;
+    return {
+      ...quote,
+      ...amounts,
+      pricingDetailsVisible: true,
+      profileIncrease: new Decimal(String(quote.adjustedSubtotal ?? 0))
+        .minus(String(quote.baseSubtotal ?? 0)).toFixed(2),
+      companyGrossMargin: providerCost == null ? null : total.minus(String(providerCost)).toFixed(2),
+    };
+  }
   return {
     ...pick(quote, [
       'id',
@@ -115,13 +132,7 @@ function publicQuote(quote: RecordValue, user: AuthUser | undefined) {
       'approvals',
     ]),
     pricingDetailsVisible: false,
-    lines,
-    additionalServices: summary?.additionalServices ?? [],
-    // Muestra el importe restante sin revelar las reglas de mínimos que lo originaron.
-    additionalInstallationCharge: Decimal.max(
-      0,
-      new Decimal(String(quote.total)).minus(linesTotal).minus(String(quote.installationSurcharge ?? 0)),
-    ).toFixed(2),
+    ...amounts,
   };
 }
 
@@ -135,9 +146,7 @@ export function presentInstallationPricing(
     if (!record(input)) return input;
     let source = input;
     if (Array.isArray(input.lines) && 'profileNameSnapshot' in input) {
-      source = admin
-        ? { ...input, pricingDetailsVisible: true }
-        : publicQuote(input, user);
+      source = presentQuote(input, user);
     } else if (!admin && 'billingUnit' in input && 'baseRate' in input) {
       // Las medidas requeridas siguen disponibles para solicitar servicios; sus tarifas no.
       source = pick(input, [

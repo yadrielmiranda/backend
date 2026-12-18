@@ -4,6 +4,10 @@ import type { AuthUser } from '@/auth/types/auth-user.type';
 import { networkSnapshot, networkPresentation, networkMaterialProfit } from '@/dealer-network/dealer-network';
 import { materialPricingColumns } from '@/dealer-network/material-pricing';
 import { presentInstallationPricing } from '@/installation/installation-pricing.interceptor';
+import { installationDisplayAmounts, installationSummaryAmounts } from '@/installation/installation-display-amounts';
+import { buildInstallationDepositSummary } from '@/installation/installation-deposit-summary';
+import { addOrderDeliveryAmounts } from '@/deliveries/order-delivery-amounts';
+import { orderMaterialAmounts } from '@/orders/order-material-amounts';
 import { networkAccessBlocked, networkSalesBlocked, hasExistingBusiness } from '@/dealer-network/network-access';
 import { dealerParticipantProfits } from './network-profit-breakdown';
 import { dealerCompanyMaterialProfit } from './material-profit-presentation';
@@ -41,6 +45,7 @@ const installationAdministration = new Set([
   'installationProcessingSummary', 'installationProcessing',
   'installationShare', 'installationSharePending',
   'providerCostSnapshot', 'profileRateAdjustmentsSnapshot', 'rateAdjustmentSnapshot',
+  'profileIncrease', 'companyGrossMargin',
 ]);
 const companyFinancials = new Set([
   'referralCosts',
@@ -78,6 +83,7 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
   const staff = user?.role?.name === 'admin' || user?.role?.name === 'operator';
   const dealer = user?.role?.name === 'dealer';
   const technician = user?.role?.name === 'technician';
+  let orderBillingNetwork: ReturnType<typeof networkSnapshot> = null;
   // Se resuelve antes del filtrado para no perder los datos internos de la cadena.
   const prepareNetwork = (input: any): any => {
     if (Array.isArray(input)) return input.map(prepareNetwork);
@@ -111,7 +117,9 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
         if (user?.id === snapshot.nodes[1].id && snapshot.subdealerPlan) source.dealerEarnings = source.subdealerEarnings ?? null;
         else if (user?.id !== snapshot.nodes[0].id) source.dealerEarnings = null;
       }
-      if (!staff && !canPay && !internalMember) {
+      const canSeeBilling = staff || canPay || internalMember;
+      if (input === value && canSeeBilling && 'idEst' in source) orderBillingNetwork = snapshot;
+      if (!canSeeBilling) {
         source.paymentSchedule = null;
         delete source.legacyPaymentSummary;
         source.paymentPlanSnapshot = null;
@@ -158,6 +166,8 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
         (staff || dealer || key !== 'internalNote') &&
         (key !== 'participantProfits' || (dealer && field === 'dealerNetwork')) &&
         key !== 'listAmounts' && key !== 'editorRevision' && key !== 'editorAmounts' &&
+        key !== 'orderMaterialAmounts' && key !== 'depositSummary' && key !== 'installationAmounts' &&
+        !(field === 'installationSummary' && key === 'amounts') &&
         key !== 'dealerCompanyMaterialProfit' && key !== 'materialPricing' &&
         key !== 'noteAttachments' && // Private file metadata is served only by the estimate-scoped attachment routes.
         (user?.role?.name === 'admin' || !installationAdministration.has(key)) &&
@@ -171,6 +181,15 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
     return output;
   };
   const output = visit(source);
+  // The same job is returned by detail reads and by actions. Build summaries
+  // from the visible payments and discounts only, never from nested snapshots.
+  if (record(value) && Number.isInteger(user?.id) && (staff || dealer || user.role?.name === 'client') &&
+      'estimateId' in value && output.estimate && Array.isArray(output.quotes) && Array.isArray(output.payments)) {
+    output.installationAmounts = installationDisplayAmounts(output);
+    if ('canCancelPaidInstallation' in value) {
+      Object.assign(output, buildInstallationDepositSummary(output, user));
+    }
+  }
   if (privateDetail && record(value) && Number.isInteger(user?.id) && (user.role.name === 'admin' || dealer)) {
     if ('idUser' in value) {
       const columns = materialPricingColumns(value, user);
@@ -219,13 +238,26 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
       if (viewer?.id === user.id && viewer.role === user.role.name && viewer.parentDealerId === user.parentDealerId) {
         output.editorAmounts = value.editorAmounts;
       }
-    } else if ('idEst' in value && output.estimate && user.role.name !== 'client') {
-      output.serviceEarnings = dealerServiceProfits({
-        ...output.estimate,
-        dealerModeSnapshot: output.estimate.dealerModeSnapshot ?? output.dealerModeSnapshot,
-        dealerEarnings: output.dealerEarnings,
-        subdealerEarnings: output.subdealerEarnings,
-      });
+    } else if ('idEst' in value && output.estimate) {
+      if (output.saleSubtotal != null) {
+        const pieces = record(value.estimate) && Array.isArray(value.estimate.pieces) ? value.estimate.pieces : undefined;
+        output.orderMaterialAmounts = orderMaterialAmounts(output, orderBillingNetwork, pieces);
+      }
+      // The order query includes per-level prices solely to identify promotions.
+      if (Array.isArray(output.estimate.pieces)) {
+        for (const piece of output.estimate.pieces) delete piece.networkPricing;
+      }
+      addOrderDeliveryAmounts(output);
+      const summary = output.estimate.installationSummary;
+      if (summary) summary.amounts = installationSummaryAmounts(summary, output.estimate.manualDiscountSummary);
+      if (user.role.name !== 'client') {
+        output.serviceEarnings = dealerServiceProfits({
+          ...output.estimate,
+          dealerModeSnapshot: output.estimate.dealerModeSnapshot ?? output.dealerModeSnapshot,
+          dealerEarnings: output.dealerEarnings,
+          subdealerEarnings: output.subdealerEarnings,
+        });
+      }
     }
   }
   addEstimateDisplayAmounts(output, user);

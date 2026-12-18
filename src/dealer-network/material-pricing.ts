@@ -44,7 +44,7 @@ function decimal(value: unknown): Decimal | null {
 
 // Each saved unit price already includes per-level rounding. Multiplying aggregate markups
 // would give a different result on estimates with several pieces.
-function savedPieceTotal(pieces: EstimatePrices['pieces'], index: number, field: 'prices' | 'regularPrices'): Decimal | null {
+export function savedPieceTotal(pieces: EstimatePrices['pieces'], index: number, field: 'prices' | 'regularPrices'): Decimal | null {
   if (!pieces?.length) return null;
   let total = new Decimal(0);
   for (const piece of pieces) {

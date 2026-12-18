@@ -93,6 +93,13 @@ describe('Taxes for each direct network sale', () => {
     const f = fixture(root, sub), estimate = await f.estimate(owner);
     expect(billingEstimate(estimate)).toMatchObject({ priceT: net, taxRate, totalPayable: total });
     expect(scheduleAmounts(estimate).material).toBe(total);
+    const order = { idEst: estimate.id, saleSubtotal: net, dealerModeSnapshot: f.users[owner - 1].dealerMode, estimate };
+    const detail = presentApiResponse(order, actor(99, 'admin'), true);
+    expect(detail.orderMaterialAmounts).toMatchObject({
+      subtotal: net, taxPercent: new Decimal(taxRate).mul(100).toFixed(2), total,
+      customer: estimate.dealerNetworkSnapshot.payerType === 'CUSTOMER',
+    });
+    expect(detail.estimate.pieces[0]).not.toHaveProperty('networkPricing');
     expect(estimate.taxRate.toString()).toBe(owner === 3 ? '0' : '0.065');
     expect(estimate.dealerNetworkSnapshot.nodes.map(node => node.taxRate)).toEqual(owner === 3 ? ['0.07', '0.065', '0'] : ['0.07', '0.065']);
   });

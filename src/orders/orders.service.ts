@@ -62,7 +62,16 @@ const EXTRA_CHARGE_ALREADY_ANSWERED =
 const orderDetailsInclude = {
   ...referralReportOrderInclude,
   estimateFulfillment: true,
-  estimate: { include: { ...referralReportMaterialRelations, user: { select: { dealerMode: true, role: { select: { name: true } } } }, customerCharges: true, status: true, payments: true, installationJob: { include: { quotes: { where: { status: { not: 'REJECTED' as const } }, orderBy: { version: 'desc' as const }, take: 1, include: { lines: true } }, permit: true } } } },
+  estimate: { include: {
+    ...referralReportMaterialRelations,
+    pieces: { select: { ...referralReportMaterialRelations.pieces.select, networkPricing: true } },
+    user: { select: { dealerMode: true, role: { select: { name: true } } } },
+    customerCharges: true, status: true, payments: true,
+    installationJob: { include: {
+      quotes: { where: { status: { not: 'REJECTED' as const } }, orderBy: { version: 'desc' as const }, take: 1, include: { lines: true } },
+      permit: true,
+    } },
+  } },
   user: { include: { role: true } },
   payment: true,
   extraCharges: {

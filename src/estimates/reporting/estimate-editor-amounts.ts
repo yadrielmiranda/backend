@@ -1,7 +1,7 @@
 import Decimal from 'decimal.js';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import type { MaterialPricingColumn } from '@/dealer-network/material-pricing';
-import { paidPrincipal } from '@/payments/payment-accounting';
+import { netInstallationDeposit } from '@/payments/payment-accounting';
 import { dealerServiceProfits } from './dealer-service-profits';
 import { projectTotal, reportAmounts, reportProfit } from './estimate-report-amounts';
 
@@ -38,15 +38,6 @@ function proposedColumns(estimate: EditorSource, revision: Proposal): MaterialPr
   });
 }
 
-function retainedDeposit(estimate: EditorSource) {
-  if (estimate.installationJob?.status !== 'CANCELED') return 0;
-  const retained = (estimate.payments ?? []).reduce((sum, payment) => {
-    if (payment.type !== 'INSTALLATION_DEPOSIT') return sum;
-    return sum.plus(paidPrincipal(payment));
-  }, new Decimal(0));
-  return Decimal.max(0, retained).toDecimalPlaces(2).toNumber();
-}
-
 export function buildEditorAmounts(estimate: EditorSource, viewer: AuthUser, proposal?: Proposal) {
   const revision = estimate.installationSummary && proposal;
   const network = estimate.dealerNetwork;
@@ -75,7 +66,8 @@ export function buildEditorAmounts(estimate: EditorSource, viewer: AuthUser, pro
     permitFee: installation?.permitIncluded ? Number(manual?.permit.total ?? installation.permitFee) : 0,
     cityFee: installation?.permitIncluded && installation.cityFee != null
       ? Number(manual?.city.total ?? installation.cityFee) : null,
-    retainedDeposit: retainedDeposit(estimate),
+    retainedDeposit: estimate.installationJob?.status === 'CANCELED'
+      ? netInstallationDeposit(estimate.payments ?? []).toNumber() : 0,
     ...(comparison && {
       customer: values.customer, customerProjectTotal, serviceDiscount: values.serviceDiscount,
       systemServices: new Decimal(charges?.systemTotal ?? 0)

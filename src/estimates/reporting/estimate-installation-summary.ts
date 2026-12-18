@@ -92,17 +92,22 @@ function moneyString(value: number) {
   return roundMoney(value).toFixed(2);
 }
 
-function additionalServiceTotals(
-  quote: InstallationSummarySource['quotes'][number],
-) {
+type ServiceLine = {
+  serviceId: number;
+  origin?: string;
+  serviceNameSnapshot: string;
+  adjustedAmount: unknown;
+};
+
+export function installationQuoteExtras(lines: readonly ServiceLine[], minimumsSnapshot?: unknown) {
   const automaticServiceIds = new Set(
-    quote.lines
+    lines
       .filter((line) => line.origin === 'AUTO')
       .map((line) => line.serviceId),
   );
   const grouped = new Map<number, AdditionalServiceTotal>();
 
-  for (const line of quote.lines) {
+  for (const line of lines) {
     if (
       line.origin !== 'USER_SELECTED' &&
       line.origin !== 'FIELD_ADDED'
@@ -124,9 +129,7 @@ function additionalServiceTotals(
     }
   }
 
-  const minimums = Array.isArray(quote.serviceMinimumsSnapshot)
-    ? quote.serviceMinimumsSnapshot
-    : [];
+  const minimums = Array.isArray(minimumsSnapshot) ? minimumsSnapshot : [];
 
   for (const rawMinimum of minimums) {
     if (
@@ -150,7 +153,11 @@ function additionalServiceTotals(
     }
   }
 
-  return Array.from(grouped.values());
+  return Array.from(grouped.values(), (service) => ({
+    serviceId: service.serviceId,
+    name: service.name,
+    amount: moneyString(service.amount),
+  }));
 }
 
 export function buildEstimateInstallationSummary(
@@ -161,9 +168,9 @@ export function buildEstimateInstallationSummary(
   }
 
   const quote = job.quotes[0] ?? null;
-  const extras = quote ? additionalServiceTotals(quote) : [];
+  const extras = quote ? installationQuoteExtras(quote.lines, quote.serviceMinimumsSnapshot) : [];
   const additionalServicesTotal = roundMoney(
-    extras.reduce((total, service) => total + service.amount, 0),
+    extras.reduce((total, service) => total + Number(service.amount), 0),
   );
   const installationTotal = quote ? numberValue(quote.total) : null;
   const installationAmount =
@@ -180,11 +187,7 @@ export function buildEstimateInstallationSummary(
       installationAmount == null ? null : moneyString(installationAmount),
     installationTotal:
       installationTotal == null ? null : moneyString(installationTotal),
-    additionalServices: extras.map((service) => ({
-      serviceId: service.serviceId,
-      name: service.name,
-      amount: moneyString(service.amount),
-    })),
+    additionalServices: extras,
     permitIncluded: Boolean(job.permit),
     permitFee: job.permit
       ? moneyString(numberValue(job.permit.permitFeeSnapshot))
