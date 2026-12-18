@@ -2,17 +2,33 @@ import { Type, Transform } from 'class-transformer';
 import {
   ArrayMaxSize, ArrayMinSize, Equals, IsArray, IsBoolean, IsDateString,
   IsEmail, IsEnum, IsInt, IsNumber, IsOptional, IsString, IsUUID, Max,
-  MaxLength, Min, MinLength, ValidateIf, ValidateNested,
+  Matches, MaxLength, Min, MinLength, ValidateIf, ValidateNested,
 } from 'class-validator';
 import { PaymentMethod } from '@prisma/client';
+
+export const materialTaxRatePattern = /^(?:100(?:\.0{1,2})?|\d{1,2}(?:\.\d{1,2})?)$/;
 
 export class MaterialSaleLineDto {
   @Type(() => Number) @IsInt() @Min(1) presentationId: number;
   @Type(() => Number) @IsInt() @Min(1) @Max(1000000) quantity: number;
+  @ValidateIf((_, value) => value !== undefined) @Transform(({ obj, key }) => obj[key])
+  @IsInt() @Min(1) @Max(999999999999) expectedUnitPriceCents?: number;
 }
 
-export class CreateMaterialSaleDto {
+export class CustomerMaterialOrderDto {
   @IsUUID() requestKey: string;
+  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(100)
+  @ValidateNested({ each: true }) @Type(() => MaterialSaleLineDto) lines: MaterialSaleLineDto[];
+
+  // Allow omitted expectations only so older requests can replay saved results.
+  // The service requires them for new sales after the idempotency lookup.
+  @ValidateIf((_, value) => value !== undefined) @Transform(({ obj, key }) => obj[key])
+  @Matches(materialTaxRatePattern) expectedTaxRate?: string;
+  @ValidateIf((_, value) => value !== undefined) @Transform(({ obj, key }) => obj[key])
+  @IsInt() @Min(1) @Max(999999999999) expectedTotalCents?: number;
+}
+
+export class CreateMaterialSaleDto extends CustomerMaterialOrderDto {
   @Type(() => Number) @IsInt() @Min(1) storeId: number;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) customerUserId?: number;
   @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
@@ -22,14 +38,6 @@ export class CreateMaterialSaleDto {
   @IsOptional() @IsEmail() @MaxLength(200) customerEmail?: string;
   @IsOptional() @IsString() @MaxLength(40) customerPhone?: string;
   @IsOptional() @IsString() @MaxLength(1000) note?: string;
-  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(100)
-  @ValidateNested({ each: true }) @Type(() => MaterialSaleLineDto) lines: MaterialSaleLineDto[];
-}
-
-export class CustomerMaterialOrderDto {
-  @IsUUID() requestKey: string;
-  @IsArray() @ArrayMinSize(1) @ArrayMaxSize(100)
-  @ValidateNested({ each: true }) @Type(() => MaterialSaleLineDto) lines: MaterialSaleLineDto[];
 }
 
 export class MaterialSaleActionDto {

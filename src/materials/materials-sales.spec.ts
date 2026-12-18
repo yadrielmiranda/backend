@@ -78,7 +78,7 @@ function cartFixture() {
   const f = fixture();
   const p = { id: 1, productId: 1, isBase: true, isActive: true, isSaleEnabled: true, multiplier: 1, name: 'Tube', salePrice: D(1), product: { id: 1, name: 'Caulking', code: 'MAT-1', isActive: true, isSaleEnabled: true, allowBaseUnitOperations: true } };
   f.db.materialPresentation.findMany.mockResolvedValue([p]);
-  return { ...f, presentation: p, cart: { requestKey, lines: [{ presentationId: 1, quantity: 2 }] } };
+  return { ...f, presentation: p, cart: { requestKey, lines: [{ presentationId: 1, quantity: 2, expectedUnitPriceCents: 100 }], expectedTaxRate: '7', expectedTotalCents: 214 } };
 }
 
 function customerOrderFixture() {
@@ -88,6 +88,105 @@ function customerOrderFixture() {
   f.sale.expiresAt = new Date(Date.now() + 30 * 60000);
   return f;
 }
+
+describe('Material price review before creating a sale', () => {
+  it.each([['client', 120, 17, 257], ['dealer', 80, 11, 171], ['admin', 80, 11, 171], ['operator', 120, 17, 257]] as const)(
+    'rejects a %s price change under the product lock, then accepts the revised cart', async (role, price, tax, total) => {
+      const f = cartFixture();
+      const save = (body: typeof f.cart) => role === 'client' || role === 'dealer'
+        ? f.service.createCustomerOrder(body, { ...customer, role: { name: role } })
+        : f.service.create({ ...body, storeId: 1, customerName: 'Buyer' }, { ...admin, role: { name: role } });
+      f.inventory.lockProducts.mockImplementationOnce(async () => {
+        f.db.materialPresentation.findMany.mockResolvedValue([{ ...f.presentation, salePrice: D(price).div(100) }]);
+      });
+      await expect(save(f.cart)).rejects.toMatchObject({
+        status: 409, response: {
+          code: 'MATERIAL_PRICES_CHANGED', message: expect.any(String), lines: [{ presentationId: 1, unitPriceCents: price }],
+          taxRate: '7', subtotalCents: 2 * price, taxAmountCents: tax, totalCents: total,
+        },
+      });
+      expect(f.db.materialSale.create).not.toHaveBeenCalled();
+      expect(f.db.materialPayment.create).not.toHaveBeenCalled();
+      expect(f.stripe.checkout.sessions.create).not.toHaveBeenCalled();
+      const result = await save({ ...f.cart, lines: [{ ...f.cart.lines[0], expectedUnitPriceCents: price }], expectedTotalCents: total });
+      expect(result.total).toBe(D(total).div(100).toFixed(2));
+      expect(f.db.materialSale.create).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('detects offsetting changes by presentation even when the total and tax are unchanged', async () => {
+    const f = cartFixture();
+    const box = { ...f.presentation, id: 2, isBase: false, multiplier: 20, name: 'Box', salePrice: D(20) };
+    f.db.materialPresentation.findMany.mockResolvedValue([box, f.presentation]);
+    const lines = [
+      { presentationId: 1, quantity: 1, expectedUnitPriceCents: 90 },
+      { presentationId: 2, quantity: 1, expectedUnitPriceCents: 2010 },
+    ];
+    await expect(f.service.createCustomerOrder({ ...f.cart, lines, expectedTotalCents: 2247 }, customer)).rejects.toMatchObject({
+      status: 409, response: {
+        code: 'MATERIAL_PRICES_CHANGED', totalCents: 2247,
+        lines: [{ presentationId: 1, unitPriceCents: 100 }, { presentationId: 2, unitPriceCents: 2000 }],
+      },
+    });
+    expect(f.db.materialSale.create).not.toHaveBeenCalled();
+  });
+
+  it('detects a tax rate change even when rounding produces the same total', async () => {
+    const f = cartFixture();
+    f.db.globalParameter.findUnique.mockResolvedValue({ value: D('.0701') });
+    await expect(f.service.createCustomerOrder(f.cart, customer)).rejects.toMatchObject({
+      status: 409, response: { code: 'MATERIAL_PRICES_CHANGED', taxRate: '7.01', taxAmountCents: 14, totalCents: 214 },
+    });
+    expect(f.db.materialSale.create).not.toHaveBeenCalled();
+  });
+
+  it('uses half-up rounding of the subtotal and accepts equivalent tax rate strings', async () => {
+    const f = cartFixture();
+    f.presentation.salePrice = D('4.10');
+    f.db.globalParameter.findUnique.mockResolvedValue({ value: D('.075') });
+    const body = { requestKey, lines: [{ presentationId: 1, quantity: 2, expectedUnitPriceCents: 410 }], expectedTaxRate: '7.50', expectedTotalCents: 882 };
+    await expect(f.service.createCustomerOrder(body, customer)).resolves.toMatchObject({ subtotal: '8.20', taxAmount: '0.62', total: '8.82' });
+  });
+
+  it.each([{ expectedTaxRate: undefined }, { expectedTotalCents: undefined }, { lines: [{ presentationId: 1, quantity: 2 }] }])(
+    'requires all displayed amounts on fresh orders and drafts (%j)', async missing => {
+      const f = cartFixture();
+      const body = { ...f.cart, ...missing };
+      await expect(f.service.createCustomerOrder(body, customer)).rejects.toThrow('Reload the page');
+      await expect(f.service.create({ ...body, storeId: 1, customerName: 'Buyer' }, admin)).rejects.toThrow('Reload the page');
+      expect(f.db.materialSale.create).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([true, false])('replays a committed pre-upgrade request without new prices (staff=%s)', async staff => {
+    const f = cartFixture();
+    f.db.materialOperation.update = jest.fn(async ({ where, data }) => Object.assign(f.operations.get(where.requestKey), data));
+    const inventory = new MaterialsInventoryService(f.db);
+    f.inventory.operation.mockImplementation(inventory.operation.bind(inventory));
+    const cart = { requestKey, lines: [{ presentationId: 1, quantity: 2 }] };
+    const draft = { ...cart, storeId: 1, customerName: 'Buyer' };
+    await inventory.operation(requestKey, staff ? draft : cart, staff ? admin.id : customer.id,
+      staff ? 'SALE_CREATE' : 'CUSTOMER_SALE_CREATE', async () => ({ id: 10, total: '1.50' }));
+    const replay = staff ? await f.service.create(draft, admin) : await f.service.createCustomerOrder(cart, customer);
+    expect(replay).toEqual({ id: 10, total: '1.50', replayed: true });
+    expect(f.db.materialPresentation.findMany).not.toHaveBeenCalled();
+    expect(f.db.materialSale.create).not.toHaveBeenCalled();
+  });
+
+  it('keeps a saved draft price at confirmation and when its public payment link opens', async () => {
+    const f = cartFixture();
+    f.sale.status = 'DRAFT';
+    f.presentation.salePrice = D(50); // Saved sale is still 4 × $25 with no tax.
+    await expect(f.service.confirm(1, admin)).resolves.toMatchObject({ status: 'CONFIRMED', total: '100.00', taxRate: '0' });
+    f.stripe.checkout.sessions.create.mockResolvedValue(f.session({
+      status: 'open', payment_status: 'unpaid', payment_intent: null, url: 'https://checkout.stripe.test/old',
+    }));
+    await expect(f.service.checkoutForPublic(f.sale.publicToken)).resolves.toMatchObject({ sessionId: 'cs_test' });
+    expect(f.stripe.checkout.sessions.create.mock.calls[0][0].line_items[0].price_data.unit_amount).toBe(10000);
+    expect(f.db.globalParameter.findUnique).not.toHaveBeenCalled();
+    expect(f.db.materialSale.create).not.toHaveBeenCalled();
+  });
+});
 
 describe('Material sales with a concurrently deleted presentation', () => {
   it.each([true, false])('rejects restricted single-unit staff, customer and draft sales (isBase=%s)', async isBase => {
@@ -114,7 +213,7 @@ describe('Material sales with a concurrently deleted presentation', () => {
     const f = cartFixture();
     Object.assign(f.presentation, { id: 2, isBase: false, multiplier: 20, name: 'Box' });
     f.presentation.product.allowBaseUnitOperations = false;
-    const result = await f.service.createCustomerOrder({ ...f.cart, lines: [{ presentationId: 2, quantity: 1 }] }, customer);
+    const result = await f.service.createCustomerOrder({ ...f.cart, lines: [{ presentationId: 2, quantity: 1, expectedUnitPriceCents: 100 }], expectedTotalCents: 107 }, customer);
     expect(result.status).toBe('CONFIRMED');
     expect(f.db.materialSale.create.mock.calls[0][0].data.lines.create[0]).toMatchObject({ multiplier: 20, quantity: 1 });
   });
@@ -202,10 +301,12 @@ describe('Direct material sales customer identity', () => {
     f.inventory.operation.mockImplementation(inventory.operation.bind(inventory));
     const payload = { ...f.cart, storeId: 1, customerUserId: customer.id };
     const first = await f.service.create(payload, admin);
+    f.presentation.salePrice = D(8);
     f.db.user.findUnique.mockResolvedValue({ id: customer.id, username: 'edited', firstName: 'New', lastName: 'Profile', email: 'new@example.test', phone: null, isActive: false, deletedAt: null, role: { name: 'client' } });
     await expect(f.service.create(payload, admin)).resolves.toEqual({ ...first, replayed: true });
     expect(f.db.user.findUnique).toHaveBeenCalledTimes(1);
     await expect(f.service.create({ ...payload, customerUserId: 8 }, admin)).rejects.toThrow('already used');
+    await expect(f.service.create({ ...payload, expectedTotalCents: 1712 }, admin)).rejects.toThrow('already used');
     await expect(f.service.create({ ...f.cart, storeId: 1, customerName: 'Manual' }, admin)).rejects.toThrow('already used');
     expect(f.db.materialSale.create).toHaveBeenCalledTimes(1);
   });
@@ -676,7 +777,12 @@ describe('Material sales and verified payments', () => {
     f.db.materialPresentation.findMany.mockResolvedValue([p]);
     f.db.warehouseStore.findMany.mockResolvedValue([{ id: 1, isActive: true }, { id: 2, isActive: true }]);
     f.inventory.loadStock.mockImplementation(async (_tx, _product, storeId) => ({ basePresentationId: 1, packs: [{ id: 1, baseUnits: 1, quantity: storeId === 1 ? 2 : 3 }], reservations: [] }));
-    const result = await f.service.createCustomerOrder({ requestKey, lines: [{ presentationId: 1, quantity: 5 }] }, customer);
+    const cart = { requestKey, lines: [{ presentationId: 1, quantity: 5, expectedUnitPriceCents: 100 }], expectedTaxRate: '7', expectedTotalCents: 535 };
+    await expect(f.service.createCustomerOrder({ ...cart, expectedTotalCents: 500 }, customer)).rejects.toMatchObject({
+      status: 409, response: { code: 'MATERIAL_PRICES_CHANGED', lines: [{ presentationId: 1, unitPriceCents: 100 }], totalCents: 535 },
+    });
+    expect(f.db.materialSale.create).not.toHaveBeenCalled();
+    const result = await f.service.createCustomerOrder(cart, customer);
     expect(result.total).toBe('5.35');
     expect(result.taxRate).toBe('7');
     expect(result.lines.map(l => l.quantity)).toEqual([2, 3]);
@@ -771,6 +877,8 @@ describe('Material sales and verified payments', () => {
     const inventory = new MaterialsInventoryService(f.db);
     f.inventory.operation.mockImplementation(inventory.operation.bind(inventory));
     const first = await f.service.createCustomerOrder(f.cart, customer);
+    f.presentation.salePrice = D(8);
+    f.db.globalParameter.findUnique.mockResolvedValue({ value: D('.08') });
     f.db.user.findUnique.mockResolvedValue({ id: customer.id, username: 'edited', firstName: 'New', lastName: 'Profile', email: 'edited@example.test', phone: null, isActive: true, deletedAt: null, role: { name: 'client' } });
     const second = await f.service.createCustomerOrder(f.cart, customer);
     expect(second).toEqual({ ...first, replayed: true });
@@ -779,6 +887,10 @@ describe('Material sales and verified payments', () => {
     expect(f.db.materialSale.create).toHaveBeenCalledTimes(1);
     expect(operations.get(requestKey).actorId).toBe(customer.id);
     await expect(f.service.createCustomerOrder(f.cart, { ...customer, id: 8 })).rejects.toThrow('already used');
+    for (const changes of [{ expectedTaxRate: '8' }, { expectedTotalCents: 1728 }, { lines: [{ ...f.cart.lines[0], expectedUnitPriceCents: 800 }] }]) {
+      await expect(f.service.createCustomerOrder({ ...f.cart, ...changes }, customer)).rejects.toThrow('already used');
+    }
+    expect(f.db.materialSale.create).toHaveBeenCalledTimes(1);
   });
 
   it('rechecks the persisted buyer role before replaying an existing customer checkout', async () => {

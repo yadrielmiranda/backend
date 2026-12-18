@@ -43,7 +43,7 @@ describe('Authenticated material shopping routes', () => {
     create: jest.fn(async () => ({ id: 1, status: 'DRAFT' })),
   };
   const inventory = { categories: jest.fn(async () => []), createCategory: jest.fn(async () => ({ id: 1, name: 'Sealants', isActive: true })), updateCategory: jest.fn(async () => ({ id: 1, name: 'Sealants', isActive: false })) };
-  const cart = { requestKey: '956fcf32-2cca-4cbf-8e50-cc68919c9ea9', lines: [{ presentationId: 1, quantity: 2 }] };
+  const cart = { requestKey: '956fcf32-2cca-4cbf-8e50-cc68919c9ea9', lines: [{ presentationId: 1, quantity: 2, expectedUnitPriceCents: 100 }], expectedTaxRate: '7', expectedTotalCents: 214 };
   function cookie(role: RoleName, expired = false) {
     const id = ['admin', 'operator', 'client', 'dealer', 'technician'].indexOf(role) + 1;
     const sid = `956fcf32-2cca-4cbf-8e50-cc68919c9ea${id}`;
@@ -70,7 +70,7 @@ describe('Authenticated material shopping routes', () => {
     app.use(cookieParser());
     const reflector = app.get(Reflector);
     app.useGlobalGuards(new JwtAuthGuard(reflector), new RolesGuard(reflector), new PlatformTermsGuard(reflector, terms as any));
-    app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: false }));
+    app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, forbidNonWhitelisted: false, transformOptions: { enableImplicitConversion: true } }));
     await app.init();
   });
   afterAll(async () => { await app?.close(); });
@@ -137,6 +137,19 @@ describe('Authenticated material shopping routes', () => {
     await request(app.getHttpServer()).get('/api/materials/catalog').set('Cookie', session).expect(200);
     await request(app.getHttpServer()).post('/api/materials/orders').set('Cookie', session).send(cart).expect(201);
     expect(sales.createCustomerOrder).toHaveBeenCalledWith(cart, expect.objectContaining({ role: { name: role } }));
+  });
+
+  it('rejects coerced or malformed price expectations for online orders and staff drafts', async () => {
+    for (const invalid of [
+      { expectedTaxRate: 7 }, { expectedTaxRate: '1e1' }, { expectedTaxRate: '100.01' },
+      { expectedTotalCents: '214' }, { expectedTotalCents: 2.14 }, { expectedTotalCents: null },
+      ...[true, 0, 1.5, '100'].map(expectedUnitPriceCents => ({ lines: [{ ...cart.lines[0], expectedUnitPriceCents }] })),
+    ]) {
+      await request(app.getHttpServer()).post('/api/materials/orders').set('Cookie', cookie('client')).send({ ...cart, ...invalid }).expect(400);
+      await request(app.getHttpServer()).post('/api/materials/sales').set('Cookie', cookie('admin')).send({ ...cart, storeId: 1, customerUserId: 3, ...invalid }).expect(400);
+    }
+    expect(sales.createCustomerOrder).not.toHaveBeenCalled();
+    expect(sales.create).not.toHaveBeenCalled();
   });
 
   it.each(['admin', 'operator'] as RoleName[])('lets %s browse and sell for a selected buyer, without implicit self-checkout', async role => {

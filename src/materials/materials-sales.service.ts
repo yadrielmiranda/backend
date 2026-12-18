@@ -11,7 +11,7 @@ import { MaterialsInventoryService } from './materials-inventory.service';
 import { assertMaterialDailyOperation } from './materials-operation-policy';
 import { materialAvailability, MaterialStockError } from './materials-stock';
 import { allocateMaterialSale } from './materials-sale-allocation';
-import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto } from './materials-sales.dto';
+import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto, materialTaxRatePattern } from './materials-sales.dto';
 import { materialCatalogPage, MaterialCatalogQuery } from './materials-catalog';
 import { MaterialSaleEmailService } from './material-sale-email.service';
 
@@ -187,6 +187,33 @@ export class MaterialsSalesService {
     return { taxRate, taxAmount, total: subtotal.add(taxAmount) };
   }
 
+  private async checkedSaleTerms(
+    tx: Prisma.TransactionClient, dto: CustomerMaterialOrderDto,
+    presentations: { id: number; salePrice: Prisma.Decimal }[], subtotal: Prisma.Decimal,
+  ) {
+    const { taxRate, taxAmount, total } = await this.taxTerms(tx, subtotal);
+    if (total.gt('9999999999.99')) throw new BadRequestException('The sale total exceeds the supported limit.');
+    if (typeof dto.expectedTaxRate !== 'string' || !materialTaxRatePattern.test(dto.expectedTaxRate)
+      || !Number.isSafeInteger(dto.expectedTotalCents) || dto.lines.some(line => !Number.isSafeInteger(line.expectedUnitPriceCents))) {
+      throw new BadRequestException('Reload the page and review the material prices and tax before continuing.');
+    }
+
+    // Compare the locked catalog prices once per selected presentation, even
+    // when a single cart line is fulfilled by several stores.
+    const prices = new Map(presentations.map(p => [p.id, cents(p.salePrice)]));
+    const totalCents = cents(total);
+    if (!taxRate.eq(dto.expectedTaxRate) || totalCents !== dto.expectedTotalCents
+      || dto.lines.some(line => line.expectedUnitPriceCents !== prices.get(line.presentationId))) {
+      throw new ConflictException({
+        code: 'MATERIAL_PRICES_CHANGED',
+        message: 'Material prices or sales tax changed. Review the updated amounts before continuing.',
+        lines: dto.lines.map(({ presentationId }) => ({ presentationId, unitPriceCents: prices.get(presentationId) })),
+        taxRate: taxRate.toString(), subtotalCents: cents(subtotal), taxAmountCents: cents(taxAmount), totalCents,
+      });
+    }
+    return { taxRate, taxAmount, total };
+  }
+
   async customerCatalog(actor: AuthUser, query: MaterialCatalogQuery = {}) {
     this.customer(actor);
     return this.prisma.$transaction(tx => this.catalogSnapshot(tx, query), { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 20000 });
@@ -208,7 +235,10 @@ export class MaterialsSalesService {
     const account = await this.prisma.user.findUnique({ where: { id: actor.id }, select: accountContactSelect });
     if (!account?.isActive || account.deletedAt || !customerCheckoutRoles.includes(account.role.name)) throw new ForbiddenException('This account cannot place material orders.');
     // Bind retries to the account and cart, not to editable profile details.
-    const request = { requestKey: dto.requestKey, lines: dto.lines?.map(line => ({ presentationId: line.presentationId, quantity: line.quantity })) };
+    const request = {
+      requestKey: dto.requestKey, expectedTaxRate: dto.expectedTaxRate, expectedTotalCents: dto.expectedTotalCents,
+      lines: dto.lines?.map(({ presentationId, quantity, expectedUnitPriceCents }) => ({ presentationId, quantity, expectedUnitPriceCents })),
+    };
     return this.inventory.operation(dto.requestKey, request, actor.id, 'CUSTOMER_SALE_CREATE', async tx => {
       if (!dto.lines?.length || dto.lines.length > 100) throw new BadRequestException('Choose material quantities.');
       const customerName = accountCustomerName(account);
@@ -242,8 +272,7 @@ export class MaterialsSalesService {
         }
       }
       const subtotal = lines.reduce((sum, line) => sum.add(String(line.lineTotal)), money(0));
-      const { taxRate, taxAmount, total } = await this.taxTerms(tx, subtotal);
-      if (total.gt('9999999999.99')) throw new BadRequestException('The sale total exceeds the supported limit.');
+      const { taxRate, taxAmount, total } = await this.checkedSaleTerms(tx, dto, presentations, subtotal);
       const sale = await tx.materialSale.create({ data: {
         code: `MS-${randomBytes(6).toString('hex').toUpperCase()}`, publicToken: randomBytes(32).toString('hex'), storeId: Number(lines[0].store.connect.id),
         customerUserId: actor.id, customerName, customerEmail: account.email?.trim().toLowerCase() || null, customerPhone: account.phone?.trim() || null,
@@ -309,8 +338,7 @@ export class MaterialsSalesService {
         return { storeId: dto.storeId, productId: p.productId, presentationId: p.id, productName: p.product.name, productCode: p.product.code, presentationName: p.name, multiplier: p.multiplier, quantity: input.quantity, unitPrice: p.salePrice, lineTotal: p.salePrice.mul(input.quantity) };
       });
       const subtotal = lines.reduce((sum, line) => sum.add(line.lineTotal), money(0));
-      const { taxRate, taxAmount, total } = await this.taxTerms(tx, subtotal);
-      if (total.gt('9999999999.99')) throw new BadRequestException('The sale total exceeds the supported limit.');
+      const { taxRate, taxAmount, total } = await this.checkedSaleTerms(tx, dto, locked, subtotal);
       const sale = await tx.materialSale.create({ data: {
         code: `MS-${randomBytes(6).toString('hex').toUpperCase()}`, publicToken: randomBytes(32).toString('hex'), storeId: dto.storeId,
         ...contact,
