@@ -33,7 +33,11 @@ import { LogsService } from '@/logs/logs.service';
 import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
 import {
   CreateOrderExtraChargeDto,
+  MAX_EXTRA_CHARGE_AMOUNT,
+  MAX_EXTRA_CHARGE_QUANTITY,
+  OrderExtraChargeAmountsDto,
   OrderExtraChargeDecision,
+  PreviewOrderExtraChargeDto,
   RespondOrderExtraChargeDto,
 } from './dto/order-extra-charge.dto';
 import {
@@ -195,6 +199,21 @@ async function withOrderListSummary(db: Prisma.TransactionClient, order: Prisma.
       }),
     },
   };
+}
+
+function extraChargeSubtotal({ quantity, unitPrice }: OrderExtraChargeAmountsDto) {
+  if (!Number.isFinite(quantity) || quantity < 0.0001 || quantity > MAX_EXTRA_CHARGE_QUANTITY ||
+      new Decimal(quantity).decimalPlaces() > 4) {
+    throw new BadRequestException('Invalid extra-charge quantity. Use up to 4 decimal places.');
+  }
+  if (!Number.isFinite(unitPrice) || unitPrice < 0.01 || unitPrice > MAX_EXTRA_CHARGE_AMOUNT ||
+      new Decimal(unitPrice).decimalPlaces() > 2) {
+    throw new BadRequestException('Invalid extra-charge unit price. Use up to 2 decimal places.');
+  }
+  const subtotal = new Decimal(quantity).mul(unitPrice).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+  if (subtotal.isZero()) return 'ZERO_SUBTOTAL';
+  if (subtotal.gt(MAX_EXTRA_CHARGE_AMOUNT)) return 'AMOUNT_TOO_LARGE';
+  return subtotal;
 }
 
 @Injectable()
@@ -524,6 +543,15 @@ export class OrdersService {
     return updated;
   }
 
+  previewExtraChargeSubtotals(dto: PreviewOrderExtraChargeDto) {
+    return {
+      lines: dto.lines.map((line) => {
+        const result = extraChargeSubtotal(line);
+        return typeof result === 'string' ? { error: result } : { subtotal: result.toFixed(2) };
+      }),
+    };
+  }
+
   async createExtraCharge(
     orderId: number,
     dto: CreateOrderExtraChargeDto,
@@ -611,19 +639,21 @@ export class OrdersService {
       }
 
       const lines = dto.lines.map((line, index) => {
-        const quantity = new Decimal(line.quantity);
-        const unitPrice = new Decimal(line.unitPrice);
-        const subtotal = quantity
-          .mul(unitPrice)
-          .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
+        const subtotal = extraChargeSubtotal(line);
+        if (subtotal === 'ZERO_SUBTOTAL') {
+          throw new BadRequestException('Each extra-charge line must have a subtotal of at least $0.01.');
+        }
+        if (subtotal === 'AMOUNT_TOO_LARGE') {
+          throw new BadRequestException('Extra-charge subtotal exceeds the maximum amount.');
+        }
         const taxable = line.taxable === true;
         const taxAmount = taxable
           ? subtotal.mul(taxRate).toDecimalPlaces(2, Decimal.ROUND_HALF_UP)
           : new Decimal(0);
         return {
           description: line.description.trim(),
-          quantity: new Prisma.Decimal(quantity.toFixed(4)),
-          unitPrice: new Prisma.Decimal(unitPrice.toFixed(2)),
+          quantity: new Prisma.Decimal(line.quantity),
+          unitPrice: new Prisma.Decimal(line.unitPrice),
           taxable,
           subtotal: new Prisma.Decimal(subtotal.toFixed(2)),
           taxAmount: new Prisma.Decimal(taxAmount.toFixed(2)),
@@ -645,6 +675,10 @@ export class OrdersService {
         (sum, line) => sum.add(line.taxAmount.toString()),
         new Decimal(0),
       );
+      const total = subtotal.add(taxAmount);
+      if (total.lte(0) || total.gt(MAX_EXTRA_CHARGE_AMOUNT)) {
+        throw new BadRequestException('Extra-charge total including tax must be between $0.01 and $9,999,999,999.99.');
+      }
       const latest = await tx.orderExtraCharge.findFirst({
         where: { orderId },
         orderBy: { sequence: 'desc' },
@@ -659,7 +693,7 @@ export class OrdersService {
           subtotal: new Prisma.Decimal(subtotal.toFixed(2)),
           taxRateSnapshot: new Prisma.Decimal(taxRate.toFixed(4)),
           taxAmount: new Prisma.Decimal(taxAmount.toFixed(2)),
-          total: new Prisma.Decimal(subtotal.add(taxAmount).toFixed(2)),
+          total: new Prisma.Decimal(total.toFixed(2)),
           notes: dto.notes?.trim() || null,
           createdById: actor.id,
           submittedAt: new Date(),

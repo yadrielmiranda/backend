@@ -2,6 +2,7 @@ import {
   Controller,
   Req,
   Get,
+  HttpCode,
   Param,
   ParseIntPipe,
   Patch,
@@ -16,6 +17,7 @@ import { AuthUser } from "@/auth/types/auth-user.type";
 import { PrivateProfitDetail } from "@/common/response-privacy.interceptor";
 import {
   CreateOrderExtraChargeDto,
+  PreviewOrderExtraChargeDto,
   RespondOrderExtraChargeDto,
 } from "./dto/order-extra-charge.dto";
 
@@ -48,6 +50,13 @@ export class OrdersController {
     @Req() req: Request,
   ) {
     return this.ordersService.update(id, updateOrderDto, req.user as AuthUser);
+  }
+
+  @Post("extra-charges/preview-subtotals")
+  @HttpCode(200)
+  @Roles("admin", "operator")
+  previewExtraChargeSubtotals(@Body() dto: PreviewOrderExtraChargeDto) {
+    return this.ordersService.previewExtraChargeSubtotals(dto);
   }
 
   @Post(":id/extra-charges")
