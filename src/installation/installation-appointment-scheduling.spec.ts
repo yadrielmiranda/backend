@@ -1,10 +1,10 @@
-import { ConflictException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, NotFoundException, ValidationPipe } from '@nestjs/common';
 import {
   InstallationAppointmentStatus,
   InstallationAppointmentType,
   InstallationJobStatus,
 } from '@prisma/client';
-import { InstallationAppointmentResponse } from './dto/installation-workflow.dto';
+import { InstallationAppointmentResponse, ProposeInstallationAppointmentDto } from './dto/installation-workflow.dto';
 import { InstallationWorkflowService } from './installation-workflow.service';
 
 const stages = [
@@ -53,6 +53,7 @@ describe.each(stages)('$type appointment scheduling', (stage) => {
 
   const proposal = {
     id: 30,
+    startsAt: new Date('2099-03-02T14:00:00Z'),
     type,
     jobId: job.id,
     job,
@@ -70,7 +71,7 @@ describe.each(stages)('$type appointment scheduling', (stage) => {
         findMany: jest
           .fn()
           .mockResolvedValue(
-            activeStatus ? [{ id: proposal.id, status: activeStatus }] : [],
+            activeStatus ? [{ id: proposal.id, status: activeStatus, startsAt: proposal.startsAt }] : [],
           ),
         update: jest.fn().mockResolvedValue({}),
         updateMany: jest.fn().mockResolvedValue({ count: 1 }),
@@ -93,6 +94,7 @@ describe.each(stages)('$type appointment scheduling', (stage) => {
       ),
     };
     const notifications = {
+      retireAppointmentProposal: jest.fn().mockResolvedValue(undefined),
       createAndSend: jest.fn().mockResolvedValue({}),
       createAndSendToRoles: jest.fn().mockResolvedValue([]),
     };
@@ -117,6 +119,7 @@ describe.each(stages)('$type appointment scheduling', (stage) => {
     }
 
     function expectNoChanges() {
+      expect(notifications.retireAppointmentProposal).not.toHaveBeenCalled();
       expect(tx.installationAppointment.update).not.toHaveBeenCalled();
       expect(tx.installationAppointment.updateMany).not.toHaveBeenCalled();
       expect(tx.installationAppointment.create).not.toHaveBeenCalled();
@@ -144,7 +147,7 @@ describe.each(stages)('$type appointment scheduling', (stage) => {
     },
   );
 
-  it('allows a replacement only after the project owner requests rescheduling', async () => {
+  it('allows a new proposal after the project owner requests rescheduling', async () => {
     const { workflow, tx, notifications, expectLockedRead } = setup(
       InstallationAppointmentStatus.RESCHEDULE_REQUESTED,
     );
@@ -170,6 +173,87 @@ describe.each(stages)('$type appointment scheduling', (stage) => {
       tx,
     );
   });
+
+  const replacement = {
+    type, replaceAppointmentId: proposal.id, startsAt: '2099-03-03T15:00:00Z',
+    endsAt: '2099-03-03T16:00:00Z', note: '  New time  ',
+  };
+  if (type === InstallationAppointmentType.REMEASUREMENT) {
+    it('replaces only the identified pending proposal and asks the same owner to confirm a new appointment', async () => {
+      const { workflow, tx, notifications, expectLockedRead } = setup(InstallationAppointmentStatus.PROPOSED);
+      const pipe = new ValidationPipe({ transform: true, whitelist: true, transformOptions: { enableImplicitConversion: true } });
+      const body = await pipe.transform(replacement, { type: 'body', metatype: ProposeInstallationAppointmentDto });
+      await workflow.proposeAppointment(job.id, body, admin);
+      expectLockedRead(tx.installationAppointment.findMany);
+      expect(tx.installationAppointment.updateMany).toHaveBeenCalledTimes(1);
+      expect(tx.installationAppointment.updateMany).toHaveBeenCalledWith({
+        where: { id: proposal.id, jobId: job.id, type, status: 'PROPOSED' },
+        data: { status: 'SUPERSEDED' },
+      });
+      expect(tx.installationAppointment.create).toHaveBeenCalledWith({ data: {
+        jobId: job.id, type, startsAt: new Date(replacement.startsAt), endsAt: new Date(replacement.endsAt),
+        note: 'New time', proposedById: admin.id,
+      } });
+      expect(tx.installationJob.update).toHaveBeenCalledWith({
+        where: { id: job.id }, data: { status: 'MEASUREMENT_SCHEDULING' },
+      });
+      expect(notifications.retireAppointmentProposal).toHaveBeenCalledWith(tx, owner.id, job.id, proposal.id);
+      expect(notifications.createAndSend).toHaveBeenCalledTimes(1);
+      expect(notifications.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+        recipientId: owner.id, actorId: admin.id, actionUrl: '/installations/15',
+        dedupeKey: 'installation:15:appointment:31:proposed:owner',
+      }), tx);
+      expect(notifications.createAndSendToRoles).not.toHaveBeenCalled();
+    });
+
+    it.each(['operator', 'client', 'dealer', 'technician'] as const)('forbids replacement by %s', async name => {
+      const { workflow, expectNoChanges } = setup(InstallationAppointmentStatus.PROPOSED);
+      await expect(workflow.proposeAppointment(job.id, replacement, { id: owner.id, role: { name } }))
+        .rejects.toBeInstanceOf(ForbiddenException);
+      expectNoChanges();
+    });
+
+    it.each([
+      [], [{ id: 31, status: 'PROPOSED' }], [{ id: 30, status: 'ACCEPTED' }],
+      [{ id: 30, status: 'RESCHEDULE_REQUESTED' }],
+      [{ id: 30, status: 'PROPOSED' }, { id: 31, status: 'ACCEPTED' }],
+      [{ id: 30, status: 'PROPOSED' }, { id: 31, status: 'PROPOSED' }],
+    ].map(active => ({ active })))('does not replace a stale or ambiguous proposal %j', async ({ active }) => {
+      const { workflow, tx, expectNoChanges } = setup();
+      tx.installationAppointment.findMany.mockResolvedValue(active);
+      await expect(workflow.proposeAppointment(job.id, replacement, admin)).rejects.toBeInstanceOf(ConflictException);
+      expectNoChanges();
+    });
+
+    it.each([proposal.startsAt.toISOString(), '2000-01-01T00:00:00Z'])('preserves the proposal on invalid start %s', async startsAt => {
+      const { workflow, expectNoChanges } = setup(InstallationAppointmentStatus.PROPOSED);
+      await expect(workflow.proposeAppointment(job.id, { ...replacement, startsAt }, admin)).rejects.toBeInstanceOf(BadRequestException);
+      expectNoChanges();
+    });
+
+    it('cannot reopen an already scheduled remeasurement', async () => {
+      const { workflow, tx, expectNoChanges } = setup(InstallationAppointmentStatus.PROPOSED);
+      tx.installationJob.findUnique.mockResolvedValue({ ...job, status: scheduled });
+      await expect(workflow.proposeAppointment(job.id, replacement, admin)).rejects.toBeInstanceOf(ConflictException);
+      expectNoChanges();
+    });
+
+    it('cannot create or notify when the original proposal was answered during the edit', async () => {
+      const { workflow, tx, notifications } = setup(InstallationAppointmentStatus.PROPOSED);
+      tx.installationAppointment.updateMany.mockResolvedValue({ count: 0 });
+      await expect(workflow.proposeAppointment(job.id, replacement, admin)).rejects.toBeInstanceOf(ConflictException);
+      expect(tx.installationAppointment.create).not.toHaveBeenCalled();
+      expect(tx.installationJob.update).not.toHaveBeenCalled();
+      expect(notifications.retireAppointmentProposal).not.toHaveBeenCalled();
+      expect(notifications.createAndSend).not.toHaveBeenCalled();
+    });
+  } else {
+    it('does not let an admin replace an installation proposal', async () => {
+      const { workflow, expectNoChanges } = setup(InstallationAppointmentStatus.PROPOSED);
+      await expect(workflow.proposeAppointment(job.id, replacement, admin)).rejects.toBeInstanceOf(BadRequestException);
+      expectNoChanges();
+    });
+  }
 
   describe.each([
     {

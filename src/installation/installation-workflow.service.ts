@@ -5181,6 +5181,15 @@ export class InstallationWorkflowService {
     dto: ProposeInstallationAppointmentDto,
     user: AuthUser,
   ) {
+    const { replaceAppointmentId } = dto;
+    if (replaceAppointmentId !== undefined) {
+      if (user.role?.name !== 'admin') {
+        throw new ForbiddenException('Only administrators can replace a pending remeasurement proposal.');
+      }
+      if (dto.type !== InstallationAppointmentType.REMEASUREMENT) {
+        throw new BadRequestException('Only a pending remeasurement proposal can be replaced.');
+      }
+    }
     if (!isPrivileged(user)) {
       throw new BadRequestException(
         'Only company staff can propose appointment dates.',
@@ -5245,14 +5254,30 @@ export class InstallationWorkflowService {
             ],
           },
         },
-        select: { id: true, status: true },
+        select: { id: true, status: true, startsAt: true },
       });
       const blockingAppointment = activeAppointments.find(
         (item) =>
           item.status === InstallationAppointmentStatus.PROPOSED ||
           item.status === InstallationAppointmentStatus.ACCEPTED,
       );
-      if (blockingAppointment) {
+      if (replaceAppointmentId !== undefined) {
+        // Responding takes the same estimate lock. Never replace a newer proposal or an accepted date.
+        if (current.status !== InstallationJobStatus.MEASUREMENT_SCHEDULING ||
+            activeAppointments.length !== 1 || blockingAppointment?.id !== replaceAppointmentId ||
+            blockingAppointment.status !== InstallationAppointmentStatus.PROPOSED) {
+          throw new ConflictException(PROPOSAL_NOT_PENDING);
+        }
+        if (!(startsAt.getTime() > Date.now()) || startsAt.getTime() === blockingAppointment.startsAt.getTime()) {
+          throw new BadRequestException('Choose a different future date or time for remeasurement.');
+        }
+        const replaced = await tx.installationAppointment.updateMany({
+          where: { id: replaceAppointmentId, jobId, type: dto.type, status: InstallationAppointmentStatus.PROPOSED },
+          data: { status: InstallationAppointmentStatus.SUPERSEDED },
+        });
+        if (replaced.count !== 1) throw new ConflictException(PROPOSAL_NOT_PENDING);
+        await this.notifications.retireAppointmentProposal(tx, current.estimate.idUser, jobId, replaceAppointmentId);
+      } else if (blockingAppointment) {
         const currentState =
           blockingAppointment.status === InstallationAppointmentStatus.PROPOSED
             ? 'A date is already awaiting the project owner response.'
@@ -5260,16 +5285,16 @@ export class InstallationWorkflowService {
         throw new ConflictException(
           `${currentState} A new date can only be proposed after the project owner requests rescheduling.`,
         );
+      } else {
+        await tx.installationAppointment.updateMany({
+          where: {
+            jobId,
+            type: dto.type,
+            status: InstallationAppointmentStatus.RESCHEDULE_REQUESTED,
+          },
+          data: { status: InstallationAppointmentStatus.SUPERSEDED },
+        });
       }
-
-      await tx.installationAppointment.updateMany({
-        where: {
-          jobId,
-          type: dto.type,
-          status: InstallationAppointmentStatus.RESCHEDULE_REQUESTED,
-        },
-        data: { status: InstallationAppointmentStatus.SUPERSEDED },
-      });
       const createdAppointment = await tx.installationAppointment.create({
         data: {
           jobId,
@@ -5293,7 +5318,9 @@ export class InstallationWorkflowService {
       await this.notifications.createAndSend({
         recipientId: current.estimate.idUser,
         actorId: user.id,
-        message: `${appointmentLabel} date proposed for Estimate #${current.estimate.number}.`,
+        message: replaceAppointmentId !== undefined
+          ? `Remeasurement date updated for Estimate #${current.estimate.number}. Please review the new proposal.`
+          : `${appointmentLabel} date proposed for Estimate #${current.estimate.number}.`,
         actionUrl: `/installations/${jobId}`,
         actionLabel: 'Respond to schedule',
         dedupeKey: `installation:${jobId}:appointment:${createdAppointment.id}:proposed:owner`,

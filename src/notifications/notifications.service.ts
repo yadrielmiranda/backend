@@ -57,6 +57,31 @@ export class NotificationsService {
     }, { db: tx });
   }
 
+  async retireAppointmentProposal(
+    tx: Prisma.TransactionClient,
+    recipientId: number,
+    jobId: number,
+    appointmentId: number,
+  ) {
+    const dedupeKey = `installation:${jobId}:appointment:${appointmentId}:proposed:owner`;
+    const previous = await tx.notification.findUnique({
+      where: { recipientId_dedupeKey: { recipientId, dedupeKey } },
+      select: { id: true },
+    });
+    if (!previous) return;
+    // Keep the bell history. Only withdraw the old action and sends that haven't started.
+    await tx.notification.update({
+      where: { id: previous.id },
+      data: { actionUrl: null, actionLabel: null },
+    });
+    const skip = {
+      where: { notificationId: previous.id, status: 'PENDING' },
+      data: { status: 'SKIPPED', errorCode: 'APPOINTMENT_SUPERSEDED' },
+    } as const;
+    await tx.notificationSms.updateMany(skip);
+    await tx.notificationEmail.updateMany(skip);
+  }
+
   async createAndSend(
     data: NotificationInput,
     db: NotificationDb = this.prisma,

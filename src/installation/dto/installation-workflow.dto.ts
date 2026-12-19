@@ -313,6 +313,12 @@ export class ProposeInstallationAppointmentDto {
   @IsEnum(InstallationAppointmentType)
   type: InstallationAppointmentType;
 
+  @ValidateIf((_, value) => value !== undefined)
+  @Transform(({ obj, key }) => obj[key])
+  @IsInt()
+  @Min(1)
+  replaceAppointmentId?: number;
+
   @IsDateString()
   startsAt: string;
 

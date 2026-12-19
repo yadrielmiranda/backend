@@ -9,6 +9,32 @@ describe('NotificationsService', () => {
     jest.clearAllMocks();
   });
 
+  it('retires the exact proposal and only skips unsent emails and texts in the same transaction', async () => {
+    const db = {
+      notification: { findUnique: jest.fn().mockResolvedValue({ id: 81 }), update: jest.fn() },
+      notificationEmail: { updateMany: jest.fn() }, notificationSms: { updateMany: jest.fn() },
+    };
+    const service = new NotificationsService({} as never, gateway as never, sms as never, email as never);
+    await service.retireAppointmentProposal(db as never, 7, 99, 50);
+    expect(db.notification.findUnique).toHaveBeenCalledWith({
+      where: { recipientId_dedupeKey: { recipientId: 7, dedupeKey: 'installation:99:appointment:50:proposed:owner' } },
+      select: { id: true },
+    });
+    expect(db.notification.update).toHaveBeenCalledWith({
+      where: { id: 81 }, data: { actionUrl: null, actionLabel: null },
+    });
+    db.notification.findUnique.mockResolvedValue(null);
+    await service.retireAppointmentProposal(db as never, 7, 99, 51);
+    expect(db.notification.update).toHaveBeenCalledTimes(1);
+    for (const queue of [db.notificationEmail, db.notificationSms]) {
+      expect(queue.updateMany).toHaveBeenCalledTimes(1);
+      expect(queue.updateMany).toHaveBeenCalledWith({
+        where: { notificationId: 81, status: 'PENDING' },
+        data: { status: 'SKIPPED', errorCode: 'APPOINTMENT_SUPERSEDED' },
+      });
+    }
+  });
+
   it('creates an actionable notification', async () => {
     const created = {
       id: 1,
