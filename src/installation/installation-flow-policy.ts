@@ -267,15 +267,41 @@ export function isOpenRemeasurementRevision(
   return quote.status !== InstallationQuoteStatus.SUPERSEDED;
 }
 
-// Una vez aceptada la remedición, solo se puede cambiar quién tramita el
-// permiso. La solicitud, la cotización aprobada y el depósito siguen bloqueados.
+type PermitQuote = RemeasurementQuote & Pick<InstallationQuote,
+  'approvalReason' | 'submittedAt' | 'approvedAt' | 'needsRecalculation'>;
+
+function canChangePermitDuringRemeasurement(
+  status: InstallationJobStatus, quote: PermitQuote, pendingMeasurements: boolean,
+) {
+  if (quote.approvalReason !== InstallationQuoteReason.REMEASUREMENT || quote.approvedAt) return false;
+  switch (status) {
+    case InstallationJobStatus.MEASUREMENT_SCHEDULING:
+    case InstallationJobStatus.MEASUREMENT_SCHEDULED:
+    case InstallationJobStatus.MEASUREMENT_PENDING:
+    case InstallationJobStatus.QUOTE_DRAFT:
+      // El depósito congela la preliminar hasta que se modifica una pieza o servicio.
+      // Un borrador puede requerir recálculo y debe conservar esa marca.
+      return quote.status === InstallationQuoteStatus.DRAFT ||
+        (quote.status === InstallationQuoteStatus.SUPERSEDED && !quote.submittedAt && !quote.needsRecalculation) ||
+        (status === InstallationJobStatus.QUOTE_DRAFT && quote.status === InstallationQuoteStatus.REJECTED);
+    case InstallationJobStatus.ADMIN_APPROVAL_PENDING:
+      return quote.status === InstallationQuoteStatus.PENDING_ADMIN_APPROVAL &&
+        !pendingMeasurements && !quote.needsRecalculation;
+    case InstallationJobStatus.CUSTOMER_APPROVAL_PENDING:
+      return quote.status === InstallationQuoteStatus.PENDING_CUSTOMER_APPROVAL &&
+        !pendingMeasurements && !quote.needsRecalculation;
+    default:
+      return false;
+  }
+}
+
 export function canChangePermitResponsibility(job: Pick<InstallationJob,
   'id' | 'status' | 'canceledAt' | 'completedAt' | 'dealerMeasurementsAcceptedAt'> & {
   estimate: {
     status: { name: string }; order: unknown; paymentPlanSnapshot: unknown;
     payments: Payment[];
   };
-  quotes: (RemeasurementQuote & { needsRecalculation: boolean })[];
+  quotes: PermitQuote[];
   revisions: RemeasurementRevision[];
   measurements: { status: InstallationMeasurementStatus }[];
   permit: InstallationPermit | null;
@@ -283,14 +309,23 @@ export function canChangePermitResponsibility(job: Pick<InstallationJob,
   const { estimate, permit } = job;
   const quote = job.quotes[0];
   if (estimate.status?.name !== 'Active' || estimate.order || isInstallationCanceled(job) ||
-      job.completedAt || job.dealerMeasurementsAcceptedAt ||
-      quote?.status !== InstallationQuoteStatus.APPROVED || quote.needsRecalculation ||
-      job.status !== resolveApprovedPreOrderStage(permit, Boolean(estimate.paymentPlanSnapshot))) return false;
+      job.completedAt || job.dealerMeasurementsAcceptedAt || !quote || quote.jobId !== job.id) return false;
   if (permit && (permit.status !== InstallationPermitStatus.PAYMENT_PENDING ||
       permit.paidAt || permit.submittedAt || permit.approvedAt || permit.cityFee != null)) return false;
+  const pendingMeasurements = job.measurements.some(m => m.status === 'PENDING');
+  if (quote.status === InstallationQuoteStatus.APPROVED) {
+    if (quote.needsRecalculation || pendingMeasurements ||
+        job.status !== resolveApprovedPreOrderStage(permit, Boolean(estimate.paymentPlanSnapshot))) return false;
+  } else if (!canChangePermitDuringRemeasurement(job.status, quote, pendingMeasurements)) return false;
+
   const quotesById = new Map(job.quotes.map(q => [q.id, q]));
-  if (job.measurements.some(m => m.status === 'PENDING') ||
-      job.revisions.some(r => isOpenRemeasurementRevision(job.id, r, quotesById.get(r.quoteId)))) return false;
+  // Solo la revisión de la propia cotización puede seguir abierta. El permiso
+  // se calcula por separado y forma parte de la validación de cada aprobación.
+  for (const revision of job.revisions) {
+    if (revision.quoteId === quote.id && quote.status !== InstallationQuoteStatus.APPROVED) {
+      if (revision.installationJobId !== job.id || revision.status !== quote.status) return false;
+    } else if (isOpenRemeasurementRevision(job.id, revision, quotesById.get(revision.quoteId))) return false;
+  }
 
   const payments = estimate.payments;
   if (payments.some(p => p.refundReviewPending || (p.status === PaymentStatus.PENDING && p.stripeSessionId) ||

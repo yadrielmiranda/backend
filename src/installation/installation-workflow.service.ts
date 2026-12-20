@@ -25,7 +25,7 @@ import { InstallationCoverageCalculationService, installationSurchargeCalculatio
 import { decimalAmount, paidPrincipal, paymentIsCovered, withReviewedBalance } from '@/payments/payment-accounting';
 
 import { aggregateInstallationProcessingCosts } from '@/payments/installation-processing-cost';
-import { assertScheduleMilestone, getPaymentSchedule, legacyMilestonePaymentStatus, refreshScheduledInstallation } from '@/payment-plans/payment-schedule';
+import { assertScheduleMilestone, discardUnpaidInstallmentCalculation, getPaymentSchedule, legacyMilestonePaymentStatus, refreshScheduledInstallation } from '@/payment-plans/payment-schedule';
 import { refreshMaterialProcessingCost } from '@/payments/processing-costs';
 import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger';
 import { withAgreementTransaction, type AgreementInstallmentNotices } from '@/contracts/agreement-content';
@@ -4967,8 +4967,16 @@ export class InstallationWorkflowService {
           permitFeeSnapshot: await this.configuredPermitFee(tx),
         } });
       }
-      const status = resolveApprovedPreOrderStage(permit, Boolean(job.estimate.paymentPlanSnapshot));
-      if (status !== job.status) await tx.installationJob.update({ where: { id: jobId }, data: { status } });
+      // Hasta la aprobación, cambiar el permiso no debe adelantar la cita,
+      // la toma de medidas ni la revisión al siguiente cobro.
+      if (job.quotes[0].status === InstallationQuoteStatus.APPROVED) {
+        const status = resolveApprovedPreOrderStage(permit, Boolean(job.estimate.paymentPlanSnapshot));
+        if (status !== job.status) await tx.installationJob.update({ where: { id: jobId }, data: { status } });
+      } else {
+        // En un borrador reabierto, la sincronización normal espera la aprobación.
+        // No mostrar cuotas calculadas con el permiso anterior en un intento cancelado.
+        await discardUnpaidInstallmentCalculation(tx, job.estimateId, job.estimate.paymentPlanSnapshot);
+      }
       await tx.eventLog.create({ data: {
         action: 'UPDATE', entityType: 'InstallationJob', entityId: jobId, userId: user.id,
         message: `Permit responsibility: ${permit ? 'customer to company' : 'company to customer'}. ${reason}`,

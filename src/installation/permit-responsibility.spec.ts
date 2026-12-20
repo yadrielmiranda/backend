@@ -80,6 +80,11 @@ function fixture(company = true, planned = true) {
       }),
       update: jest.fn(async ({ data }) => Object.assign(job, data)),
     },
+    installationQuote: {
+      findFirst: jest.fn(async () => job.quotes[0]),
+      update: jest.fn(async ({ data }) => Object.assign(job.quotes[0], data)),
+    },
+    materialRevision: { findFirst: jest.fn().mockResolvedValue(null) },
     installationPermit: {
       delete: jest.fn(async ({ where }) => {
         expect(where.jobId).toBe(job.id);
@@ -112,14 +117,148 @@ function fixture(company = true, planned = true) {
     controller.changePermitResponsibility(job.id, { permitRequested, expectedQuoteId, reason }, { user } as never);
   const content = async () => (await loadAgreementContent(db as never, estimate.id, 'detailed'))!;
   const preserved = () => JSON.stringify({
-    measurements: job.measurements, revisions: job.revisions, quotes: job.quotes, pieces: estimate.pieces,
+    appointments: job.appointments, measurements: job.measurements, revisions: job.revisions, quotes: job.quotes, pieces: estimate.pieces,
     payments: estimate.payments, plan: estimate.paymentPlanSnapshot, status: estimate.status,
     depositAmount: job.depositAmountSnapshot, terms: job.depositTermsSnapshot, accepted: job.depositTermsAcceptedAt,
   });
   return { job, estimate, db, deposit, agreements, controller, workflow, change, content, preserved };
 }
 
-describe('Permit responsibility after paid remeasurement', () => {
+function duringVisit(status: string, quoteStatus: string, planned = true) {
+  const f = fixture(true, planned);
+  const { job } = f;
+  job.status = status;
+  const appointment = {
+    MEASUREMENT_SCHEDULING: 'PROPOSED', MEASUREMENT_SCHEDULED: 'ACCEPTED', MEASUREMENT_PENDING: 'ACCEPTED',
+  }[status] ?? 'COMPLETED';
+  job.appointments = [{ id: 42, type: 'REMEASUREMENT', startsAt: new Date('2099-01-10T14:00:00Z'), status: appointment }];
+  if (appointment !== 'COMPLETED') Object.assign(job.measurements[0], { status: 'PENDING', measuredAt: null });
+  const preliminary = quoteStatus === 'SUPERSEDED';
+  Object.assign(job.quotes[0], {
+    version: preliminary ? 1 : 2, status: quoteStatus, approvedAt: null, needsRecalculation: quoteStatus === 'DRAFT',
+    submittedAt: preliminary || quoteStatus === 'DRAFT' ? null : approvedAt,
+    approvals: quoteStatus === 'PENDING_CUSTOMER_APPROVAL' ? [{ stage: 'ADMIN', decision: 'APPROVED' }] : [],
+  });
+  if (preliminary) job.revisions = [];
+  else Object.assign(job.revisions[0], { version: 2, status: quoteStatus });
+  return f;
+}
+
+describe('Permit responsibility after the installation deposit', () => {
+  it('enables only the admin immediately after the deposit freezes the preliminary quote', async () => {
+    const f = duringVisit('DEPOSIT_PAYMENT_PENDING', 'SUPERSEDED');
+    f.job.quotes[0].status = 'DRAFT';
+    f.job.appointments = [];
+    expect((await f.workflow.findJob(3, admin)).canChangePermitResponsibility).toBe(false);
+    await f.workflow.markPaymentPaid(f.db as never, {
+      type: 'INSTALLATION_DEPOSIT', installationJobId: 3, extraChargeId: null,
+    });
+    expect(await f.controller.findOne(3, { user: admin } as never)).toMatchObject({
+      status: 'MEASUREMENT_SCHEDULING', canChangePermitResponsibility: true, quotes: [{ status: 'SUPERSEDED' }],
+    });
+    expect((await f.workflow.findJob(3, owner)).canChangePermitResponsibility).toBe(false);
+    await expect(f.change(false, owner)).rejects.toMatchObject({ status: 403 });
+    const before = f.preserved();
+    expect(await f.change(false)).toMatchObject({ status: 'MEASUREMENT_SCHEDULING', permit: null });
+    expect(f.preserved()).toBe(before);
+    await expect(f.workflow.submitQuote(3, {}, admin)).rejects.toThrow('completed remeasurement');
+  });
+
+  it.each([
+    ['MEASUREMENT_SCHEDULING', 'SUPERSEDED'], ['MEASUREMENT_SCHEDULED', 'SUPERSEDED'],
+    ['MEASUREMENT_PENDING', 'SUPERSEDED'], ['QUOTE_DRAFT', 'SUPERSEDED'],
+    ['MEASUREMENT_SCHEDULING', 'DRAFT'], ['MEASUREMENT_SCHEDULED', 'DRAFT'],
+    ['MEASUREMENT_PENDING', 'DRAFT'], ['QUOTE_DRAFT', 'DRAFT'], ['QUOTE_DRAFT', 'REJECTED'],
+    ['ADMIN_APPROVAL_PENDING', 'PENDING_ADMIN_APPROVAL'], ['CUSTOMER_APPROVAL_PENDING', 'PENDING_CUSTOMER_APPROVAL'],
+  ])('keeps %s and its %s quote intact in both directions, with and without a payment plan', async (status, quoteStatus) => {
+    for (const planned of [true, false]) {
+      const f = duringVisit(status, quoteStatus, planned);
+      const before = f.preserved();
+      expect((await f.workflow.findJob(3, admin)).canChangePermitResponsibility).toBe(true);
+      const removed = await f.change(false);
+      expect(removed).toMatchObject({ status, permit: null, canChangePermitResponsibility: true });
+      if (planned) expect(removed.paymentSchedule).toMatchObject({
+        total: '10000.00', depositPaid: '250.00', next: null, fullBalance: null, provisional: true, cityFeePending: false,
+      });
+      else expect(removed.paymentSchedule).toBeNull();
+      if (planned) await expect(installmentContext(f.db as never, 7, 1)).rejects.toMatchObject({ status: 409 });
+      expect(f.preserved()).toBe(before);
+      const restored = await f.change(true);
+      expect(restored).toMatchObject({ status, permit: { status: 'PAYMENT_PENDING' }, canChangePermitResponsibility: true });
+      if (planned) expect(restored.paymentSchedule).toMatchObject({
+        total: '11600.00', depositPaid: '250.00', next: null, fullBalance: null, provisional: true, cityFeePending: true,
+      });
+      else expect(restored.paymentSchedule).toBeNull();
+      expect(f.preserved()).toBe(before);
+      expect(f.db.installationJob.update).not.toHaveBeenCalled();
+      expect(f.db.installationQuote.update).not.toHaveBeenCalled();
+      expect(f.db.eventLog.create).toHaveBeenCalledTimes(2);
+    }
+  });
+
+  it.each([admin, owner])('requires the current permit and prices for a pending approval by $role.name', async actor => {
+    const f = actor === admin
+      ? duringVisit('ADMIN_APPROVAL_PENDING', 'PENDING_ADMIN_APPROVAL')
+      : duringVisit('CUSTOMER_APPROVAL_PENDING', 'PENDING_CUSTOMER_APPROVAL');
+    const totals = { priceT: '7000.00', totalPayable: '7000.00', customerPriceT: '8000.00', customerTotalPayable: '8000.00' };
+    Object.assign(f.job.revisions[0], { originalTotals: totals, revisedTotals: totals });
+    const previous = await f.workflow.findJob(3, actor);
+    expect(previous.revisionComparison?.includesPermit).toBe(true);
+    await f.change(false);
+    const updated = await f.workflow.findJob(3, actor);
+    expect(updated.revisionComparison?.includesPermit).toBe(false);
+    expect(updated.quoteReviewToken).toBeTruthy();
+    expect(updated.quoteReviewToken).not.toBe(previous.quoteReviewToken);
+    const decision = { decision: 'APPROVED' as const, reviewToken: previous.quoteReviewToken! };
+    await expect(actor === admin
+      ? f.workflow.adminDecision(3, decision, admin)
+      : f.workflow.customerDecision(3, decision, owner)).rejects.toMatchObject({ status: 409 });
+    expect(f.db.installationQuote.update).not.toHaveBeenCalled();
+  });
+
+  it('drops a canceled checkout calculation when permit management changes on a reopened draft', async () => {
+    const f = fixture();
+    const plan = structuredClone(f.estimate.paymentPlanSnapshot);
+    const opened = await installmentContext(f.db as never, f.estimate.id, 1);
+    f.estimate.payments.push({
+      type: 'INSTALLMENT', status: 'CANCELED', sequence: 1, baseAmount: opened.row.balance,
+      stripeSessionId: null, stripePaymentIntentId: null, netPaidBaseAmount: null, paidAt: null,
+    });
+    f.job.status = 'QUOTE_DRAFT';
+    f.job.quotes.unshift({ ...f.job.quotes[0], id: 13, version: 3, approvedAt: null, approvals: [], status: 'DRAFT' });
+    const result = await f.change(false, admin, 13);
+    expect(result.paymentSchedule).toMatchObject({
+      total: '10000.00', depositPaid: '250.00', next: null, fullBalance: null, provisional: true,
+    });
+    expect(f.estimate.paymentPlanSnapshot).toEqual(plan);
+    expect(f.job.status).toBe('QUOTE_DRAFT');
+  });
+
+  it('keeps the original signed amounts and rechecks the agreement while the appointment is pending', async () => {
+    const f = duringVisit('MEASUREMENT_SCHEDULING', 'SUPERSEDED');
+    const signed = await f.content();
+    f.agreements.push({
+      id: 'signed', revision: 1, signedAt: approvedAt, materialHash: signed.materialHash,
+      chargesSnapshot: signed.charges, contentHash: signed.contentHash,
+    });
+    await f.change(false);
+    expect(f.agreements[0].invalidatedAt).toBeInstanceOf(Date);
+    const current = await f.content();
+    expect(current.materialHash).toBe(signed.materialHash);
+    expect(buildChangeOrder(f.agreements[0], f.agreements[0].chargesSnapshot, current.charges, 1, 'detailed'))
+      .toMatchObject({ previousTotal: '11500.00', newTotal: '10000.00', difference: '-1500.00' });
+  });
+
+  it.each([
+    ['MEASUREMENT_SCHEDULING', 'APPROVED'], ['MEASUREMENT_SCHEDULED', 'PENDING_ADMIN_APPROVAL'],
+    ['ADMIN_APPROVAL_PENDING', 'DRAFT'], ['CUSTOMER_APPROVAL_PENDING', 'PENDING_ADMIN_APPROVAL'],
+    ['DEPOSIT_PAYMENT_PENDING', 'DRAFT'], ['INSTALLATION_PAID', 'DRAFT'],
+  ])('rejects an invalid stage %s with quote %s', async (status, quoteStatus) => {
+    const f = duringVisit(status, quoteStatus);
+    await expect(f.change(false)).rejects.toMatchObject({ status: 409 });
+    expect(f.db.installationPermit.delete).not.toHaveBeenCalled();
+  });
+
   it('removes only permit management and its City Fee, keeping the accepted work, deposit and original signed amounts', async () => {
     const f = fixture();
     f.job.permit.notes = 'Customer provided site plan';
@@ -303,7 +442,7 @@ describe('Permit responsibility after paid remeasurement', () => {
     ['an existing order', f => { f.estimate.order = { id: 15, status: { name: 'Pending' } }; }],
     ['a job that was canceled', f => { f.job.canceledAt = approvedAt; }],
     ['pending order review', f => { f.estimate.status.name = 'Pending order review'; }],
-    ['a quote awaiting approval', f => { f.job.quotes[0].status = 'PENDING_CUSTOMER_APPROVAL'; }],
+    ['a pending quote at the payment stage', f => { f.job.quotes[0].status = 'PENDING_CUSTOMER_APPROVAL'; }],
     ['a quote awaiting recalculation', f => { f.job.quotes[0].needsRecalculation = true; }],
     ['a pending installation revision', f => { f.job.revisions[0].status = 'DRAFT'; }],
     ['a draft linked to a superseded quote', f => { addHistoricalProposal(f, 'DRAFT'); }],
@@ -339,6 +478,27 @@ describe('Permit responsibility after paid remeasurement', () => {
     expect((await f.workflow.findJob(3, admin)).canChangePermitResponsibility).toBe(false);
     await expect(f.change(false)).rejects.toMatchObject({ status: 409 });
     expect(buildPaymentSchedule(f.estimate)).toEqual(before);
+    expect(f.db.installationPermit.delete).not.toHaveBeenCalled();
+    expect(f.db.eventLog.create).not.toHaveBeenCalled();
+  });
+
+  const blockedDuringVisit: typeof blocked = [
+    ['unpaid deposit', f => { f.deposit.status = 'PENDING'; }],
+    ['waived deposit', f => { f.job.dealerMeasurementsAcceptedAt = approvedAt; }],
+    ['open checkout', f => { f.estimate.payments.push({ type: 'INSTALLMENT', status: 'PENDING', stripeSessionId: 'open' }); }],
+    ['other payment', f => { f.estimate.payments.push({ type: 'MATERIAL', status: 'PAID' }); }],
+    ['order', f => { f.estimate.order = { id: 1 }; }],
+    ['submitted permit', f => { f.job.permit.submittedAt = approvedAt; }],
+    ['active material revision', f => { f.estimate.materialRevisions = [{ activeSlot: 1 }]; }],
+    ['another draft', f => { addHistoricalProposal(f, 'DRAFT'); }],
+    ['unrelated revision', f => { f.job.revisions[0].installationJobId++; }],
+    ['different revision stage', f => { f.job.revisions[0].status = 'PENDING_ADMIN_APPROVAL'; }],
+  ];
+  it.each(blockedDuringVisit)('rechecks %s before altering the permit during remeasurement', async (_, prepare) => {
+    const f = duringVisit('MEASUREMENT_PENDING', 'DRAFT');
+    expect((await f.workflow.findJob(3, admin)).canChangePermitResponsibility).toBe(true);
+    prepare(f);
+    await expect(f.change(false)).rejects.toMatchObject({ status: 409 });
     expect(f.db.installationPermit.delete).not.toHaveBeenCalled();
     expect(f.db.eventLog.create).not.toHaveBeenCalled();
   });

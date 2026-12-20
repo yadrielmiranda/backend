@@ -428,6 +428,22 @@ export async function installmentContext(
   return { row, schedule, snapshot };
 }
 
+// Solo después de verificar que no hay orden, cobros de cuotas ni checkout activo.
+// Descartar el cálculo de un intento abandonado conserva el plan contratado.
+export async function discardUnpaidInstallmentCalculation(
+  db: Prisma.TransactionClient, estimateId: number, paymentPlanSnapshot: unknown,
+) {
+  const stored = planSnapshot(paymentPlanSnapshot);
+  if (!stored?.locked) return;
+  const snapshot = { ...stored };
+  delete snapshot.locked;
+  delete snapshot.adjustments;
+  await db.estimate.update({
+    where: { id: estimateId },
+    data: { paymentPlanSnapshot: snapshot as unknown as Prisma.InputJsonValue },
+  });
+}
+
 // Las modificaciones aprobadas son cargos separados; las cuotas originales y sus pagos no se reescriben.
 export async function synchronizeScheduleChanges(
   db: Prisma.TransactionClient,
@@ -482,17 +498,7 @@ export async function synchronizeScheduleChanges(
       'Cancel the open checkout before changing the payment schedule.',
     );
   if (unpaid) {
-    // Un intento cancelado no fija una cotización aún editable. Se recalculan
-    // sus porcentajes antes de confirmar la orden, conservando el mismo plan.
-    delete snapshot.locked;
-    delete snapshot.adjustments;
-    await db.estimate.update({
-      where: { id: estimateId },
-      data: {
-        paymentPlanSnapshot: snapshot as unknown as Prisma.InputJsonValue,
-      },
-    });
-    return;
+    return discardUnpaidInstallmentCalculation(db, estimateId, snapshot);
   }
   // El City Fee conocido después del primer pago no redistribuye las cuotas.
   // Se registra por separado incluso si también cambió otro importe del proyecto.
