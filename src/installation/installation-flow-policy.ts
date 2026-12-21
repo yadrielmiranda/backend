@@ -251,6 +251,16 @@ export function isInstallationCanceled(job: Pick<InstallationJob, "status" | "ca
   return job?.status === InstallationJobStatus.CANCELED || job?.canceledAt != null;
 }
 
+// A later quote edit could overwrite COMPLETED while leaving the date or order intact.
+export function isInstallationCompleted(job: {
+  status: InstallationJobStatus;
+  completedAt?: Date | null;
+  estimate: { order: { status: { name: string } } | null };
+}) {
+  return job.status === InstallationJobStatus.COMPLETED || job.completedAt != null ||
+    job.estimate?.order?.status?.name === 'Installed';
+}
+
 type RemeasurementRevision = Pick<EstimateRevision, 'installationJobId' | 'quoteId' | 'status'>;
 type RemeasurementQuote = Pick<InstallationQuote, 'id' | 'jobId' | 'status'>;
 
@@ -353,6 +363,7 @@ export function canChangePermitResponsibility(job: Pick<InstallationJob,
 // Read the same facts from the detail and again under the estimate lock on cancellation.
 export function installationCancellationState<T extends InstallationPayment>(job: {
   status: InstallationJobStatus;
+  completedAt?: Date | null;
   payments: T[];
   estimate: {
     order: CancellationOrder | null;
@@ -362,7 +373,8 @@ export function installationCancellationState<T extends InstallationPayment>(job
 }) {
   const { status, payments, estimate } = job;
   return {
-    started: status === InstallationJobStatus.IN_PROGRESS || status === InstallationJobStatus.COMPLETED ? status : null,
+    started: isInstallationCompleted(job) ? InstallationJobStatus.COMPLETED :
+      status === InstallationJobStatus.IN_PROGRESS ? status : null,
     activeCheckout: payments.find(p => p.status === PaymentStatus.PENDING && p.stripeSessionId),
     orderWithPlan: Boolean(estimate.paymentPlanSnapshot && estimate.order),
     deposit: payments.find(p => p.type === PaymentType.INSTALLATION_DEPOSIT && p.status === PaymentStatus.PAID),

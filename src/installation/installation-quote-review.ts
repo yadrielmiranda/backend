@@ -4,7 +4,7 @@ import { canonicalJson } from '@/contracts/agreement-content';
 import { calculateEstimateDiscount } from '@/estimates/discounts/estimate-discount';
 import { internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
 import { CANCELED_ESTIMATE } from '@/estimates/estimate-lifecycle-policy';
-import { isInstallationCanceled } from './installation-flow-policy';
+import { isInstallationCanceled, isInstallationCompleted } from './installation-flow-policy';
 import { installationQuoteContent } from './installation-quote-comparison';
 import { buildInstallationRevisionComparison } from './installation-revision-comparison';
 import type { InstallationReviewJob } from './installation-workflow.service';
@@ -23,7 +23,7 @@ export function installationQuoteReviewToken(
 ): string | null {
   const { estimate, permit } = job;
   const quote = job.quotes[0];
-  if (!quote || isInstallationCanceled(job) || estimate.status?.name === CANCELED_ESTIMATE) return null;
+  if (!quote || isInstallationCanceled(job) || isInstallationCompleted(job) || estimate.status?.name === CANCELED_ESTIMATE) return null;
   const canReview = quote.status === 'PENDING_ADMIN_APPROVAL'
     ? user.role?.name === 'admin'
     : quote.status === 'PENDING_CUSTOMER_APPROVAL' && estimate.idUser === user.id;

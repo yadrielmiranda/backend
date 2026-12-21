@@ -176,6 +176,19 @@ it.each(['PAYMENT_PENDING', 'SUBMITTED'] as const)(
 );
 
 describe('Permit processing and repeated saves', () => {
+  it.each([false, true])('retains permit access without reopening completed work (payment plan: %s)', async planned => {
+    const f = fixture('SUBMITTED', planned);
+    f.job.status = 'COMPLETED';
+    f.estimate.order.status.name = 'Installed';
+    const payments = structuredClone(f.estimate.payments);
+    await f.workflow.updatePermit(3, { status: 'APPROVED', cityFee: 300 }, admin);
+    expect(f.permit.cityFee?.toFixed(2)).toBe('300.00');
+    expect(f.job.status).toBe('COMPLETED');
+    expect(f.estimate.order.status.name).toBe('Installed');
+    expect(f.estimate.payments).toEqual(payments);
+    expect(f.db.installationJob.update).not.toHaveBeenCalled();
+  });
+
   it('submits a paid permit without a City Fee and ignores identical retries', async () => {
     const f = fixture();
     await f.workflow.updatePermit(3, { status: 'SUBMITTED' }, admin);

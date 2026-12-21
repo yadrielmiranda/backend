@@ -282,6 +282,20 @@ function fixture() {
 }
 
 describe('Accepting dealer measurements without deposit or site visit', () => {
+  it('does not waive, refresh or edit measurements if the completion date survived a stage change', async () => {
+    const f = fixture();
+    f.job.completedAt = new Date();
+    const closed = { status: 409, response: { code: 'INSTALLATION_CLOSED' } };
+    await expect(f.workflow.acceptDealerMeasurements(f.job.id, admin)).rejects.toMatchObject(closed);
+    f.job.dealerMeasurementsAcceptedAt = new Date(0);
+    f.job.status = 'MATERIAL_PAYMENT_PENDING';
+    Object.assign(f.quote, { status: 'APPROVED', approvalReason: 'DEALER_MEASUREMENTS' });
+    await expect(f.workflow.refreshUnpaidDealerMeasurements(f.estimate.id, f.tx)).rejects.toMatchObject(closed);
+    await expect(f.workflow.installationAllowsMaterialEdit(f.estimate.id, f.tx)).resolves.toBe(false);
+    expect(f.tx.installationMeasurement.upsert).not.toHaveBeenCalled();
+    expect(f.tx.installationJob.update).not.toHaveBeenCalled();
+  });
+
   it.each(['INTERNAL', 'EXTERNAL'])(
     'accepts an %s dealer and goes directly to material payment without approvals',
     async (mode) => {

@@ -99,6 +99,7 @@ import {
   installationCancellationState,
   isDealerPermitManagementLocked,
   isInstallationCanceled,
+  isInstallationCompleted,
   paidInstallationCancellationAccess,
   resolveApprovedPreOrderStage,
   installationSearchTokens,
@@ -155,12 +156,15 @@ const appointmentStages: Record<InstallationAppointmentType, InstallationJobStat
   ],
 };
 
+const installationOrderSelect = { id: true, status: { select: { name: true } } } as const;
+
 const appointmentJobSelect = {
   estimateId: true,
   status: true,
   canceledAt: true,
+  completedAt: true,
   estimate: {
-    select: { idUser: true, number: true, status: { select: { name: true } } },
+    select: { idUser: true, number: true, status: { select: { name: true } }, order: { select: installationOrderSelect } },
   },
 } as const;
 
@@ -175,6 +179,19 @@ function assertInstallationNotCanceled(job: Parameters<typeof isInstallationCanc
   if (isInstallationCanceled(job)) {
     throw new ConflictException('This installation was canceled. Its quote and measurements are read-only.');
   }
+}
+
+function assertInstallationNotCompleted(job: Parameters<typeof isInstallationCompleted>[0]) {
+  if (isInstallationCompleted(job)) {
+    throw new ConflictException({ code: 'INSTALLATION_CLOSED', message: 'This installation is closed.' });
+  }
+}
+
+function installationStageChanged() {
+  return new ConflictException({
+    code: 'INSTALLATION_STAGE_CHANGED',
+    message: 'The installation stage changed. Refresh the installation before trying again.',
+  });
 }
 
 function assertPermitRemovalAllowed(user: AuthUser, permit: Parameters<typeof isDealerPermitManagementLocked>[1]) {
@@ -194,6 +211,7 @@ function assertAppointmentStage(
   if (isInstallationCanceled(job)) {
     throw new ConflictException('This appointment is no longer available because the installation was canceled.');
   }
+  assertInstallationNotCompleted(job);
   if (!appointmentStages[type].includes(job.status)) {
     throw new ConflictException('This appointment is no longer available at the current installation stage.');
   }
@@ -617,7 +635,7 @@ export class InstallationWorkflowService {
     return {
       ...job,
       ...(isPrivileged(user) && appointmentStages.INSTALLATION.includes(job.status) &&
-        !isInstallationCanceled(job) && job.estimate.status?.name !== CANCELED_ESTIMATE
+        !isInstallationCanceled(job) && !isInstallationCompleted(job) && job.estimate.status?.name !== CANCELED_ESTIMATE
         ? { installationPaymentReadiness: installationPaymentReadiness(job, paymentSchedule) } : {}),
       payments: job.payments.map(withReviewedBalance),
       ...(credits ? { legacyPaymentSummary: {
@@ -1670,15 +1688,36 @@ export class InstallationWorkflowService {
     };
   }
 
-  private async requireActiveInstallation(jobId: number, tx: PrismaTransactionClient) {
-    // Releer bajo el bloqueo del estimado, incluso si la pantalla se abrió antes de cancelar.
+  private async requireActiveInstallation(jobId: number, tx: PrismaTransactionClient, checkStage = false) {
+    // Leer de nuevo bajo el mismo bloqueo del estimado que utilizan el cierre y la cancelación.
     const job = await tx.installationJob.findUnique({
       where: { id: jobId },
-      select: { estimateId: true, status: true, canceledAt: true },
+      select: {
+        estimateId: true, status: true, canceledAt: true, completedAt: true,
+        estimate: { select: { order: { select: installationOrderSelect } } },
+        quotes: checkStage && { orderBy: { version: 'desc' }, take: 1, select: { id: true, status: true } },
+      },
     });
     if (!job) throw new NotFoundException('Installation job not found.');
     assertInstallationNotCanceled(job);
+    assertInstallationNotCompleted(job);
     return job;
+  }
+
+  private assertInstallationStage(
+    current: Awaited<ReturnType<InstallationWorkflowService['requireActiveInstallation']>>,
+    expected: InstallationReviewJob,
+  ) {
+    const order = current.estimate.order;
+    const latest = current.quotes[0];
+    // Quitar una línea puede abrir un borrador sin cambiar el estado de la instalación.
+    if (current.status !== expected.status || !order || order.id !== expected.estimate.order?.id ||
+        order.status.name !== expected.estimate.order.status.name || latest?.id !== expected.quotes[0]?.id ||
+        latest?.status !== expected.quotes[0]?.status || latest?.status === InstallationQuoteStatus.DRAFT ||
+        latest?.status === InstallationQuoteStatus.PENDING_ADMIN_APPROVAL ||
+        latest?.status === InstallationQuoteStatus.PENDING_CUSTOMER_APPROVAL) {
+      throw installationStageChanged();
+    }
   }
 
   private async assertQuoteWritable(jobId: number, tx: PrismaTransactionClient) {
@@ -2552,6 +2591,7 @@ export class InstallationWorkflowService {
         'Dealer measurements can only be accepted while the installation deposit is pending.',
       );
     }
+    assertInstallationNotCompleted(job);
     // Las solicitudes preliminares anteriores a la migración deben verificar su obra antes de continuar.
     if (job.installationAddressConfirmedAt === null) {
       throw new BadRequestException('Edit the installation request and confirm its address before continuing.');
@@ -2699,6 +2739,7 @@ export class InstallationWorkflowService {
     user: AuthUser,
   ) {
     const currentJob = await this.findJob(jobId, user);
+    assertInstallationNotCompleted(currentJob);
     if (isInstallationRequestLocked(currentJob.estimate.payments ?? []) || currentJob.estimate.order) {
       throw new BadRequestException('Installation details can only be changed before payment starts.');
     }
@@ -2736,7 +2777,7 @@ export class InstallationWorkflowService {
           estimate: {
             include: {
               status: true,
-              order: true,
+              order: { select: installationOrderSelect },
               payments: { select: estimatePaymentLockSelect },
               user: { include: { role: true } },
             },
@@ -2768,6 +2809,7 @@ export class InstallationWorkflowService {
       }
       await this.assertAccess(job, user);
       assertInstallationNotCanceled(job);
+      assertInstallationNotCompleted(job);
       const editableWaiver = canEditUnpaidWaivedInstallation(job);
       if (
         (!editableWaiver && job.status !== InstallationJobStatus.DEPOSIT_PAYMENT_PENDING) ||
@@ -2945,7 +2987,8 @@ export class InstallationWorkflowService {
             quotes: { orderBy: { version: 'desc' }, take: 1 },
           },
         });
-        if (!current || current.status !== job.status || current.payments.some(
+        if (current) assertInstallationNotCompleted(current);
+        if (!current || current.status !== job.status || current.status === InstallationJobStatus.IN_PROGRESS || current.payments.some(
           (payment) =>
             (payment.status === PaymentStatus.PENDING && Boolean(payment.stripeSessionId)) ||
             (payment.type === PaymentType.INSTALLATION_DEPOSIT || payment.type === PaymentType.INSTALLATION) &&
@@ -3017,7 +3060,7 @@ export class InstallationWorkflowService {
       const current = await tx.installationJob.findUnique({
         where: { id: jobId },
         select: {
-          status: true, canceledAt: true, estimateId: true,
+          status: true, canceledAt: true, completedAt: true, estimateId: true,
           payments: { select: { type: true, status: true, receipts: { select: { stripeChargeId: true } } } },
           estimate: { select: {
             idUser: true, order: { select: cancellationOrderSelect }, paymentPlanSnapshot: true,
@@ -3028,9 +3071,10 @@ export class InstallationWorkflowService {
           } },
         },
       });
+      if (current) assertInstallationNotCompleted(current);
       const state = current && installationCancellationState(current);
       if (!current || current.estimateId !== job.estimateId || current.status !== job.status || isInstallationCanceled(current) ||
-          !state?.deposit || state.orderWithPlan || state.installationPaid) {
+          !state?.deposit || state.started || state.orderWithPlan || state.installationPaid) {
         throw new BadRequestException('Installation or its payments changed. Reload the estimate before canceling installation.');
       }
       if (current.estimate.order?.id !== job.estimate.order?.id) throw deliveryCancellationChanged();
@@ -3212,9 +3256,8 @@ export class InstallationWorkflowService {
     if (!job) throw new NotFoundException('Installation job not found.');
     await this.assertAccess(job, user);
     assertInstallationNotCanceled(job);
+    assertInstallationNotCompleted(job);
     if (job.estimate.order) throw new ConflictException('Use Revise order after an order has been created.');
-    if (job.status === InstallationJobStatus.COMPLETED)
-      throw new ConflictException('This installation is closed.');
     const quote = job.quotes[0];
     if (!quote || (quoteId != null && quote.id !== quoteId))
       throw new ConflictException('The installation revision changed. Refresh it before saving.');
@@ -3668,14 +3711,13 @@ export class InstallationWorkflowService {
       const job = await tx.installationJob.findUnique({
         where: { id: jobId },
         select: {
-          estimateId: true,
-          estimate: {
-            select: { idUser: true, order: { select: { id: true } } },
-          },
+          estimateId: true, status: true, completedAt: true,
+          estimate: { select: { idUser: true, order: { select: installationOrderSelect } } },
         },
       });
       if (!job) throw new NotFoundException('Installation job not found.');
       await this.assertAccess(job, user);
+      assertInstallationNotCompleted(job);
       if (job.estimate.order) {
         throw new BadRequestException(
           'Estimate material cannot be revised after the Order is created.',
@@ -3746,6 +3788,7 @@ export class InstallationWorkflowService {
         'Only company staff can propose material changes.',
       );
     }
+    assertInstallationNotCompleted(job);
     if (job.estimate.order) {
       throw new BadRequestException(
         'Estimate material cannot be revised after the Order is created.',
@@ -5020,7 +5063,7 @@ export class InstallationWorkflowService {
       // Recheck under the same estimate lock used by cancelInstallation.
       const current = await tx.installationJob.findUnique({
         where: { id: jobId },
-        select: { estimateId: true, status: true, canceledAt: true },
+        select: { estimateId: true, status: true, canceledAt: true, completedAt: true },
       });
       if (!current) throw new NotFoundException('Installation job not found.');
       if (isInstallationCanceled(current)) {
@@ -5035,7 +5078,7 @@ export class InstallationWorkflowService {
           'This installation did not request a permit.',
         );
       const estimate = await tx.estimate.findFirst({
-        where: { installationJob: { id: jobId } }, include: { order: { select: { id: true } } },
+        where: { installationJob: { id: jobId } }, include: { order: { select: installationOrderSelect } },
       });
       const usesPaymentPlan = Boolean(estimate?.paymentPlanSnapshot);
       const materialPayment = await tx.payment.findFirst({
@@ -5162,8 +5205,8 @@ export class InstallationWorkflowService {
         where: { jobId, status: InstallationQuoteStatus.APPROVED },
         orderBy: { version: 'desc' },
       });
-      // Con cuotas, el permiso avanza de forma independiente de la orden.
-      if (!usesPaymentPlan) {
+      // El permiso no debe reabrir una instalación terminada, tampoco en órdenes antiguas.
+      if (!usesPaymentPlan && !isInstallationCompleted({ ...current, estimate })) {
         const nextJobStatus = updated.status === InstallationPermitStatus.APPROVED &&
           updated.cityFee != null && quote
             ? InstallationJobStatus.MATERIAL_PAYMENT_PENDING
@@ -5236,8 +5279,8 @@ export class InstallationWorkflowService {
           estimate: {
             select: {
               ...appointmentJobSelect.estimate.select,
-              order: installation && {
-                select: { deliveries: { select: { type: true, status: true, payment: true } } },
+              order: {
+                select: { ...installationOrderSelect, deliveries: installation && { select: { type: true, status: true, payment: true } } },
               },
             },
           },
@@ -5440,6 +5483,7 @@ export class InstallationWorkflowService {
       );
     }
     const job = await this.findJob(jobId, user);
+    assertInstallationNotCompleted(job);
     if (job.status !== InstallationJobStatus.SCHEDULED) {
       throw new BadRequestException(
         'Installation requires an accepted schedule before it can start.',
@@ -5484,11 +5528,12 @@ export class InstallationWorkflowService {
     }
 
     await this.withAgreementJobTransaction(jobId, async (tx) => {
-      await this.requireActiveInstallation(jobId, tx);
+      const current = await this.requireActiveInstallation(jobId, tx, true);
       const currentPermit = await tx.installationPermit.findUnique({ where: { jobId } });
       if (currentPermit && currentPermit.status !== InstallationPermitStatus.APPROVED) {
         throw new BadRequestException('The company-managed permit must be approved before installation can start.');
       }
+      this.assertInstallationStage(current, job);
       await assertScheduleMilestone(tx, job.estimateId, 'INSTALL');
       const inProgress = await tx.orderStatus.findUnique({
         where: { name: 'Installation in progress' },
@@ -5548,16 +5593,19 @@ export class InstallationWorkflowService {
       );
     }
     const job = await this.findJob(jobId, user);
+    assertInstallationNotCompleted(job);
     if (
       job.status !== InstallationJobStatus.IN_PROGRESS ||
       job.estimate.order?.status.name !== 'Installation in progress'
     ) {
+      if (job.estimate.order?.status.name === 'Installation in progress') throw installationStageChanged();
       throw new BadRequestException(
         'Only an installation in progress can be marked Installed.',
       );
     }
     await this.withAgreementJobTransaction(jobId, async (tx) => {
-      await this.requireActiveInstallation(jobId, tx);
+      const current = await this.requireActiveInstallation(jobId, tx, true);
+      this.assertInstallationStage(current, job);
       const installed = await tx.orderStatus.findUnique({
         where: { name: 'Installed' },
       });
@@ -5616,6 +5664,7 @@ export class InstallationWorkflowService {
       include: jobInclude,
     });
     if (!job?.dealerMeasurementsAcceptedAt || isInstallationCanceled(job)) return;
+    assertInstallationNotCompleted(job);
     if (!canEditUnpaidWaivedInstallation(job)) {
       throw new BadRequestException('This installation is locked for estimate changes.');
     }
@@ -5685,9 +5734,13 @@ export class InstallationWorkflowService {
   ) {
     const job = await tx.installationJob.findUnique({
       where: { estimateId },
-      include: { measurements: true, quotes: { orderBy: { version: 'desc' }, take: 1, include: { lines: true, coverageSnapshot: true } } },
+      include: {
+        estimate: { select: { order: { select: installationOrderSelect } } },
+        measurements: true, quotes: { orderBy: { version: 'desc' }, take: 1, include: { lines: true, coverageSnapshot: true } },
+      },
     });
     if (!job || isInstallationCanceled(job)) return null;
+    assertInstallationNotCompleted(job);
     const changedMeasurementIds: number[] = [];
     const removedMeasurementIds: number[] = [];
     const measurementKeys = new Map<number, string>();
@@ -6210,9 +6263,10 @@ export class InstallationWorkflowService {
       where: { estimateId },
       select: {
         status: true,
+        completedAt: true,
         dealerMeasurementsAcceptedAt: true,
         estimate: { select: {
-          status: { select: { name: true } }, order: { select: { id: true } },
+          status: { select: { name: true } }, order: { select: installationOrderSelect },
           payments: { select: estimatePaymentLockSelect },
         } },
         quotes: { orderBy: { version: 'desc' }, take: 1,
@@ -6223,7 +6277,9 @@ export class InstallationWorkflowService {
         },
       },
     });
-    if (!job || canEditUnpaidWaivedInstallation(job)) return true;
+    if (!job) return true;
+    if (isInstallationCompleted(job)) return false;
+    if (canEditUnpaidWaivedInstallation(job)) return true;
     const depositCheckoutStarted = job.payments.some(
       (payment) =>
         payment.status === PaymentStatus.PAID ||

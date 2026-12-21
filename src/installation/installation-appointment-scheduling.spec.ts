@@ -261,6 +261,8 @@ describe.each(stages)('$type appointment scheduling', (stage) => {
       change: { status: InstallationJobStatus.CANCELED },
     },
     { reason: 'cancellation timestamp', change: { canceledAt: new Date() } },
+    { reason: 'completion timestamp', change: { completedAt: new Date() } },
+    { reason: 'installed order', change: { estimate: { ...job.estimate, order: { status: { name: 'Installed' } } } } },
     { reason: 'advanced stage', change: { status: advanced } },
     {
       reason: 'canceled estimate',

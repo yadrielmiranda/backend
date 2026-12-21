@@ -24,7 +24,7 @@ const newPiece = (overrides: Partial<CreatePieceDto> = {}): CreatePieceDto => ({
 
 // Persistencia y catálogo simulados; se ejecutan los métodos reales de revisión,
 // medición, agrupación, totales y creación de líneas automáticas.
-function fixture() {
+function fixture({ useAgreementTransaction = false } = {}) {
   let nextId = 100;
   const calls: any[] = [];
   const state: any = {
@@ -217,7 +217,7 @@ function fixture() {
     await db.installationQuote.update({ where: { id }, data: { total: total.toFixed(2) } });
   };
   engine.rebuildManualLines = async () => {};
-  engine.withAgreementJobTransaction = async (_id: number, work: any) => db.$transaction(work);
+  if (!useAgreementTransaction) engine.withAgreementJobTransaction = async (_id: number, work: any) => db.$transaction(work);
   Object.assign(state.estimate, calculator.calculateEstimateTotalsFromPersistedPieces(state.pieces, d('.07') as never, d('.07') as never));
   const controller = new InstallationWorkflowController(workflow);
   return { state, db, workflow, engine, calls, calculator, job, estimate, notifications, controller };
@@ -794,6 +794,49 @@ describe('Remeasurement after installation cancellation', () => {
       await f.workflow.cancelInstallation(40, {}, admin);
       await expectReadOnly(f, () => edit(f));
     });
+  }
+});
+
+describe('Manual measurements after installation completion', () => {
+  const req = { user: admin } as never;
+  const edits = {
+    add: (f: Fixture) => f.controller.addMeasurement(40, { label: 'New opening', widthIn: 36 }, req),
+    resize: (f: Fixture) => f.controller.updateMeasurement(40, 21, { widthIn: 36 }, req),
+    relabel: (f: Fixture) => f.controller.updateMeasurement(40, 21, { label: 'New label' }, req),
+  };
+
+  for (const [action, edit] of Object.entries(edits)) {
+    it.each(['COMPLETED', 'completedAt', 'Installed'])(
+      `cannot ${action} after %s, even from a previously open page`, async marker => {
+        const f = fixture({ useAgreementTransaction: true });
+        f.state.estimate.status.name = 'Ordered';
+        f.state.estimate.order = { id: 9, status: { name: 'Installation in progress' }, deliveries: [] };
+        f.state.job.status = 'IN_PROGRESS';
+        Object.assign(f.state.quotes[0], { status: 'APPROVED', approvedAt: new Date(0) });
+        f.state.appointments[0].status = 'COMPLETED';
+        f.state.measurements[0].status = 'COMPLETED';
+        f.state.measurements.push({ ...f.state.measurements[0], id: 21, pieceId: null, isManual: true });
+        const stale = copy(await f.controller.findOne(40, req));
+        jest.spyOn(f.engine, 'findJob').mockResolvedValueOnce(stale);
+        f.state.job.status = marker === 'COMPLETED' ? 'COMPLETED' : 'QUOTE_DRAFT';
+        if (marker === 'completedAt') f.state.job.completedAt = new Date();
+        if (marker === 'Installed') f.state.estimate.order.status.name = 'Installed';
+        const before = copy(f.state);
+        const lock = jest.spyOn(f.db, '$queryRaw');
+        const create = jest.spyOn(f.db.installationMeasurement, 'create');
+        const update = jest.spyOn(f.db.installationMeasurement, 'update');
+        const draft = jest.spyOn(f.db.installationQuote, 'create');
+        const notice = jest.spyOn(f.notifications, 'createAndSendToRoles');
+
+        await expect(edit(f)).rejects.toMatchObject({ status: 409, response: { code: 'INSTALLATION_CLOSED' } });
+        expect(lock).toHaveBeenCalledWith(expect.arrayContaining([expect.stringContaining('FOR UPDATE')]), 35);
+        expect(create).not.toHaveBeenCalled();
+        expect(update).not.toHaveBeenCalled();
+        expect(draft).not.toHaveBeenCalled();
+        expect(notice).not.toHaveBeenCalled();
+        expect(copy(f.state)).toEqual(before);
+      },
+    );
   }
 });
 

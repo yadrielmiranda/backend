@@ -210,6 +210,19 @@ describe('Preliminary installation request management', () => {
     expect(f.tx.installationJob.delete).not.toHaveBeenCalled();
   });
 
+  it('does not delete an unpaid request if the locked record has a completion date', async () => {
+    const f = fixture();
+    f.tx.$queryRaw.mockImplementationOnce(async () => {
+      f.job.completedAt = new Date();
+      return [{ id: f.estimate.id }];
+    });
+    await expect(f.workflow.cancelInstallation(f.job.id, {}, admin))
+      .rejects.toMatchObject({ status: 409, response: { code: 'INSTALLATION_CLOSED' } });
+    expect(f.tx.installationJob.delete).not.toHaveBeenCalled();
+    expect(f.tx.estimateFulfillment.delete).not.toHaveBeenCalled();
+    expect(f.logs.log).not.toHaveBeenCalled();
+  });
+
   it.each(['closed', 'ordered'])('blocks admin editing of a %s estimate', async (state) => {
     const f = fixture();
     if (state === 'closed') f.estimate.status.name = 'Closed';
@@ -270,6 +283,25 @@ describe('Admin cancellation after the installation deposit is paid', () => {
     });
   });
 
+  it.each([
+    ['IN_PROGRESS', 'Installation in progress'],
+    ['COMPLETED', 'Installed'],
+  ])('preserves the original cancellation error before locking a %s job with a payment plan', async (status, stage) => {
+    const f = paidFixture();
+    f.job.status = status;
+    if (status === 'COMPLETED') f.job.completedAt = new Date();
+    f.quote.status = 'APPROVED';
+    f.estimate.status.name = 'Ordered';
+    f.estimate.order = { id: 10, status: { name: stage }, deliveries: [] };
+    await expect(f.workflow.findJob(f.job.id, admin)).resolves.toMatchObject({
+      canCancelPaidInstallation: false, paidInstallationCancellationBlock: status,
+    });
+    await expect(f.workflow.cancelInstallation(f.job.id, {}, admin)).rejects.toMatchObject({
+      status: 400, message: 'An installation in progress or completed cannot be canceled.',
+    });
+    expect(f.prisma.$transaction).not.toHaveBeenCalled();
+  });
+
   describe('delivery with installation on an existing order', () => {
     const confirmation = { deliveryId: 8, amount: '120.00', updatedAt: '2026-12-10T18:00:00.000Z' };
     const confirmed = { reason: 'Materials only', installationDeliveryCancellation: confirmation };
@@ -323,6 +355,36 @@ describe('Admin cancellation after the installation deposit is paid', () => {
       expect(f.logs.log).not.toHaveBeenCalled();
       expect(f.notifications.createAndSend).not.toHaveBeenCalled();
     }
+
+    it.each(['completedAt', 'Installed'])('blocks a legacy draft with only %s as proof of completion', async marker => {
+      const f = legacy('Delivered');
+      f.order.deliveries = [];
+      f.job.status = 'QUOTE_DRAFT';
+      f.quote.status = 'DRAFT';
+      f.quote.total = dec(250);
+      const payments = f.estimate.payments.map(payment => ({ ...payment }));
+      f.tx.installationJob.findUnique.mockImplementation(async () => ({
+        ...f.job, estimate: { ...f.estimate, order: { ...f.order, status: { ...f.order.status } } },
+      }));
+      await expect(f.controller.findOne(f.job.id, req)).resolves.toMatchObject(available);
+
+      // The original deposit covers installation. There is no separate balance payment to block cancellation.
+      f.tx.$queryRaw.mockImplementationOnce(async () => {
+        if (marker === 'completedAt') f.job.completedAt = new Date();
+        else f.order.status.name = 'Installed';
+        return [{ id: f.estimate.id }];
+      });
+      await expect(f.cancel({})).rejects.toMatchObject({ status: 409, response: { code: 'INSTALLATION_CLOSED' } });
+      const blocked = { canCancelPaidInstallation: false, paidInstallationCancellationBlock: 'COMPLETED' };
+      await expect(f.controller.findOne(f.job.id, req)).resolves.toMatchObject(blocked);
+      await expect(f.controller.findByEstimate(f.estimate.id, req)).resolves.toMatchObject(blocked);
+      expect(f.tx.$queryRaw.mock.calls[0][0].join('')).toMatch(/FROM Estimate .*FOR UPDATE/);
+      f.prisma.$transaction.mockClear();
+      await expect(f.cancel({})).rejects.toBeInstanceOf(HttpException);
+      expect(f.prisma.$transaction).not.toHaveBeenCalled();
+      expect(f.estimate.payments).toEqual(payments);
+      expectNoCancellation(f);
+    });
 
     it('accepts the displayed confirmation through the API and rejects malformed references', async () => {
       const pipe = new ValidationPipe({

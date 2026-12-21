@@ -264,3 +264,155 @@ describe('Installation scheduling follows the payment plan', () => {
     expect(f.notifications.createAndSend).not.toHaveBeenCalled();
   });
 });
+
+describe('Installation changes while another request closes the job', () => {
+  const staff = { user: admin } as never;
+  const owner = { user: { id: 7, role: { name: 'client' } } } as never;
+  const closed = { status: 409, response: { code: 'INSTALLATION_CLOSED' } };
+  const stageChanged = { status: 409, response: { code: 'INSTALLATION_STAGE_CHANGED' } };
+
+  function activeJob(status = 'IN_PROGRESS') {
+    const f = fixture();
+    const { job, estimate, tx } = f;
+    job.status = status;
+    job.appointments.push({ id: 31, jobId: job.id, type: 'INSTALLATION', status: 'ACCEPTED' });
+    if (status !== 'SCHEDULED') estimate.order.status.name = 'Installation in progress';
+    // A prior read must not see another transaction's changes through shared references.
+    tx.installationJob.findUnique.mockImplementation(async () => structuredClone(job));
+    tx.orderStatus.findUnique.mockImplementation(async ({ where }) => ({
+      id: where.name === 'Installed' ? 7 : 6, name: where.name,
+    }));
+    tx.order.update.mockImplementation(async ({ data }) => Object.assign(estimate.order, data, {
+      status: { name: data.statusId === 7 ? 'Installed' : 'Installation in progress' },
+    }));
+    tx.eventLog.findMany = jest.fn(async () => []);
+    tx.eventLog.createMany = jest.fn();
+    const onLock = (change: () => void) => tx.$queryRaw.mockImplementationOnce(async () => {
+      change();
+      return [{ id: estimate.id, paymentPlanSnapshot: estimate.paymentPlanSnapshot }];
+    });
+    return { ...f, controller: new InstallationWorkflowController(f.workflow), onLock };
+  }
+
+  function expectNoChanges({ tx, notifications }: ReturnType<typeof activeJob>) {
+    expect(tx.installationJob.update).not.toHaveBeenCalled();
+    expect(tx.installationAppointment.updateMany).not.toHaveBeenCalled();
+    expect(tx.order.update).not.toHaveBeenCalled();
+    expect(tx.eventLog.create).not.toHaveBeenCalled();
+    expect(notifications.createAndSend).not.toHaveBeenCalled();
+    expect(notifications.createAndSendToRoles).not.toHaveBeenCalled();
+  }
+
+  it.each([
+    ['addLine', 'IN_PROGRESS', 'APPROVED'],
+    ['removeLine', 'QUOTE_DRAFT', 'DRAFT'],
+    ['rebuild', 'QUOTE_DRAFT', 'DRAFT'],
+    ['submit', 'QUOTE_DRAFT', 'DRAFT'],
+    ['adminDecision', 'ADMIN_APPROVAL_PENDING', 'PENDING_ADMIN_APPROVAL'],
+    ['customerDecision', 'CUSTOMER_APPROVAL_PENDING', 'PENDING_CUSTOMER_APPROVAL'],
+  ] as const)('blocks %s from an open screen if the installation closed first', async (action, stage, quoteStatus) => {
+    const f = activeJob(stage);
+    const { controller, job, estimate } = f;
+    const actor = action === 'customerDecision' ? owner : staff;
+    const quote = job.quotes[0];
+    quote.status = quoteStatus;
+    quote.lines.push({ id: 15, origin: 'FIELD_ADDED', serviceId: 2, adjustedAmount: '450.00' });
+    const { quoteReviewToken } = await controller.findOne(job.id, actor);
+    const before = structuredClone({ quote, payments: estimate.payments, plan: estimate.paymentPlanSnapshot });
+    f.onLock(() => {
+      job.status = 'COMPLETED';
+      job.completedAt = new Date(0);
+      estimate.order.status.name = 'Installed';
+    });
+    const run = () => {
+      switch (action) {
+        case 'addLine': return controller.addLine(job.id, { serviceId: 3, origin: 'FIELD_ADDED' }, actor);
+        case 'removeLine': return controller.removeLine(job.id, 15, actor);
+        case 'rebuild': return controller.rebuild(job.id, actor);
+        case 'submit': return controller.submit(job.id, {}, actor);
+        default:
+          expect(quoteReviewToken).toBeTruthy();
+          return controller[action](job.id, { decision: 'APPROVED', reviewToken: quoteReviewToken! }, actor);
+      }
+    };
+    await expect(run()).rejects.toMatchObject(closed);
+    const detail = await controller.findOne(job.id, actor);
+    expect(detail.quoteReviewToken).toBeNull();
+    expect(detail.quotes[0].id).toBe(before.quote.id);
+    expect(job).toMatchObject({ status: 'COMPLETED', completedAt: new Date(0), quotes: [before.quote] });
+    expect(estimate.order.status.name).toBe('Installed');
+    expect(estimate.payments).toEqual(before.payments);
+    expect(estimate.paymentPlanSnapshot).toEqual(before.plan);
+    expectNoChanges(f);
+  });
+
+  for (const action of ['start', 'complete'] as const) {
+    it.each(['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'])(
+      `blocks ${action} when a %s quote was already open`, async status => {
+        const f = activeJob(action === 'start' ? 'SCHEDULED' : 'IN_PROGRESS');
+        f.job.quotes.unshift({ id: 2, version: 2, status, total: '350.00', lines: [] });
+        await expect(f.controller[action](f.job.id, staff)).rejects.toMatchObject(stageChanged);
+        expectNoChanges(f);
+      },
+    );
+
+    it('stops ' + action + ' when the order stage changes while waiting for the lock', async () => {
+      const f = activeJob(action === 'start' ? 'SCHEDULED' : 'IN_PROGRESS');
+      f.onLock(() => { f.estimate.order.status.name = 'In production'; });
+      await expect(f.controller[action](f.job.id, staff)).rejects.toMatchObject(stageChanged);
+      expectNoChanges(f);
+    });
+
+    it.each(['COMPLETED', 'completedAt', 'Installed'])(`blocks a stale ${action} on %s alone`, async marker => {
+      const f = activeJob(action === 'start' ? 'SCHEDULED' : 'IN_PROGRESS');
+      f.onLock(() => {
+        if (marker === 'COMPLETED') f.job.status = 'COMPLETED';
+        if (marker === 'completedAt') f.job.completedAt = new Date(0);
+        if (marker === 'Installed') f.estimate.order.status.name = 'Installed';
+      });
+      await expect(f.controller[action](f.job.id, staff)).rejects.toMatchObject(closed);
+      expectNoChanges(f);
+    });
+
+    it.each(['DRAFT', 'APPROVED'])(`blocks ${action} if a newer %s quote arrives without a job status change`, async status => {
+      const f = activeJob(action === 'start' ? 'SCHEDULED' : 'IN_PROGRESS');
+      f.onLock(() => {
+        if (status === 'APPROVED') f.job.quotes[0].status = 'SUPERSEDED';
+        f.job.quotes.unshift({ id: 2, version: 2, status, total: '350.00', lines: [] });
+      });
+      await expect(f.controller[action](f.job.id, staff)).rejects.toMatchObject(stageChanged);
+      expect(f.job.quotes[0]).toMatchObject({ id: 2, status });
+      expectNoChanges(f);
+    });
+  }
+
+  it('does not complete a job that returned to quote editing before the lock', async () => {
+    const f = activeJob();
+    f.onLock(() => {
+      f.job.status = 'QUOTE_DRAFT';
+      f.job.quotes.unshift({ id: 2, version: 2, status: 'DRAFT', total: '550.00', lines: [] });
+    });
+    await expect(f.controller.complete(f.job.id, staff)).rejects.toMatchObject(stageChanged);
+    expect(f.job.status).toBe('QUOTE_DRAFT');
+    expect(f.estimate.order.status.name).toBe('Installation in progress');
+    expectNoChanges(f);
+  });
+
+  it('starts and completes once when two completion requests read the same in-progress job', async () => {
+    const { tx, controller, estimate, job, notifications } = activeJob('SCHEDULED');
+    const payments = structuredClone(estimate.payments);
+    await expect(controller.start(job.id, staff)).resolves.toMatchObject({ status: 'IN_PROGRESS' });
+    tx.$transaction.mockImplementationOnce(async work => {
+      await expect(controller.complete(job.id, staff)).resolves.toMatchObject({ status: 'COMPLETED' });
+      return work(tx);
+    });
+    await expect(controller.complete(job.id, staff)).rejects.toMatchObject(closed);
+    expect(job).toMatchObject({ status: 'COMPLETED', completedAt: expect.any(Date), appointments: [{ status: 'COMPLETED' }] });
+    expect(estimate.order.status.name).toBe('Installed');
+    expect(estimate.payments).toEqual(payments);
+    expect(tx.order.update).toHaveBeenCalledTimes(2);
+    expect(tx.installationAppointment.updateMany).toHaveBeenCalledTimes(1);
+    expect(tx.eventLog.create.mock.calls.map(([{ data }]) => data.action)).toEqual(['START', 'COMPLETE']);
+    expect(notifications.createAndSend).toHaveBeenCalledTimes(2);
+  });
+});
