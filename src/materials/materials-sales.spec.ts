@@ -35,7 +35,7 @@ function fixture() {
       findUniqueOrThrow: jest.fn(async ({ where }) => payments.find(p => p.id === where.id)),
       findFirst: jest.fn(async () => null),
       findMany: jest.fn(async ({ where }) => payments.filter(p => p.saleId === where.saleId && p.status === where.status)),
-      create: jest.fn(async ({ data }) => { const p = { id: payments.length + 11, createdAt: new Date(), status: 'PENDING', refundedAmount: D(0), currency: 'usd', stripeSessionId: null, ...data }; payments.push(p); return p; }),
+      create: jest.fn(async ({ data }) => { const p = { id: payments.length + 11, createdAt: new Date(), status: 'PENDING', refundedAmount: D(0), refundReviews: [], currency: 'usd', stripeSessionId: null, ...data }; payments.push(p); return p; }),
       update: jest.fn(async ({ where, data }) => Object.assign(payments.find(p => p.id === where.id), data)),
       updateMany: jest.fn(async ({ where, data }) => { const p = payments.find(p => p.id === where.id && p.status === where.status && !p.stripeSessionId); if (p) Object.assign(p, data); return { count: p ? 1 : 0 }; }),
     },
@@ -67,7 +67,7 @@ function fixture() {
   const service = new MaterialsSalesService(db, { get: () => 'https://shop.example.test' } as any, inventory, notifications, saleEmails);
   (service as any).stripeClient = stripe;
   const pending = () => {
-    const p = { id: 11, saleId: 1, requestKey, requestHash: 'hash', status: 'PENDING', source: 'STRIPE', amount: D(100), refundedAmount: D(0), currency: 'usd', paymentMethod: 'CARD', stripeSessionId: 'cs_test', stripePaymentIntentId: null, createdAt: new Date(), expiresAt: new Date(Date.now() + 3600000) };
+    const p = { id: 11, saleId: 1, requestKey, requestHash: 'hash', status: 'PENDING', source: 'STRIPE', amount: D(100), refundedAmount: D(0), refundReviews: [], currency: 'usd', paymentMethod: 'CARD', stripeSessionId: 'cs_test', stripePaymentIntentId: null, createdAt: new Date(), expiresAt: new Date(Date.now() + 3600000) };
     payments.push(p); return p;
   };
   const session = (extra = {}) => ({ id: 'cs_test', mode: 'payment', metadata: { materialSaleId: '1', materialPaymentId: '11' }, amount_total: 10000, currency: 'usd', status: 'complete', payment_status: 'paid', payment_intent: 'pi_test', ...extra });
@@ -540,6 +540,260 @@ describe('Material sale payment actions', () => {
   });
 });
 
+describe('Material refunds after physical delivery', () => {
+  const operator = { id: 10, role: { name: 'operator' as const } };
+  const received = { requestKey: 'cb887a17-9b76-454c-a98c-8a7e03efedca', amount: 25, paymentMethod: 'CASH', fundsVerified: true } as const;
+  const reduce = { decision: 'REDUCE_PRICE', note: 'Agreed price adjustment', expectedAmount: '25.00' } as const;
+  const keep = { decision: 'KEEP_PRICE', note: 'Customer will pay in cash', expectedAmount: '25.00' } as const;
+  const refund = (id: string, amount: number, status = 'succeeded') => ({
+    object: 'refund', id, charge: 'ch_test', amount, currency: 'usd', status, created: 1700000100,
+  });
+
+  function delivered() {
+    const f = customerOrderFixture();
+    const payment = Object.assign(f.pending(), {
+      status: 'PAID', paidAt: new Date(1699999900000), stripePaymentIntentId: 'pi_test', stripeChargeId: 'ch_test',
+    });
+    Object.assign(f.sale, { status: 'DELIVERED', deliveredAt: new Date(1700000000000), paidAmount: D(100), expiresAt: null });
+    f.operations.set('material-sale-paid:1', { result: { saleId: 1 } });
+    const reviews: any[] = payment.refundReviews;
+    f.db.materialRefundReview = {
+      create: jest.fn(async ({ data }) => {
+        if (data.paymentId !== payment.id || reviews.some(r => r.stripeRefundId === data.stripeRefundId)) throw new Error('Invalid or duplicate refund');
+        const row = { id: reviews.length + 1, decision: null, reductionAmount: D(0), reviewedAt: null, reviewedById: null, note: null, ...data };
+        reviews.push(row);
+        return row;
+      }),
+      update: jest.fn(async ({ where, data }) => Object.assign(reviews.find(r => r.id === where.id), data)),
+    };
+    f.db.materialPayment.findFirst.mockResolvedValue(payment);
+    f.stripe.charges.retrieve.mockResolvedValue({ id: 'ch_test', payment_intent: 'pi_test', currency: 'usd', amount: 10000 });
+    const snapshot = (...data: ReturnType<typeof refund>[]) => f.stripe.refunds.list.mockResolvedValue({ data, has_more: false });
+    const webhook = () => f.service.handleVerifiedStripeEvent({ type: 'charge.refunded', data: { object: { object: 'charge', id: 'ch_test' } } } as any);
+    return { ...f, payment, reviews, snapshot, webhook };
+  }
+
+  it('holds a partial refund once, keeps review details private and blocks every collection path', async () => {
+    const f = delivered();
+    f.snapshot(refund('re_partial', 2500), refund('re_pending', 1000, 'pending'), refund('re_failed', 500, 'failed'));
+    await f.webhook();
+    await f.service.handleVerifiedStripeEvent({ type: 'refund.updated', data: { object: refund('re_partial', 2500) } } as any);
+    await f.webhook();
+    const sale = await f.service.get(1, admin);
+    expect(sale).toMatchObject({
+      status: 'DELIVERED', total: '100.00', paidAmount: '75.00', balance: '0.00', paymentStatus: 'REVIEW',
+      canRecordPayment: false, canPayByCard: false, canDeliver: false, canCancelSale: false,
+      refundSummary: { grossPaidAmount: '100.00', refundedAmount: '25.00', pendingAmount: '25.00', reviewPending: true, canCollect: false },
+      refundReviews: [expect.objectContaining({ amount: '25.00', receiptCode: 'MR-11', canReview: true, canReduce: true })],
+    });
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles.mock.calls[0][0]).toEqual(['admin']);
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+    for (const view of [await f.service.get(1, operator), await f.service.getCustomerOrder(1, customer), await f.service.getPublic(f.sale.publicToken)]) {
+      expect(view).toMatchObject({ paymentStatus: 'REVIEW', balance: '0.00', canPayByCard: false });
+      expect(view).not.toHaveProperty('refundReviews');
+      expect(view).not.toHaveProperty('refundSyncRequired');
+      expect(JSON.stringify(view)).not.toContain('re_partial');
+    }
+    await expect(f.service.getCustomerOrder(1, { ...customer, id: 8 })).rejects.toThrow();
+    await expect(f.service.recordPayment(1, received, admin)).rejects.toThrow();
+    await expect(f.service.checkoutForAdmin(1, operator)).rejects.toThrow();
+    await expect(f.service.checkoutForPublic(f.sale.publicToken)).rejects.toThrow();
+    await expect(f.service.reviewRefund(1, f.reviews[0].id, reduce, operator)).rejects.toThrow();
+    await expect(f.service.reviewRefund(1, f.reviews[0].id, reduce, customer)).rejects.toThrow();
+    await expect(f.service.reviewRefund(1, 999, reduce, admin)).rejects.toThrow();
+    expect(f.db.materialRefundReview.update).not.toHaveBeenCalled();
+    expect(f.db.materialPayment.create).not.toHaveBeenCalled();
+    expect(f.stripe.checkout.sessions.create).not.toHaveBeenCalled();
+    expect(f.inventory.deliverSale).not.toHaveBeenCalled();
+  });
+
+  it('reduces the full price once without canceling the delivery or exposing the review note', async () => {
+    const f = delivered();
+    f.snapshot(refund('re_full', 10000));
+    await f.webhook();
+    expect(await f.service.get(1, admin)).toMatchObject({ paidAmount: '0.00', balance: '0.00', paymentStatus: 'REVIEW' });
+    const full = { ...reduce, expectedAmount: '100.00' };
+    await f.service.reviewRefund(1, f.reviews[0].id, full, admin);
+    await f.service.reviewRefund(1, f.reviews[0].id, full, admin);
+    expect(f.db.materialRefundReview.update).toHaveBeenCalledTimes(1);
+    await f.webhook();
+    const sale = await f.service.get(1, admin);
+    expect(sale).toMatchObject({
+      status: 'DELIVERED', total: '100.00', paidAmount: '0.00', balance: '0.00', paymentStatus: 'PAID', canCancelSale: false, canDeliver: false,
+      refundSummary: { reductionAmount: '100.00', adjustedTotal: '0.00', reviewPending: false, pendingAmount: '0.00' },
+      refundReviews: [expect.objectContaining({ decision: 'REDUCE_PRICE', reviewedById: admin.id, note: reduce.note, canReview: false })],
+    });
+    await expect(f.service.reviewRefund(1, f.reviews[0].id, { ...keep, expectedAmount: '100.00' }, admin)).rejects.toThrow();
+    expect(JSON.stringify(await f.service.getPublic(f.sale.publicToken))).not.toContain(reduce.note);
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    expect(f.inventory.lockProducts).not.toHaveBeenCalled();
+    expect(f.inventory.deliverSale).not.toHaveBeenCalled();
+  });
+
+  it('rejects a refund attached to another charge before changing the sale', async () => {
+    const f = delivered();
+    f.snapshot({ ...refund('re_other', 2500), charge: 'ch_other' });
+    await expect(f.webhook()).rejects.toThrow();
+    expect(f.db.materialRefundReview.create).not.toHaveBeenCalled();
+    expect(f.db.materialPayment.update).not.toHaveBeenCalled();
+    expect(f.db.materialSale.update).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+  });
+
+  it('collects only the retained portion once all decisions are made, without another purchase notification', async () => {
+    const f = delivered();
+    f.snapshot(refund('re_keep', 2500));
+    await f.webhook();
+    f.snapshot(refund('re_reduce', 1500), refund('re_keep', 2500));
+    await f.webhook();
+    f.snapshot(refund('re_keep', 2500));
+    await f.webhook();
+    expect(f.sale.paidAmount.eq(60)).toBe(true);
+    f.snapshot(refund('re_reduce', 1500), refund('re_keep', 2500));
+    const id = (key: string) => f.reviews.find(r => r.stripeRefundId === key).id;
+    await f.service.reviewRefund(1, id('re_keep'), keep, admin);
+    await expect(f.service.recordPayment(1, received, admin)).rejects.toThrow();
+    await f.service.reviewRefund(1, id('re_reduce'), { ...reduce, expectedAmount: '15.00' }, admin);
+    expect(await f.service.get(1, admin)).toMatchObject({
+      paidAmount: '60.00', balance: '25.00', canRecordPayment: true, canPayByCard: true,
+      refundSummary: { reductionAmount: '15.00', adjustedTotal: '85.00', reviewPending: false, canCollect: true },
+    });
+    await expect(f.service.recordPayment(1, { ...received, amount: 25.01 }, admin)).rejects.toThrow();
+    await expect(f.service.recordPayment(1, received, operator)).rejects.toThrow();
+    await f.service.recordPayment(1, received, admin);
+    await f.service.recordPayment(1, received, admin);
+    await f.webhook();
+    expect(await f.service.get(1, admin)).toMatchObject({ status: 'DELIVERED', paidAmount: '85.00', balance: '0.00', paymentStatus: 'PAID' });
+    expect(f.db.materialPayment.create).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(2);
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+    expect(f.saleEmails.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('honors an approved checkout once even if another refund arrives before payment confirmation', async () => {
+    const f = delivered();
+    f.snapshot(refund('re_collect', 2500));
+    await f.webhook();
+    await f.service.reviewRefund(1, f.reviews[0].id, keep, admin);
+    const session = f.session({ id: 'cs_collect', metadata: { materialSaleId: '1', materialPaymentId: '12' }, amount_total: 2500,
+      status: 'open', payment_status: 'unpaid', payment_intent: null, url: 'https://checkout.stripe.test/collect' });
+    f.stripe.checkout.sessions.create.mockResolvedValue(session);
+    f.stripe.checkout.sessions.retrieve.mockResolvedValue(session);
+    const publicCheckout = await f.service.checkoutForPublic(f.sale.publicToken);
+    expect(await f.service.checkoutForAdmin(1, operator)).toEqual(publicCheckout);
+    expect(f.stripe.checkout.sessions.create).toHaveBeenCalledTimes(1);
+    await expect(f.service.cancel(1, operator)).rejects.toThrow('Delivered sales cannot be canceled');
+    expect(f.stripe.checkout.sessions.expire).not.toHaveBeenCalled();
+    await expect(f.service.recordPayment(1, received, admin)).rejects.toThrow();
+    f.snapshot({ ...refund('re_new', 1500), created: 1700000300 }, refund('re_collect', 2500));
+    await f.webhook();
+    await expect(f.service.checkoutForPublic(f.sale.publicToken)).rejects.toThrow();
+    const latest = f.reviews.find(r => r.stripeRefundId === 're_new');
+    const adjustment = { ...reduce, expectedAmount: '15.00' };
+    await expect(f.service.reviewRefund(1, latest.id, adjustment, admin)).rejects.toThrow('active checkout');
+    f.stripe.checkout.sessions.retrieve.mockResolvedValue({ ...session, status: 'complete', payment_status: 'paid', payment_intent: 'pi_collect' });
+    const event: any = { type: 'checkout.session.completed', data: { object: session } };
+    await f.service.handleVerifiedStripeEvent(event);
+    await f.service.handleVerifiedStripeEvent(event);
+    expect(await f.service.getPublic(f.sale.publicToken)).toMatchObject({
+      paymentStatus: 'REVIEW', paidAmount: '85.00', balance: '0.00', canPayByCard: false, refundSummary: { pendingAmount: '15.00' },
+    });
+    await f.service.reviewRefund(1, latest.id, adjustment, admin);
+    expect(await f.service.getPublic(f.sale.publicToken)).toMatchObject({ paymentStatus: 'PAID', paidAmount: '85.00', balance: '0.00', canPayByCard: false });
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(2);
+    expect(f.inventory.deliverSale).not.toHaveBeenCalled();
+  });
+
+  it('settles a guest replacement without announcing a new purchase even for a legacy receipt', async () => {
+    const f = delivered();
+    f.sale.customerUserId = null;
+    f.operations.clear();
+    f.snapshot(refund('re_guest', 2500));
+    await f.webhook();
+    await f.service.reviewRefund(1, f.reviews[0].id, keep, admin);
+    await f.service.recordPayment(1, received, admin);
+    expect(await f.service.getPublic(f.sale.publicToken)).toMatchObject({
+      status: 'DELIVERED', paymentStatus: 'PAID', balance: '0.00', paidAmount: '100.00',
+      refundSummary: { grossPaidAmount: '125.00', refundedAmount: '25.00', reductionAmount: '0.00' },
+    });
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+    expect(f.saleEmails.enqueue).not.toHaveBeenCalled();
+    expect(f.inventory.deliverSale).not.toHaveBeenCalled();
+  });
+
+  it('alerts once for a newer refund when an older repaid receipt is identified last', async () => {
+    const f = delivered();
+    f.payment.refundedAmount = D(25);
+    f.sale.paidAmount = D(88);
+    const newer = { id: 21, stripeRefundId: 're_newer', paymentId: 12, refundedAt: new Date(1700000300000),
+      amount: D(12), reductionAmount: D(0), decision: null };
+    f.payments.push({ id: 12, saleId: 1, status: 'PAID', source: 'STRIPE', amount: D(25), refundedAmount: D(12),
+      paymentMethod: 'CARD', paidAt: new Date(1700000200000), refundReviews: [newer] });
+    expect(await f.service.get(1, admin)).toMatchObject({ refundSyncRequired: true, canRecordPayment: false });
+    f.snapshot(refund('re_first', 2500));
+    await f.webhook();
+    await f.webhook();
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles.mock.calls[0][1]).toMatchObject({ dedupeKey: 'material-sale:1:refund:21' });
+    expect(await f.service.get(1, admin)).toMatchObject({
+      refundSyncRequired: false, refundSummary: { pendingAmount: '12.00' },
+      refundReviews: expect.arrayContaining([expect.objectContaining({ id: 21, canReview: true, reducibleAmount: '12.00' })]),
+    });
+  });
+
+  it('holds an unmapped historical refund until sync and limits the reduction to the unpaid difference', async () => {
+    const f = delivered();
+    f.payment.refundedAmount = D(25);
+    f.sale.paidAmount = D(85);
+    f.payments.push({ id: 12, saleId: 1, status: 'PAID', source: 'MANUAL', amount: D(10), refundedAmount: D(0),
+      paymentMethod: 'CASH', paidAt: new Date(1700000200000), refundReviews: [] });
+    expect(await f.service.get(1, admin)).toMatchObject({
+      paymentStatus: 'REVIEW', balance: '0.00', refundSyncRequired: true, canRecordPayment: false, canPayByCard: false,
+    });
+    expect(f.stripe.charges.retrieve).not.toHaveBeenCalled();
+    f.snapshot(refund('re_old', 2500));
+    const synced = await f.service.syncPaymentsForAdmin(1, admin);
+    expect(synced).toMatchObject({
+      refundSyncRequired: false, refundReviews: [expect.objectContaining({ amount: '25.00', reducibleAmount: '15.00', canReduce: true })],
+    });
+    await expect(f.service.reviewRefund(1, f.reviews[0].id, reduce, admin)).rejects.toThrow();
+    expect(f.db.materialRefundReview.update).not.toHaveBeenCalled();
+    await f.service.reviewRefund(1, f.reviews[0].id, { ...reduce, expectedAmount: '15.00' }, admin);
+    expect(await f.service.get(1, admin)).toMatchObject({
+      paymentStatus: 'PAID', paidAmount: '85.00', balance: '0.00', refundSummary: { adjustedTotal: '85.00', reductionAmount: '15.00' },
+    });
+  });
+
+  it('does not reopen an already repaid refund when a later refund arrives', async () => {
+    const f = delivered();
+    f.payment.refundedAmount = D(25);
+    f.payments.push({ id: 12, saleId: 1, status: 'PAID', source: 'MANUAL', amount: D(25), refundedAmount: D(0),
+      paymentMethod: 'CASH', paidAt: new Date(1699999970000), refundReviews: [] });
+    const prior = { ...refund('re_repaid', 2500), created: 1699999950 };
+    f.snapshot(prior);
+    await f.webhook();
+    expect(await f.service.get(1, admin)).toMatchObject({ paymentStatus: 'PAID', balance: '0.00', canPayByCard: false });
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+    f.snapshot({ ...refund('re_later', 1200), created: 1700000300 }, prior);
+    await f.webhook();
+    expect(await f.service.get(1, admin)).toMatchObject({
+      paidAmount: '88.00', refundSummary: { pendingAmount: '12.00', reviewPending: true },
+      refundReviews: expect.arrayContaining([
+        expect.objectContaining({ amount: '25.00', canReview: false, reducibleAmount: '0.00' }),
+        expect.objectContaining({ amount: '12.00', canReview: true, reducibleAmount: '12.00' }),
+      ]),
+    });
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    const later = f.reviews.find(r => r.stripeRefundId === 're_later');
+    await f.service.reviewRefund(1, later.id, { ...reduce, expectedAmount: '12.00' }, admin);
+    expect(await f.service.get(1, admin)).toMatchObject({
+      paymentStatus: 'PAID', balance: '0.00', refundSummary: { adjustedTotal: '88.00', reviewPending: false, reductionAmount: '12.00' },
+    });
+  });
+});
+
 describe('Customer cancellation of material orders', () => {
   it('exposes a cancel action only for an owned, unpaid catalog reservation', async () => {
     const f = customerOrderFixture();
@@ -857,11 +1111,15 @@ describe('Material sales and verified payments', () => {
     const f = fixture(); const payment = f.pending(); payment.status = 'PAID'; payment.stripePaymentIntentId = 'pi_test'; f.sale.paidAmount = D(100);
     f.db.materialPayment.findFirst.mockResolvedValue(payment);
     f.stripe.charges.retrieve.mockResolvedValue({ id: 'ch_test', payment_intent: 'pi_test', currency: 'usd', amount: 10000, amount_refunded: 2500 });
-    f.stripe.refunds.list.mockResolvedValue({ data: [{ id: 're_test', amount: 2500, currency: 'usd', status: 'succeeded' }, { id: 're_failed', amount: 1000, currency: 'usd', status: 'failed' }, { id: 're_pending', amount: 1000, currency: 'usd', status: 'pending' }], has_more: false });
+    f.stripe.refunds.list.mockResolvedValue({ data: [{ id: 're_test', amount: 2500, currency: 'usd', status: 'succeeded', created: 1700000100 }, { id: 're_failed', amount: 1000, currency: 'usd', status: 'failed' }, { id: 're_pending', amount: 1000, currency: 'usd', status: 'pending' }], has_more: false });
     const event: any = { type: 'charge.refunded', data: { object: { object: 'charge', id: 'ch_test' } } };
     await f.service.handleVerifiedStripeEvent(event);
     await f.service.handleVerifiedStripeEvent(event);
     expect(f.sale.paidAmount.toFixed(2)).toBe('75.00');
+    expect(await f.service.get(1, admin)).toMatchObject({
+      status: 'CONFIRMED', paymentStatus: 'PARTIAL', balance: '25.00', canPayByCard: true, canRecordPayment: true, canDeliver: false,
+    });
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
     expect(f.inventory.deliverSale).not.toHaveBeenCalled();
   });
 

@@ -12,11 +12,16 @@ import { MaterialsInventoryService } from './materials-inventory.service';
 import { assertMaterialDailyOperation } from './materials-operation-policy';
 import { materialAvailability, MaterialStockError } from './materials-stock';
 import { allocateMaterialSale } from './materials-sale-allocation';
-import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto, MaterialQuoteDto, materialTaxRatePattern } from './materials-sales.dto';
+import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto, MaterialQuoteDto, MaterialRefundReviewDto, materialTaxRatePattern } from './materials-sales.dto';
+import { materialRefundBalance } from './material-refund-balance';
 import { materialCatalogPage, MaterialCatalogQuery } from './materials-catalog';
 import { MaterialSaleEmailService } from './material-sale-email.service';
 
-const includeSale = { lines: { include: { store: { select: { id: true, name: true } } }, orderBy: { id: 'asc' as const } }, payments: { orderBy: { id: 'asc' as const } }, store: { select: { id: true, name: true, isActive: true } } } satisfies Prisma.MaterialSaleInclude;
+const includeSale = {
+  lines: { include: { store: { select: { id: true, name: true } } }, orderBy: { id: 'asc' as const } },
+  payments: { include: { refundReviews: true }, orderBy: { id: 'asc' as const } },
+  store: { select: { id: true, name: true, isActive: true } },
+} satisfies Prisma.MaterialSaleInclude;
 type Sale = Prisma.MaterialSaleGetPayload<{ include: typeof includeSale }>;
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const money = (value: Prisma.Decimal | number | string) => new Prisma.Decimal(value);
@@ -36,6 +41,7 @@ const paymentBalance = (sale: { total: Prisma.Decimal; paidAmount: Prisma.Decima
 const payable = (sale: Sale) => ['CONFIRMED', 'DELIVERED'].includes(sale.status);
 const cardRangeMessage = 'Stripe card payments must be between $0.50 and $999,999.99. Please contact the store for another payment method.';
 const syncRequiredMessage = 'An administrator must sync Stripe payments for this sale before another payment can be opened.';
+const refundReviewMessage = 'Review the delivered sale refund before collecting another payment.';
 const outsideCardRange = (amount: Prisma.Decimal) => amount.lt('0.50') || amount.gt('999999.99');
 const pendingCheckout = (sale: Sale) => sale.payments.find(p => p.status === 'PENDING');
 const needsCheckoutSync = (payment: MaterialPayment) =>
@@ -100,23 +106,37 @@ export class MaterialsSalesService {
   }
   private view(sale: Sale, staff?: AuthUser) {
     const publicView = !staff;
-    const balance = paymentBalance(sale);
+    const refunds = materialRefundBalance(sale);
+    const balance = refunds?.balance ?? paymentBalance(sale);
     const pending = pendingCheckout(sale);
     const confirmed = sale.status === 'CONFIRMED';
-    const checkoutError = confirmed && balance.gt(0) ? checkoutBlock(sale, balance, pending) : null;
+    const collectible = (confirmed && balance.gt(0)) || refunds?.summary.canCollect === true;
+    const checkoutError = collectible ? checkoutBlock(sale, balance, pending) : null;
     return {
       id: sale.id, code: sale.code, status: sale.status,
-      canPayByCard: confirmed && balance.gt(0) && !checkoutError,
+      canPayByCard: collectible && !checkoutError,
       checkoutError,
+      ...(refunds && { refundSummary: refunds.summary }),
+      ...(refunds && staff?.role.name === 'admin' && {
+        refundSyncRequired: refunds.syncRequired,
+        refundReviews: refunds.entries.map(({ row, reducible }) => {
+          const canReview = !pending && !refunds.syncRequired && reducible.gt(0);
+          return {
+            id: row.id, receiptCode: `MR-${row.paymentId}`, amount: row.amount.toFixed(2), refundedAt: row.refundedAt,
+            decision: row.decision, reductionAmount: row.reductionAmount.toFixed(2), reducibleAmount: reducible.toFixed(2),
+            reviewedAt: row.reviewedAt, reviewedById: row.reviewedById, note: row.note, canReview, canReduce: canReview,
+          };
+        }),
+      }),
       ...(staff && {
-        canRecordPayment: staff.role.name === 'admin' && confirmed && balance.gt(0) && !pending,
+        canRecordPayment: staff.role.name === 'admin' && collectible && !pending,
         canDeliver: confirmed && !deliveryBalanceDue(sale),
         canCancelSale: (confirmed || sale.status === 'DRAFT') && sale.paidAmount.eq(0),
       }),
       customerName: sale.customerName, customerEmail: sale.customerEmail, customerPhone: sale.customerPhone,
       subtotal: sale.subtotal.toFixed(2), discountAmount: sale.discountAmount.toFixed(2), taxRate: sale.taxRate.toString(),
       taxAmount: sale.taxAmount.toFixed(2), total: sale.total.toFixed(2), paidAmount: sale.paidAmount.toFixed(2), balance: balance.toFixed(2),
-      currency: sale.currency, paymentStatus: balance.eq(0) ? 'PAID' : sale.paidAmount.gt(0) ? 'PARTIAL' : 'UNPAID',
+      currency: sale.currency, paymentStatus: refunds?.summary.reviewPending ? 'REVIEW' : balance.eq(0) ? 'PAID' : sale.paidAmount.gt(0) ? 'PARTIAL' : 'UNPAID',
       fulfillmentStatus: sale.status === 'DELIVERED' ? 'DELIVERED' : sale.status === 'CANCELED' ? 'CANCELED' : 'PENDING',
       lines: sale.lines.map(l => ({ id: l.id, productId: l.productId, presentationId: l.presentationId, productName: l.productName, productCode: l.productCode, presentationName: l.presentationName, multiplier: l.multiplier, quantity: l.quantity, unitPrice: l.unitPrice.toFixed(2), lineTotal: l.lineTotal.toFixed(2), ...(!publicView ? { storeId: l.storeId, storeName: l.store?.name ?? sale.store.name } : {}) })),
       payments: sale.payments.map(p => ({ id: p.id, receiptCode: `MR-${p.id}`, status: p.status, source: p.source, amount: p.amount.toFixed(2), refundedAmount: p.refundedAmount.toFixed(2), paymentMethod: p.paymentMethod, paidAt: p.paidAt, createdAt: p.createdAt, ...(!publicView ? { reference: p.reference, note: p.note } : {}) })),
@@ -504,6 +524,35 @@ export class MaterialsSalesService {
     });
   }
 
+  async reviewRefund(id: number, refundId: number, dto: MaterialRefundReviewDto, actor: AuthUser) {
+    this.admin(actor);
+    const note = typeof dto.note === 'string' ? dto.note.trim() : '';
+    if (note.length < 3 || note.length > 1000) throw new BadRequestException('Explain the refund decision.');
+    if (!['KEEP_PRICE', 'REDUCE_PRICE'].includes(dto.decision)) throw new BadRequestException('Choose a refund decision.');
+    return this.transaction(async tx => {
+      const sale = await this.sale(tx, id, true);
+      const refunds = materialRefundBalance(sale);
+      const entry = refunds?.entries.find(item => item.row.id === refundId);
+      if (!entry) throw new NotFoundException('Delivered material refund not found.');
+      const { row, reducible } = entry;
+      if (row.decision) {
+        if (row.decision === dto.decision && row.note === note && row.reviewedById === actor.id) return this.view(sale, actor);
+        throw new ConflictException('This refund has already been reviewed.');
+      }
+      if (pendingCheckout(sale)) throw new ConflictException('Finish or cancel the active checkout before reviewing a refund.');
+      if (refunds.syncRequired) throw new ConflictException('Sync Stripe payments before reviewing this refund.');
+      if (!reducible.gt(0)) throw new ConflictException('This refund no longer has an outstanding amount to review.');
+      if (dto.expectedAmount !== reducible.toFixed(2)) throw new ConflictException('The refund balance changed. Refresh the sale before reviewing it.');
+      const reductionAmount = dto.decision === 'REDUCE_PRICE' ? reducible : money(0);
+      await tx.materialRefundReview.update({ where: { id: row.id }, data: {
+        decision: dto.decision, reductionAmount, reviewedAt: new Date(), reviewedById: actor.id, note,
+      } });
+      await tx.materialSale.update({ where: { id }, data: { version: { increment: 1 } } });
+      await this.audit(tx, id, actor.id, `Refund #${row.id} on MR-${row.paymentId}: ${dto.decision} for $${reducible.toFixed(2)}.`);
+      return this.view(await this.sale(tx, id), actor);
+    });
+  }
+
   async recordPayment(id: number, dto: MaterialManualPaymentDto, actor: AuthUser) {
     this.admin(actor);
     if (!dto.fundsVerified || dto.paymentMethod === PaymentMethod.CARD) throw new BadRequestException('Verify received funds; card payments must be confirmed through Stripe.');
@@ -519,7 +568,9 @@ export class MaterialsSalesService {
       }
       if (!payable(sale)) throw new ConflictException('Confirm the sale before receiving payment.');
       if (pendingCheckout(sale)) throw new ConflictException('Close the active Stripe checkout before recording another payment.');
-      if (amount.gt(paymentBalance(sale))) throw new BadRequestException('The payment exceeds the outstanding balance.');
+      const refunds = materialRefundBalance(sale);
+      if (refunds?.summary.reviewPending) throw new ConflictException(refundReviewMessage);
+      if (amount.gt(refunds?.balance ?? paymentBalance(sale))) throw new BadRequestException('The payment exceeds the outstanding balance.');
       const paidAt = dto.paidAt ? new Date(dto.paidAt) : new Date();
       if (!Number.isFinite(paidAt.getTime()) || paidAt.getTime() > Date.now() + 60000) throw new BadRequestException('The payment date cannot be in the future.');
       await tx.materialPayment.create({ data: { saleId: id, requestKey: dto.requestKey, requestHash, status: 'PAID', source: 'MANUAL', amount, paymentMethod: dto.paymentMethod, reference: dto.reference?.trim() || null, note: dto.note?.trim() || null, recordedById: actor.id, paidAt } });
@@ -531,7 +582,7 @@ export class MaterialsSalesService {
 
   async checkoutForAdmin(id: number, actor: AuthUser) { this.staff(actor); return this.checkout(id); }
   async checkoutForPublic(token: string) { return this.checkout((await this.tokenSale(token)).id); }
-  async cancelCheckoutForAdmin(id: number, actor: AuthUser) { this.admin(actor); await this.cancelCheckout(id); return this.get(id, actor); }
+  async cancelCheckoutForAdmin(id: number, actor: AuthUser) { this.admin(actor); await this.cancelCheckout(id, 'checkout'); return this.get(id, actor); }
 
   async syncPaymentsForAdmin(id: number, actor: AuthUser) {
     this.admin(actor);
@@ -543,6 +594,19 @@ export class MaterialsSalesService {
         await this.reconcileSession(session);
       } else if (needsCheckoutSync(payment)) {
         await this.recoverUnlinkedCheckout(sale, payment, actor.id);
+      }
+    }
+    if (sale.status === 'DELIVERED') {
+      const current = await this.sale(this.prisma, id);
+      for (const payment of current.payments.filter(p => p.source === 'STRIPE' && p.status === 'PAID')) {
+        let chargeId = payment.stripeChargeId;
+        if (!chargeId && payment.stripePaymentIntentId) {
+          const intent = await this.stripe.paymentIntents.retrieve(payment.stripePaymentIntentId);
+          chargeId = stripeId(intent.latest_charge);
+        }
+        if (!chargeId || !await this.reconcileCharge(chargeId, payment.id)) {
+          throw new ConflictException('Unable to verify the original Stripe charge for this receipt.');
+        }
       }
     }
     return this.get(id, actor);
@@ -589,8 +653,10 @@ export class MaterialsSalesService {
   private async checkout(id: number): Promise<{ url: string; sessionId: string }> {
     const { sale, payment } = await this.transaction(async tx => {
       const sale = await this.sale(tx, id, true);
-      const balance = paymentBalance(sale);
-      let payment = pendingCheckout(sale);
+      const refunds = materialRefundBalance(sale);
+      if (refunds?.summary.reviewPending) throw new ConflictException(refundReviewMessage);
+      const balance = refunds?.balance ?? paymentBalance(sale);
+      let payment: MaterialPayment | undefined = pendingCheckout(sale);
       const blocked = checkoutBlock(sale, balance, payment);
       if (blocked === cardRangeMessage) throw new BadRequestException(blocked);
       if (blocked) throw new ConflictException(blocked);
@@ -655,8 +721,10 @@ export class MaterialsSalesService {
     if (payment.stripePaymentIntentId && intentId && payment.stripePaymentIntentId !== intentId) throw new ConflictException('Stripe payment intent does not match this material payment.');
   }
 
-  private async cancelCheckout(id: number) {
+  private async cancelCheckout(id: number, target: 'sale' | 'checkout' = 'sale') {
     const sale = await this.sale(this.prisma, id);
+    // Only the explicit admin checkout action may close a replacement payment.
+    if (target === 'sale' && sale.status === 'DELIVERED') throw new ConflictException('Delivered sales cannot be canceled.');
     for (const payment of sale.payments.filter(p => p.status === 'PENDING')) {
       let session = await this.resolveCheckout(sale, payment);
       this.validateSession(payment, sale, session);
@@ -701,7 +769,9 @@ export class MaterialsSalesService {
       if (session.payment_status === 'paid') {
         if (session.status !== 'complete' || !intentId) throw new ConflictException('Stripe has not completed this payment.');
         if (!payable(sale)) throw new ConflictException('A payment arrived for a sale that is not payable.');
-        if (payment.amount.gt(paymentBalance(sale))) throw new ConflictException('The Stripe payment exceeds the remaining material sale balance.');
+        // An already authorized checkout may settle while another refund is under review.
+        const outstanding = materialRefundBalance(sale)?.outstanding ?? paymentBalance(sale);
+        if (payment.amount.gt(outstanding)) throw new ConflictException('The Stripe payment exceeds the remaining material sale balance.');
         await tx.materialPayment.update({ where: { id: paymentId }, data: { status: 'PAID', stripeSessionId: session.id, stripePaymentIntentId: intentId, paidAt: new Date(), checkoutUrl: null } });
         await this.refreshPaid(tx, id);
       } else if (session.status === 'expired' || failed) {
@@ -710,11 +780,13 @@ export class MaterialsSalesService {
     });
   }
 
-  private async reconcileCharge(chargeId: string): Promise<boolean> {
+  private async reconcileCharge(chargeId: string, expectedPaymentId?: number): Promise<boolean> {
     const charge = await this.stripe.charges.retrieve(chargeId);
+    if (charge.id !== chargeId) throw new ConflictException('Refund ownership does not match the material payment.');
     const intentId = stripeId(charge.payment_intent);
     if (!intentId) return false;
     let payment = await this.prisma.materialPayment.findFirst({ where: { OR: [{ stripeChargeId: chargeId }, { stripePaymentIntentId: intentId }] } });
+    if (expectedPaymentId != null && payment?.id !== expectedPaymentId) throw new ConflictException('Refund ownership does not match the material payment.');
     if (!payment) {
       const intent = await this.stripe.paymentIntents.retrieve(intentId);
       const paymentId = Number(intent.metadata?.materialPaymentId);
@@ -727,25 +799,69 @@ export class MaterialsSalesService {
       await this.reconcileSession(session);
     }
     if (charge.currency !== payment.currency || charge.amount !== cents(payment.amount)) throw new ConflictException('Stripe refund amount or currency does not match the material payment.');
-    let refundedCents = 0, startingAfter: string | undefined;
+    const succeeded = new Map<string, Stripe.Refund>();
+    const cursors = new Set<string>();
+    let startingAfter: string | undefined;
     do {
       const refunds = await this.stripe.refunds.list({ charge: charge.id, limit: 100, ...(startingAfter ? { starting_after: startingAfter } : {}) });
       for (const refund of refunds.data) {
         if (refund.status !== 'succeeded') continue;
-        if (refund.currency !== payment.currency || !Number.isSafeInteger(refund.amount) || refund.amount < 0) throw new ConflictException('Stripe refund currency or amount is invalid.');
-        refundedCents += refund.amount;
+        if (!refund.id || refund.currency !== payment.currency || !Number.isSafeInteger(refund.amount) || refund.amount <= 0 ||
+            (refund.charge && stripeId(refund.charge) !== charge.id)) throw new ConflictException('Stripe refund currency or amount is invalid.');
+        succeeded.set(refund.id, refund);
       }
       startingAfter = refunds.has_more ? refunds.data[refunds.data.length - 1]?.id : undefined;
-      if (refunds.has_more && !startingAfter) throw new ConflictException('Stripe returned an incomplete refund page.');
+      if (refunds.has_more && (!startingAfter || cursors.has(startingAfter))) throw new ConflictException('Stripe returned an incomplete refund page.');
+      if (startingAfter) cursors.add(startingAfter);
     } while (startingAfter);
     await this.transaction(async tx => {
-      await this.sale(tx, payment.saleId, true);
-      const current = await tx.materialPayment.findUniqueOrThrow({ where: { id: payment.id } });
-      if (current.status !== 'PAID') throw new ConflictException('The original material payment must be confirmed before its refund.');
-      const refunded = Prisma.Decimal.max(current.refundedAmount, money(refundedCents).div(100));
+      const sale = await this.sale(tx, payment.saleId, true);
+      const current = sale.payments.find(p => p.id === payment.id);
+      if (current?.status !== 'PAID') throw new ConflictException('The original material payment must be confirmed before its refund.');
+      if (current.source !== 'STRIPE' || (current.stripePaymentIntentId && current.stripePaymentIntentId !== intentId) ||
+          (current.stripeChargeId && current.stripeChargeId !== charge.id)) throw new ConflictException('Refund ownership does not match the material payment.');
+      const confirmed = [...succeeded.values()];
+      // A late webhook can have read an older snapshot before taking the sale lock.
+      const known = current.refundReviews ?? [];
+      const missing = known.filter(row => !succeeded.has(row.stripeRefundId));
+      const total = confirmed.reduce((sum, refund) => sum.add(money(refund.amount).div(100)), money(0))
+        .add(missing.reduce((sum, row) => sum.add(row.amount), money(0)));
+      const refunded = Prisma.Decimal.max(current.refundedAmount, total);
       if (refunded.gt(current.amount)) throw new ConflictException('The refund exceeds its original payment.');
+      const previous = materialRefundBalance(sale);
+      let added = false;
+      if (sale.status === 'DELIVERED') {
+        for (const refund of confirmed) {
+          const existing = known.find(row => row.stripeRefundId === refund.id);
+          if (existing) {
+            if (cents(existing.amount) !== refund.amount) throw new ConflictException('Stripe refund amount changed.');
+            continue;
+          }
+          if (!Number.isSafeInteger(refund.created) || refund.created <= 0) throw new ConflictException('Missing Stripe refund date.');
+          await tx.materialRefundReview.create({ data: {
+            paymentId: current.id, stripeRefundId: refund.id, amount: money(refund.amount).div(100),
+            refundedAt: new Date(refund.created * 1000),
+          } });
+          added = true;
+        }
+        if (!added && refunded.eq(current.refundedAmount) && current.stripeChargeId === charge.id) return;
+      }
       await tx.materialPayment.update({ where: { id: payment.id }, data: { refundedAmount: refunded, stripeChargeId: charge.id } });
       await this.refreshPaid(tx, payment.saleId, false);
+      if (added) {
+        const state = materialRefundBalance(await this.sale(tx, sale.id));
+        // Mapping an older receipt can move replacement funds off a newer refund.
+        // Notify for any newly uncovered amount, even on a different receipt.
+        const alreadyPending = new Set(previous?.entries.filter(item => item.reducible.gt(0)).map(item => item.row.id));
+        for (const { row, reducible } of state.entries) {
+          if (alreadyPending.has(row.id) || !reducible.gt(0)) continue;
+          await this.notifications.createAndSendToRoles(['admin'], {
+            dedupeKey: `material-sale:${sale.id}:refund:${row.id}`,
+            message: `Refund recorded on delivered material order #${sale.code}. Review the outstanding $${reducible.toFixed(2)}.`,
+            actionUrl: `/warehouse/materials/sales/${sale.id}`, actionLabel: 'Review balance',
+          }, { db: tx });
+        }
+      }
     });
     return true;
   }
@@ -756,6 +872,8 @@ export class MaterialsSalesService {
     await tx.materialSale.update({ where: { id }, data: { paidAmount, ...(paidAmount.gt(0) ? { expiresAt: null } : {}), version: { increment: 1 } } });
     if (!notifyPurchase) return;
     const sale = await this.sale(tx, id);
+    // Older delivered sales can predate the purchase notification marker.
+    if (sale.status === 'DELIVERED' && receipts.some(p => p.refundedAmount.gt(0))) return;
     if (!payable(sale) || !sale.total.gt(0) || paidAmount.lt(sale.total)) return;
     // Durable independently of dismissible bell notifications and payment/refund retries.
     // Callers hold the sale lock; the marker and every recipient's outbox commit together.

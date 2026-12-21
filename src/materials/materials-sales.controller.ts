@@ -4,7 +4,7 @@ import { Roles } from '@/auth/roles.decorator';
 import { Public } from '@/auth/public.decorator';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { MaterialsSalesService } from './materials-sales.service';
-import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto, MaterialQuoteDto, MaterialSaleActionDto } from './materials-sales.dto';
+import { CreateMaterialSaleDto, CustomerMaterialOrderDto, MaterialManualPaymentDto, MaterialQuoteDto, MaterialRefundReviewDto, MaterialSaleActionDto } from './materials-sales.dto';
 
 const publicRequests = new Map<string, { count: number; until: number }>();
 function admitMaterialWrite(req: Request, kind: 'order' | 'checkout' = 'checkout') {
@@ -31,6 +31,13 @@ export class MaterialsSalesController {
   @Post(':id/cancel') cancel(@Param('id', ParseIntPipe) id: number, @Req() req: Request) { return this.sales.cancel(id, req.user as AuthUser); }
   @Post(':id/deliver') deliver(@Param('id', ParseIntPipe) id: number, @Body() dto: MaterialSaleActionDto, @Req() req: Request) {
     return this.sales.deliver(id, dto.requestKey, req.user as AuthUser);
+  }
+  @Roles('admin')
+  @Post(':id/refunds/:refundId/review') reviewRefund(
+    @Param('id', ParseIntPipe) id: number, @Param('refundId', ParseIntPipe) refundId: number,
+    @Body() dto: MaterialRefundReviewDto, @Req() req: Request,
+  ) {
+    return this.sales.reviewRefund(id, refundId, dto, req.user as AuthUser);
   }
   @Roles('admin')
   @Post(':id/payments') recordPayment(@Param('id', ParseIntPipe) id: number, @Body() dto: MaterialManualPaymentDto, @Req() req: Request) {

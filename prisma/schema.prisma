@@ -2415,6 +2415,7 @@ model MaterialPayment {
   id Int @id @default(autoincrement())
   saleId Int
   sale MaterialSale @relation(fields: [saleId], references: [id], onDelete: Restrict)
+  refundReviews MaterialRefundReview[]
   requestKey String @unique @db.VarChar(64)
   requestHash String @db.Char(64)
   status String @default("PENDING") @db.VarChar(30)
@@ -2436,6 +2437,25 @@ model MaterialPayment {
   updatedAt DateTime @updatedAt
   @@index([saleId, status])
   @@map("material_payments")
+}
+
+// One confirmed Stripe refund. Resolving its balance never initiates a refund.
+model MaterialRefundReview {
+  id              Int             @id @default(autoincrement())
+  paymentId       Int
+  payment         MaterialPayment @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+  stripeRefundId  String          @unique @db.VarChar(255)
+  amount          Decimal         @db.Decimal(12, 2)
+  refundedAt      DateTime
+  decision        String?         @db.VarChar(20)
+  reductionAmount Decimal         @default(0) @db.Decimal(12, 2)
+  reviewedAt      DateTime?
+  reviewedById    Int?
+  note            String?         @db.VarChar(1000)
+  createdAt       DateTime        @default(now())
+
+  @@index([paymentId])
+  @@map("material_refund_reviews")
 }
 
 // onHand global se conserva. La diferencia con la suma asignada es Unassigned.

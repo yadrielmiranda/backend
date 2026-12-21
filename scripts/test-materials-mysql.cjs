@@ -56,7 +56,8 @@ async function main() {
   const customer = { id: onlineBuyer.id, role: { name: 'client' } };
   const warehouse = new WarehouseService(db);
   const inventory = new MaterialsInventoryService(db);
-  const mailValues = { NOTIFICATIONS_SMTP_HOST: 'smtp.example.test', NOTIFICATIONS_SMTP_USER: 'notifications@example.test', NOTIFICATIONS_SMTP_PASS: 'fake-secret', NOTIFICATIONS_SMTP_FROM_EMAIL: 'notifications@example.test', PUBLIC_FRONTEND_URL: 'https://portal.example.test' };
+  // Simulate the outbox policy on this mock only. No environment settings or live transports.
+  const mailValues = { NODE_ENV: 'production', NOTIFICATIONS_SMTP_HOST: 'smtp.example.test', NOTIFICATIONS_SMTP_USER: 'notifications@example.test', NOTIFICATIONS_SMTP_PASS: 'fake-secret', NOTIFICATIONS_SMTP_FROM_EMAIL: 'notifications@example.test', PUBLIC_FRONTEND_URL: 'https://portal.example.test' };
   const mailConfig = { get: key => mailValues[key] };
   // Enqueue only: no SMTP worker, sockets, timers or external send is started by this script.
   const emailService = new NotificationEmailService(db, mailConfig);
@@ -132,7 +133,11 @@ async function main() {
   }
   state = await inventory.product(product.id, admin);
   await inventory.updateProduct(product.id, { ...request(), version: state.version, isSaleEnabled: true }, admin);
-  const draft = await sales.create({ ...request(), storeId: storeA.id, customerName: 'Synthetic buyer', lines: [{ presentationId: base.id, quantity: 5 }, { presentationId: carton.id, quantity: 1 }] }, admin);
+  // Submit the same price confirmation as the catalog (two dollars per tube + 7% tax).
+  const tubes = quantity => ({ ...request(), expectedTaxRate: '7', expectedTotalCents: 214 * quantity,
+    lines: [{ presentationId: base.id, quantity, expectedUnitPriceCents: 200 }] });
+  const draft = await sales.create({ ...request(), storeId: storeA.id, customerName: 'Synthetic buyer', expectedTaxRate: '7', expectedTotalCents: 3210,
+    lines: [{ presentationId: base.id, quantity: 5, expectedUnitPriceCents: 200 }, { presentationId: carton.id, quantity: 1, expectedUnitPriceCents: 2000 }] }, admin);
   assert.equal(draft.subtotal, '30.00'); assert.equal(draft.taxAmount, '2.10'); assert.equal(draft.total, '32.10');
   await sales.confirm(draft.id, admin);
   state = await inventory.product(product.id, admin);
@@ -164,7 +169,7 @@ async function main() {
   const catalog = await sales.customerCatalog(admin);
   assert.equal(catalog.products[0].presentations.find(p => p.id === base.id).availableQuantity, 39);
   assert(!JSON.stringify(catalog).includes('costPerPackage'));
-  const onlineRequest = { ...request(), lines: [{ presentationId: base.id, quantity: 30 }] };
+  const onlineRequest = tubes(30);
   const saleCountBeforeStaffCheckout = await db.materialSale.count();
   for (const staff of [admin, operator]) await assert.rejects(() => sales.createCustomerOrder(onlineRequest, staff), /select a customer/i);
   assert.equal(await db.materialSale.count(), saleCountBeforeStaffCheckout);
@@ -210,7 +215,42 @@ async function main() {
   const publicView = await sales.getPublic(token);
   assert(!('publicToken' in publicView)); assert(!('store' in publicView)); assert(!JSON.stringify(publicView).includes('costPerPackage'));
   console.log('PASS public quantities inside closed boxes, multi-store allocation, Stripe idempotency/late events, privacy and auto-opening delivery');
-  const competing = await Promise.allSettled([1, 2].map(() => sales.createCustomerOrder({ ...request(), lines: [{ presentationId: base.id, quantity: 6 }] }, customer)));
+  const refundItems = [];
+  sales.stripeClient.refunds = { list: async ({ charge }) => ({
+    data: charge === paid.charge.id ? refundItems : [], has_more: false,
+  }) };
+  const refundEvent = () => sales.handleVerifiedStripeEvent({ type: 'charge.refunded', data: { object: paid.charge } });
+  const refundItem = (id, amount) => ({ id, amount, status: 'succeeded', currency: 'usd', charge: paid.charge.id, created: Math.floor(Date.now() / 1000) });
+  refundItems.push(refundItem('re_material_a', 2500));
+  await Promise.all([refundEvent(), refundEvent()]);
+  const reviewSale = await sales.get(online.id, admin);
+  assert.equal(reviewSale.paymentStatus, 'REVIEW');
+  assert.equal(reviewSale.refundReviews.length, 1);
+  const reviewId = reviewSale.refundReviews[0].id;
+  const reduction = { decision: 'REDUCE_PRICE', expectedAmount: '25.00', note: 'Test adjustment' };
+  await assert.rejects(() => sales.reviewRefund(online.id, reviewId, reduction, operator), /administrators/i);
+  await assert.rejects(() => sales.checkoutForPublic(token), /review/i);
+  await Promise.all([1, 2].map(() => sales.reviewRefund(online.id, reviewId, reduction, admin)));
+  assert.equal((await sales.getPublic(token)).refundSummary.reductionAmount, '25.00');
+  await assert.rejects(() => sales.reviewRefund(online.id, reviewId, { ...reduction, decision: 'KEEP_PRICE' }, admin), /already been reviewed/i);
+  refundItems.push(refundItem('re_material_b', 500));
+  const synced = await sales.syncPaymentsForAdmin(online.id, admin);
+  const secondReview = synced.refundReviews.find(r => r.canReview);
+  assert.equal(secondReview.reducibleAmount, '5.00');
+  await sales.reviewRefund(online.id, secondReview.id, { decision: 'KEEP_PRICE', expectedAmount: '5.00', note: 'Replace tender' }, admin);
+  const replacement = await sales.checkoutForPublic(token);
+  assert.equal(sessions.get(replacement.sessionId).amount_total, 500);
+  await paySession(replacement.sessionId);
+  await refundEvent();
+  const settled = await sales.getPublic(token);
+  assert.equal(settled.status, 'DELIVERED'); assert.equal(settled.balance, '0.00'); assert.equal(settled.paymentStatus, 'PAID');
+  assert.equal(settled.refundSummary.adjustedTotal, settled.paidAmount);
+  assert(!('refundReviews' in settled)); assert(!JSON.stringify(settled).includes(reduction.note));
+  assert.equal(await db.materialRefundReview.count(), 2);
+  assert.equal(await db.notification.count({ where: { dedupeKey: { startsWith: `material-sale:${online.id}:refund:` } } }), 4);
+  assert.equal((await inventory.product(product.id, admin)).totalBaseQuantity, 9);
+  console.log('PASS delivered refunds: concurrent webhooks and review retries, private decisions, two admin alerts per refund, verified replacement and unchanged stock');
+  const competing = await Promise.allSettled([1, 2].map(() => sales.createCustomerOrder(tubes(6), customer)));
   assert.equal(competing.filter(r => r.status === 'fulfilled').length, 1);
   assert.equal(competing.filter(r => r.status === 'rejected').length, 1);
   const held = competing.find(r => r.status === 'fulfilled').value;
@@ -222,7 +262,7 @@ async function main() {
   await assert.rejects(() => sales.recordPayment(draft.id, { ...request(), amount: 1, paymentMethod: 'CASH', fundsVerified: true }, operator), /administrator/i);
   console.log('PASS concurrent oversell protection, abandoned public reservation expiry and role restrictions');
 
-  const cancelable = await sales.createCustomerOrder({ ...request(), lines: [{ presentationId: base.id, quantity: 3 }] }, customer);
+  const cancelable = await sales.createCustomerOrder(tubes(3), customer);
   const cancelToken = new URL(cancelable.publicUrl).pathname.split('/').pop();
   const cancelCheckout = await sales.checkoutForPublic(cancelToken);
   const beforeCancel = await inventory.product(product.id, admin);
@@ -251,7 +291,7 @@ async function main() {
   assert.equal((await sales.searchCustomers(operator, { q: 'deleted' })).length, 0);
   await assert.rejects(() => sales.searchCustomers(buyerActor, { q: 'Direct' }), /warehouse staff/i);
   await inventory.receive({ ...request(), productId: product.id, presentationId: carton.id, storeId: storeA.id, quantity: 1, costPerPackage: 24 }, admin);
-  const directRequest = { ...request(), storeId: storeA.id, customerUserId: directBuyer.id, lines: [{ presentationId: base.id, quantity: 2 }] };
+  const directRequest = { ...tubes(2), storeId: storeA.id, customerUserId: directBuyer.id };
   const linked = await sales.create(directRequest, operator);
   const linkedRow = await db.materialSale.findUnique({ where: { id: linked.id } });
   assert.equal(linkedRow.createdById, operator.id); assert.equal(linkedRow.customerUserId, directBuyer.id);
@@ -273,7 +313,7 @@ async function main() {
   assert(!(await sales.listCustomerOrders(admin)).items.some(order => order.id === linked.id));
   console.log('PASS direct registered buyer identity, private drafts, durable history, staff separation and invoice email');
 
-  const guest = await sales.create({ ...request(), storeId: storeA.id, customerName: 'Manual guest', customerEmail: directBuyer.email, lines: [{ presentationId: base.id, quantity: 1 }] }, admin);
+  const guest = await sales.create({ ...tubes(1), storeId: storeA.id, customerName: 'Manual guest', customerEmail: directBuyer.email }, admin);
   assert.equal(guest.customerUserId, null);
   assert.equal(await db.user.count({ where: { email: directBuyer.email } }), 1);
   await sales.confirm(guest.id, admin);
@@ -295,7 +335,7 @@ async function main() {
   assert.equal(await db.materialSaleEmail.count({ where: { saleId: guest.id } }), 1);
   assert.equal(await db.notification.count({ where: { dedupeKey: `material-sale:${guest.id}:paid:customer` } }), 0);
   assert(!(await sales.listCustomerOrders(buyerActor)).items.some(order => order.id === guest.id));
-  const noEmail = await sales.create({ ...request(), storeId: storeA.id, customerName: 'No email', lines: [{ presentationId: base.id, quantity: 1 }] }, admin);
+  const noEmail = await sales.create({ ...tubes(1), storeId: storeA.id, customerName: 'No email' }, admin);
   await sales.confirm(noEmail.id, admin);
   await sales.recordPayment(noEmail.id, { ...request(), amount: Number(noEmail.total), paymentMethod: 'CASH', fundsVerified: true }, admin);
   assert.equal(await db.materialSaleEmail.count({ where: { saleId: noEmail.id } }), 0);
@@ -356,7 +396,8 @@ async function main() {
   assert.equal(baselineProduct(countProducts[0].id).totalBaseQuantity, 12);
   assert.equal(baselineProduct(countProducts[0].id).presentations.find(p => p.isBase).quantity, 0);
   // A new reservation does not increment product.version; commit must still validate its current quantity.
-  const countReservation = await sales.create({ ...request(), storeId: storeA.id, customerName: 'Synthetic count reservation', lines: [{ presentationId: countBases[0].id, quantity: 9 }] }, admin);
+  const countReservation = await sales.create({ ...request(), storeId: storeA.id, customerName: 'Synthetic count reservation',
+    expectedTaxRate: '7', expectedTotalCents: 14445, lines: [{ presentationId: countBases[0].id, quantity: 9, expectedUnitPriceCents: 1500 }] }, admin);
   await sales.confirm(countReservation.id, admin);
   assert.equal((await db.materialProduct.findUnique({ where: { id: countProducts[0].id } })).version, baselineProduct(countProducts[0].id).version);
   const rejectedCount = { ...request(), note: 'Synthetic reserved-stock rejection', products: [

@@ -1,7 +1,7 @@
 import { Type, Transform } from 'class-transformer';
 import {
   ArrayMaxSize, ArrayMinSize, Equals, IsArray, IsBoolean, IsDateString,
-  IsEmail, IsEnum, IsInt, IsNumber, IsOptional, IsString, IsUUID, Max,
+  IsEmail, IsEnum, IsIn, IsInt, IsNumber, IsOptional, IsString, IsUUID, Max,
   Matches, MaxLength, Min, MinLength, ValidateIf, ValidateNested,
 } from 'class-validator';
 import { PaymentMethod } from '@prisma/client';
@@ -58,6 +58,13 @@ export class CreateMaterialSaleDto extends CustomerMaterialOrderDto {
 
 export class MaterialSaleActionDto {
   @IsUUID() requestKey: string;
+}
+
+export class MaterialRefundReviewDto {
+  @IsIn(['KEEP_PRICE', 'REDUCE_PRICE']) decision: 'KEEP_PRICE' | 'REDUCE_PRICE';
+  @IsString() @Matches(/^\d{1,10}\.\d{2}$/) expectedAmount: string;
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
+  @IsString() @MinLength(3) @MaxLength(1000) note: string;
 }
 
 export class MaterialManualPaymentDto extends MaterialSaleActionDto {
