@@ -4,6 +4,7 @@ import { defaultPlan } from '@/payment-plans/payment-plan';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
 import { presentApiResponse } from '@/common/response-privacy.interceptor';
 import { creditAccountId } from './account-credit';
+import { PaymentsService } from './payments.service';
 import { projectDecision, readOrderCredit, reserveOrderRefund, transferOrderCredit } from './project-credit';
 
 const admin = { id: 1, role: { name: 'admin' as const } };
@@ -53,7 +54,49 @@ function fixture() {
   return { project, tx, review, dto };
 }
 
+function transferFixture() {
+  const f = fixture();
+  const prisma = {
+    $transaction: jest.fn(async run => run(f.tx)),
+    paymentReceipt: { findMany: jest.fn(async () => []) },
+  };
+  const notifications = { createAndSend: jest.fn() };
+  const service = new PaymentsService(prisma as never, { get: () => 'sk_test_local' } as never,
+    {} as never, notifications as never);
+  return { ...f, service, notifications };
+}
+
 describe('Disposition of a paid material reduction', () => {
+  it('records one private bell notice for the billing account in the transfer transaction, even across receipts', async () => {
+    const f = transferFixture();
+    f.project.networkBillingPriceT = f.project.totalPayable;
+    f.project.dealerNetworkSnapshot = {
+      version: 1, payerType: 'ACCOUNT_OWNER', nodes: [{ id: 5 }, { id: 6 }, { id: 7 }],
+      billingIndex: 1, billingAccountId: 6, billingTaxRate: '0',
+    };
+    f.project.payments[1].receipts[0].processingCostSnapshot = {
+      version: 1, total: '2000.00', components: { material: '20.00' }, materialSurcharge: '0.00',
+    };
+    const decision = f.dto();
+    await f.service.transferCredit(admin, 2, decision);
+    expect(f.tx.creditLot.create).toHaveBeenCalledTimes(2);
+    expect(f.notifications.createAndSend).toHaveBeenCalledWith({
+      recipientId: 6, actorId: 1, inAppOnly: true, dedupeKey: `account-credit:${decision.version}`,
+      message: '+$42.59 · #TEST-ORDER\nWe added this credit to your account after a material adjustment. You can use it on future orders.',
+      actionUrl: '/my-balance#account-credit', actionLabel: 'View credit history',
+    }, f.tx);
+    await expect(f.service.transferCredit(admin, 2, decision)).rejects.toThrow(ConflictException);
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not notify on unauthorized or failed transfers', async () => {
+    const f = transferFixture();
+    await expect(f.service.transferCredit(payer, 2, f.dto())).rejects.toThrow(ForbiddenException);
+    f.tx.creditLot.create.mockRejectedValueOnce(new Error('Transfer failed'));
+    await expect(f.service.transferCredit(admin, 2, f.dto())).rejects.toThrow('Transfer failed');
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+  });
+
   it('uses the exact net surplus, keeps the order settled and rejects a stale repeat', async () => {
     const f = fixture();
     const decision = f.dto();
@@ -139,11 +182,15 @@ describe('Disposition of a paid material reduction', () => {
   });
 
   it('returns prior tender to its original lot before issuing new credit from cash', async () => {
-    const f = fixture(), p = f.project.payments[0];
+    const f = transferFixture(), p = f.project.payments[0];
     p.netPaidBaseAmount = usd(1915.99);
     p.creditApplied = usd(42.59);
     p.creditUses.push({ id: 'use', lotId: 'source', amount: usd(42.59), lot: { accountId: 7 }, restorations: [] });
-    await transferOrderCredit(f.tx, admin, 2, f.dto());
+    await f.service.transferCredit(admin, 2, f.dto());
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSend).toHaveBeenCalledWith(expect.objectContaining({
+      recipientId: 7, message: expect.stringContaining('+$42.59 · #TEST-ORDER'),
+    }), f.tx);
     expect(f.tx.creditRestoration.create).toHaveBeenCalledWith({ data: expect.objectContaining({ useId: 'use', amount: usd(42.59) }) });
     expect(f.tx.creditLot.create).not.toHaveBeenCalled();
     expect(buildPaymentSchedule(f.project)?.creditBalance).toBe('0.00');

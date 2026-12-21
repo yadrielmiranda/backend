@@ -62,5 +62,6 @@ export class ReferralsController {
   }
 }
 
-@Module({ imports: [PrismaModule, ConfigModule, NotificationsModule], controllers: [ReferralsController], providers: [ReferralsService, ReferralBankCipher] })
+@Module({ imports: [PrismaModule, ConfigModule, NotificationsModule], controllers: [ReferralsController],
+  providers: [ReferralsService, ReferralBankCipher], exports: [ReferralsService] })
 export class ReferralsModule {}

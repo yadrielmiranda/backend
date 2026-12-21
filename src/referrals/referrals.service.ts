@@ -6,7 +6,7 @@ import { PrismaService } from '@/prisma/prisma.service';
 import { NotificationsService } from '@/notifications/notifications.service';
 import { ReferralBankCipher, validateReferralBank } from './referral-bank';
 import { allowedReferralModes, effectiveReferralProfile, initialReferralDefault, referralRole, referralRoleModes, referralRoles, resolveRegistrationReferral } from './referral-terms';
-import { calculateReferralReward, referralRewardEstimateInclude } from './referral-rewards';
+import { calculateReferralReward, referralBalanceEstimate, referralRewardEstimateInclude, type ReferralRewardTerms } from './referral-rewards';
 import { RecoverReferralPayoutDto, RequestReferralPayoutDto, SaveReferralBankDto, SaveReferralProfileDto, SaveReferralRoleDefaultDto, SaveReferralSettingsDto, TransitionReferralPayoutDto } from './referrals.dto';
 
 const MAX_AMOUNT = new Decimal('9999999999999999.99');
@@ -187,14 +187,46 @@ export class ReferralsService {
     }, { maxWait: 10000, timeout: 60000, isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
   }
 
-  private async balances(db: Prisma.TransactionClient, profileId: number) {
+  private async balances(db: Prisma.TransactionClient, profileId: number,
+    current?: { earnedAmount: Decimal; availableAmount: Decimal }) {
     const [rewards, reserved, paid] = await Promise.all([
-      db.referralReward.aggregate({ where: { profileId }, _sum: { earnedAmount: true, availableAmount: true } }),
+      current ? { _sum: current } : db.referralReward.aggregate({ where: { profileId }, _sum: { earnedAmount: true, availableAmount: true } }),
       db.referralPayout.aggregate({ where: { profileId, status: { in: ACTIVE_PAYOUTS as any } }, _sum: { amount: true } }),
       db.referralPayout.aggregate({ where: { profileId, status: 'PAID' }, _sum: { amount: true } }),
     ]);
     return referralBalances(rewards._sum.earnedAmount?.toString() ?? '0', rewards._sum.availableAmount?.toString() ?? '0',
       reserved._sum.amount?.toString() ?? '0', paid._sum.amount?.toString() ?? '0');
+  }
+
+  // Read the same targets as refreshed() in the caller's consistent snapshot.
+  // Opening the navigation bar must not register a profile or reconcile the ledger.
+  async personalBalance(db: Prisma.TransactionClient, userId: number) {
+    try {
+      await this.activeOwner(db, userId);
+    } catch (error) {
+      if (error instanceof ForbiddenException) return null;
+      throw error;
+    }
+    const profile = await db.referralProfile.findUnique({ where: { userId }, select: { id: true } });
+    if (!profile) return { available: '0.00', reserved: '0.00', pending: '0.00', adjustmentDebt: '0.00' };
+
+    let earnedAmount = new Decimal(0), availableAmount = new Decimal(0), after = 0;
+    for (;;) {
+      const rewards = await db.referralReward.findMany({
+        where: { profileId: profile.id, id: { gt: after } }, orderBy: { id: 'asc' }, take: PAGE_SIZE,
+        select: { id: true, terms: true, order: { select: { estimate: referralBalanceEstimate } } },
+      });
+      for (const reward of rewards) {
+        const result = calculateReferralReward(reward.order.estimate, reward.terms as ReferralRewardTerms);
+        earnedAmount = earnedAmount.plus(result.earnedAmount);
+        availableAmount = availableAmount.plus(result.availableAmount);
+        after = reward.id;
+      }
+      if (rewards.length < PAGE_SIZE) break;
+    }
+    const { available, reserved, pending, adjustmentDebt } =
+      await this.balances(db, profile.id, { earnedAmount, availableAmount });
+    return { available, reserved, pending, adjustmentDebt };
   }
 
   async dashboard(userId: number, referralsPage = 0, rewardsPage = 0, payoutsPage = 0) {

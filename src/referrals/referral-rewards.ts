@@ -32,6 +32,36 @@ export const referralRewardEstimateInclude = {
   pieces: { select: { rate: true, qty: true } },
 } satisfies Prisma.EstimateInclude;
 
+// Preserve the dashboard's financial inputs, active revisions and quote ordering
+// while keeping contact details, access tokens and processor references out of the balance read.
+const jobRelations = referralRewardEstimateInclude.installationJob.include;
+export const referralBalanceEstimate = {
+  omit: {
+    name: true, publicToken: true, publicTotalToken: true,
+    customerFirstName: true, customerLastName: true, customerEmail: true, customerPhone: true,
+    customerStreet: true, customerAddressLine2: true, customerCity: true, customerState: true, customerPostalCode: true,
+  },
+  include: {
+    ...referralRewardEstimateInclude,
+    payments: { omit: {
+      payerName: true, payerEmail: true, payerPhone: true, materialAcceptanceText: true,
+      stripeSessionId: true, stripePaymentIntentId: true, stripeCustomerId: true,
+      stripeMethodType: true, stripeFundingSourceGroup: true, paymentMethodLabel: true, paymentMethod: true,
+      manualReference: true, manualNote: true,
+    } },
+    installationJob: {
+      omit: { installationAddress: true, cancellationReason: true, depositTermsSnapshot: true },
+      include: {
+        ...jobRelations,
+        permit: { omit: { notes: true } },
+        appointments: { ...jobRelations.appointments, omit: { note: true, responseNote: true } },
+        quotes: { ...jobRelations.quotes, omit: { notes: true, providerCostSnapshot: true, profileRateAdjustmentsSnapshot: true },
+          include: { lines: { omit: { ruleSnapshot: true, timeSnapshot: true, rateAdjustmentSnapshot: true, description: true } } } },
+      },
+    },
+  },
+} satisfies Prisma.EstimateDefaultArgs;
+
 const rounded = (value: Decimal.Value) => new Decimal(value).toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 const nonnegative = (value: Decimal) => Decimal.max(0, value);
 

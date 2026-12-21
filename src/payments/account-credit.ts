@@ -7,6 +7,27 @@ import { partialProcessingComponents } from './custom-payment-allocation';
 import type { ProcessingComponents } from './processing-cost-snapshot';
 
 export const creditMoney = (value: number) => new Prisma.Decimal(value).div(100);
+export const activeCreditRefundStatuses = ['PENDING', 'RESERVED', 'REVIEW'];
+
+// Same totals as accountHistory without loading orders, receipts or movements.
+export async function accountCreditBalance(db: Prisma.TransactionClient, accountId: number) {
+  const lots = await db.creditLot.groupBy({
+    by: ['frozen'], where: { accountId }, _sum: { available: true },
+  });
+  if (!lots.length) return { available: '0.00', reserved: '0.00', hasHistory: false };
+  const [uses, refunds] = await Promise.all([
+    db.creditUse.aggregate({ where: { lot: { accountId }, status: 'RESERVED' }, _sum: { amount: true } }),
+    db.creditRefundRequest.aggregate({
+      where: { lot: { accountId }, status: { in: activeCreditRefundStatuses } }, _sum: { amount: true },
+    }),
+  ]);
+  return {
+    available: lots.find(lot => !lot.frozen)?._sum.available?.toFixed(2) ?? '0.00',
+    reserved: new Prisma.Decimal(uses._sum.amount ?? 0).plus(refunds._sum.amount ?? 0).toFixed(2),
+    hasHistory: true,
+  };
+}
+
 export const creditChanged = () => new ConflictException({
   code: 'PAYMENT_QUOTE_CHANGED',
   message: 'The selected balance changed. Refresh and review the updated amount before payment.',

@@ -2337,7 +2337,18 @@ export class PaymentsService {
 
   async transferCredit(actor: AuthUser, estimateId: number, dto: TransferCreditDto) {
     await this.verifyCreditSources(actor, estimateId, dto);
-    await this.prisma.$transaction(tx => transferOrderCredit(tx, actor, estimateId, dto));
+    await this.prisma.$transaction(async tx => {
+      const { recipientId, orderNumber, amount } = await transferOrderCredit(tx, actor, estimateId, dto);
+      await this.notifications.createAndSend({
+        recipientId,
+        actorId: actor.id,
+        inAppOnly: true,
+        dedupeKey: `account-credit:${dto.version}`,
+        message: `+$${amount} · #${orderNumber}\nWe added this credit to your account after a material adjustment. You can use it on future orders.`,
+        actionUrl: '/my-balance#account-credit',
+        actionLabel: 'View credit history',
+      }, tx);
+    });
     return this.readCredit(actor, estimateId);
   }
 

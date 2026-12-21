@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { buildPaymentSchedule, scheduleInclude } from '@/payment-plans/payment-schedule';
 import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger';
-import { creditAccountId, creditMoney } from './account-credit';
+import { activeCreditRefundStatuses as active, creditAccountId, creditMoney } from './account-credit';
 import { cents } from './payment-accounting';
 import { recordManualCreditRefund } from './credit-refunds';
 import type { RefundCreditDto, TransferCreditDto } from './dto/order-credit.dto';
@@ -28,7 +28,6 @@ type Project = Prisma.EstimateGetPayload<{ include: typeof projectInclude }>;
 type Receipt = Project['payments'][number]['receipts'][number];
 const money = (value: number) => creditMoney(value).toFixed(2);
 const changed = () => new ConflictException('The available credit changed. Refresh and review the balance.');
-const active = ['PENDING', 'RESERVED', 'REVIEW'];
 
 export async function accountHistory(tx: Prisma.TransactionClient, accountId: number) {
   const lots = await tx.creditLot.findMany({
@@ -189,9 +188,10 @@ async function lockDecision(tx: Prisma.TransactionClient, actor: AuthUser, estim
   if (actor.role?.name !== 'admin') throw new ForbiddenException();
   if (!dto.reason?.trim() || dto.reason.length > 500) throw new BadRequestException('Explain the credit decision.');
   await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
-  const decision = projectDecision(await loadProject(tx, estimateId));
-  if (!decision || decision.review || decision.pending || decision.version !== dto.version) throw changed();
-  return decision;
+  const project = await loadProject(tx, estimateId);
+  const decision = projectDecision(project);
+  if (!project.order || !decision || decision.review || decision.pending || decision.version !== dto.version) throw changed();
+  return { ...decision, orderNumber: project.order.number };
 }
 
 // After external refunds are reviewed (or an unsuccessful refund is
@@ -253,6 +253,7 @@ export async function transferOrderCredit(tx: Prisma.TransactionClient, actor: A
     remaining -= part;
   }
   if (remaining) throw changed();
+  return { recipientId: decision.accountId, orderNumber: decision.orderNumber, amount: money(decision.excess) };
 }
 
 export async function reserveOrderRefund(tx: Prisma.TransactionClient, actor: AuthUser, estimateId: number, dto: RefundCreditDto) {

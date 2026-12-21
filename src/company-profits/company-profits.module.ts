@@ -128,6 +128,17 @@ function statementSummary(rows: Awaited<ReturnType<typeof balances>>) {
   };
 }
 
+export async function personalEarningsBalance(db: Prisma.TransactionClient, user: AuthUser) {
+  if (!await canViewMyEarnings(db, user)) return null;
+  try {
+    const { payable, carryforward } = statementSummary(await balances(db, await hasExpenseTables(db), user));
+    return { payable, carryforward };
+  } catch (error) {
+    if (awaitingMigration(error)) return null;
+    throw error;
+  }
+}
+
 @Injectable()
 export class CompanyProfitsService {
   private readonly logger = new Logger(CompanyProfitsService.name);

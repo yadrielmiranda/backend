@@ -2,7 +2,7 @@ import { DealerEarningsBasis } from '@prisma/client';
 import { defaultPlan, planRows, type PlanDefinition, type PlanSnapshot } from '@/payment-plans/payment-plan';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
 import { changeOrderInstallments } from '@/payment-plans/change-order-installments';
-import { calculateReferralReward, referralDealerPrice, referralMaterialSettlement, referralRewardEstimateInclude, type ReferralRewardTerms } from './referral-rewards';
+import { calculateReferralReward, referralBalanceEstimate, referralDealerPrice, referralMaterialSettlement, referralRewardEstimateInclude, type ReferralRewardTerms } from './referral-rewards';
 
 const custom: ReferralRewardTerms = { version: 1, mode: 'CUSTOM_PERCENT', percent: '20' };
 const external: ReferralRewardTerms = { version: 1, mode: 'EXTERNAL_MARGIN', dealerMarkup: '0.20', dealerPriceBasis: 'SAVED_UNIT_APP_BASE' };
@@ -100,6 +100,40 @@ describe('Referral reward pricing', () => {
 });
 
 describe('Referral material payment eligibility', () => {
+  it.each([undefined, defaultPlan])('keeps the dashboard result after omitting private fields from the balance read (plan %#)', definition => {
+    const estimate = fixture(definition);
+    const selection = referralBalanceEstimate.include;
+    expect(selection.materialRevisions).toEqual(referralRewardEstimateInclude.materialRevisions);
+    expect(selection.order).toEqual(referralRewardEstimateInclude.order);
+    expect(selection.installationJob.include.quotes).toMatchObject({ orderBy: { version: 'desc' }, take: 1 });
+    const omit = (record: any, fields: object) => Object.fromEntries(
+      Object.entries(record).filter(([key]) => !(key in fields)),
+    );
+    const compare = (reason: string) => {
+      const job = estimate.installationJob;
+      const reduced = {
+        ...omit(estimate, referralBalanceEstimate.omit),
+        payments: estimate.payments.map(payment => omit(payment, selection.payments.omit)),
+        installationJob: {
+          ...omit(job, selection.installationJob.omit),
+          quotes: job.quotes.map(quote => omit(quote, selection.installationJob.include.quotes.omit)),
+        },
+      };
+      const expected = calculateReferralReward(estimate, custom);
+      expect(expected.reason).toBe(reason);
+      expect(calculateReferralReward(reduced, custom)).toEqual(expected);
+    };
+    compare('AVAILABLE');
+    Object.assign(estimate.payments[0], { netPaidBaseAmount: '1498', refundedAmount: '107', refundCreditAmount: '0' });
+    compare('PENDING_PAYMENT');
+    estimate.payments[0].refundCreditAmount = '107';
+    compare('AVAILABLE');
+    estimate.materialRevisions = [{ id: 1 }];
+    compare('PENDING_REVIEW');
+    estimate.order.status.name = 'Canceled';
+    compare('REVERSED');
+  });
+
   it('does not unlock a reward with a retained deposit or a credit from its refund', () => {
     const estimate = fixture(defaultPlan);
     estimate.installationJob.status = 'CANCELED';
