@@ -59,6 +59,7 @@ import {
 // Importación compatible con CommonJS y Stripe Node 22.
 import Stripe = require('stripe');
 import { PrismaService } from '@/prisma/prisma.service';
+import { ReconciliationBatch } from '@/common/reconciliation-batch';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
 import { isInstallationCanceled } from '@/installation/installation-flow-policy';
@@ -96,11 +97,27 @@ type PreviewSelection = {
 type SelectedPaymentContext = Awaited<ReturnType<InstallationWorkflowService['getPaymentContext']>> & CreditPrice & { installmentBalance?: Decimal };
 const paymentSelectionKey = (item: { type: PaymentType; sequence?: number }) => `${item.type}:${item.sequence}`;
 
+// Refund retries use updatedAt as a lease. Read the position without touching the row.
+function updatedWindow(after: { updatedAt: Date; id: string } | undefined, cutoff: Date) {
+  return {
+    updatedAt: { lte: cutoff },
+    ...(after && { OR: [
+      { updatedAt: { gt: after.updatedAt } },
+      { updatedAt: after.updatedAt, id: { gt: after.id } },
+    ] }),
+  };
+}
+
 @Injectable()
 export class PaymentsService {
   private readonly stripe: Stripe;
   private readonly logger = new Logger(PaymentsService.name);
   private reconciliationInProgress = false;
+  private readonly historicCheckouts = new ReconciliationBatch<{ id: number }>(20);
+  private readonly creditRefunds = new ReconciliationBatch<{ updatedAt: Date; id: string }>(30);
+  private readonly pendingRefunds = new ReconciliationBatch<{ updatedAt: Date; id: string }>(20);
+  private readonly processingCosts = new ReconciliationBatch<{ updatedAt: Date; stripeChargeId: string }>(20);
+  private readonly paidEffects = new ReconciliationBatch<{ id: number }>(100);
 
   constructor(
     private readonly prisma: PrismaService,
@@ -607,8 +624,10 @@ export class PaymentsService {
   }
 
   private async reconcilePaidPaymentEffects(): Promise<void> {
-    const candidates = await this.prisma.payment.findMany({
+    const candidates = await this.paidEffects.read(({ after, cutoff, take }) => this.prisma.payment.findMany({
       where: {
+        createdAt: { lte: cutoff },
+        ...(after && { id: { gt: after.id } }),
         estimate: { status: { name: { not: PENDING_ORDER_REVIEW } } },
         // Un reintento cerrado no elimina el abono confirmado en esa misma
         // cuota. Solo se recupera al existir una revisión de material aplicada.
@@ -692,8 +711,8 @@ export class PaymentsService {
       },
       select: { id: true },
       orderBy: { id: 'asc' },
-      take: 100,
-    });
+      take,
+    }));
 
     for (const candidate of candidates) {
       try {
@@ -810,26 +829,43 @@ export class PaymentsService {
   async reconcilePendingCheckoutSessions(): Promise<void> {
     if (this.reconciliationInProgress) return;
     this.reconciliationInProgress = true;
-
     try {
-      const pendingPayments = await this.prisma.payment.findMany({
-        where: {
-          status: PaymentStatus.PENDING,
-          stripeSessionId: { not: null },
-        },
-        select: { id: true, stripeSessionId: true },
-        orderBy: { id: 'asc' },
-      });
+      // Keep the existing sequence. An unavailable queue must not block the others.
+      await this.tryReconcile('pending checkouts', () => this.reconcileOpenCheckouts());
+      await this.tryReconcile('historic checkouts', () => this.reconcileHistoricCheckouts());
+      await this.tryReconcile('credit refund requests', () => this.reconcileCreditRefunds());
+      await this.tryReconcile('pending refunds', () => this.reconcilePendingRefunds());
+      await this.tryReconcile('processing costs', () => this.reconcileProcessingCosts());
+      await this.tryReconcile('paid payment effects', () => this.reconcilePaidPaymentEffects());
+    } finally {
+      this.reconciliationInProgress = false;
+    }
+  }
 
-      const reconciledSessions = new Set<string>();
-      for (const payment of pendingPayments) {
-        const stripeSessionId = payment.stripeSessionId;
-        if (!stripeSessionId || reconciledSessions.has(stripeSessionId)) continue;
-        reconciledSessions.add(stripeSessionId);
+  private async tryReconcile(label: string, work: () => Promise<void>) {
+    try {
+      await work();
+    } catch (error) {
+      this.logger.error(`Error reconciling ${label}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
+  private async reconcileOpenCheckouts() {
+    const pendingPayments = await this.prisma.payment.findMany({
+      where: { status: PaymentStatus.PENDING, stripeSessionId: { not: null } },
+      select: { id: true, stripeSessionId: true },
+      orderBy: { id: 'asc' },
+    });
+
+    const reconciledSessions = new Set<string>();
+    for (const payment of pendingPayments) {
+      const stripeSessionId = payment.stripeSessionId;
+      if (!stripeSessionId || reconciledSessions.has(stripeSessionId)) continue;
+      reconciledSessions.add(stripeSessionId);
+
+      await this.tryReconcile(`Payment #${payment.id}`, async () => {
         try {
-          const session =
-            await this.stripe.checkout.sessions.retrieve(stripeSessionId);
+          const session = await this.stripe.checkout.sessions.retrieve(stripeSessionId);
           if (this.isCompletedCheckout(session)) {
             const processed = await this.prisma.$transaction((tx) =>
               this.processPaidCheckoutSession(tx, session),
@@ -841,69 +877,85 @@ export class PaymentsService {
               );
             }
           } else if (session.status === 'expired') {
-            await this.closeUnpaidCheckoutSession(
-              stripeSessionId,
-              PaymentStatus.EXPIRED,
-            );
+            await this.closeUnpaidCheckoutSession(stripeSessionId, PaymentStatus.EXPIRED);
           }
-        } catch (error: unknown) {
-          const stripeError =
-            typeof error === 'object' && error !== null
-              ? (error as { code?: string })
-              : null;
-          if (stripeError?.code === 'resource_missing') {
-            await this.closeUnpaidCheckoutSession(
-              stripeSessionId,
-              PaymentStatus.EXPIRED,
-            );
-            continue;
-          }
-          this.logger.error(
-            `Error reconciling Payment #${payment.id}: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
-          );
+        } catch (error) {
+          if (error?.code !== 'resource_missing') throw error;
+          await this.closeUnpaidCheckoutSession(stripeSessionId, PaymentStatus.EXPIRED);
         }
-      }
-
-      // Recupera notificaciones perdidas de métodos antiguos y reembolsos todavía pendientes.
-      const legacy = await this.prisma.payment.findMany({ where: {
-        status: { in: [PaymentStatus.PAID, PaymentStatus.REFUNDED] }, stripeSessionId: { not: null },
-        stripeMethodType: null, amount: { gt: 0 },
-      }, select: { stripeSessionId: true }, orderBy: { id: 'asc' }, take: 20 });
-      for (const sessionId of new Set(legacy.map(p => p.stripeSessionId!))) {
-        try {
-          const session = await this.stripe.checkout.sessions.retrieve(sessionId);
-          await this.prisma.$transaction(tx => this.processPaidCheckoutSession(tx, session), { timeout: 30000 });
-        } catch (error) { this.logger.error(`Unable to reconcile historic checkout ${sessionId}: ${error instanceof Error ? error.message : String(error)}`); }
-      }
-      if (this.prisma.creditRefundRequest) {
-        const requests = await this.prisma.creditRefundRequest.findMany({
-          where: { status: { in: ['RESERVED', 'PENDING'] }, manualReference: null },
-          select: { operationId: true }, orderBy: { updatedAt: 'asc' }, take: 30,
-        });
-        for (const operationId of new Set(requests.map(r => r.operationId)))
-          await submitCreditRefunds(this.prisma, this.stripe, operationId, id => this.synchronizeStripeCharge(id));
-      }
-      const pendingRefunds = await this.prisma.paymentRefund.findMany({ where: { status: { in: ['pending', 'requires_action'] } },
-        orderBy: { updatedAt: 'asc' }, take: 20, select: { stripeChargeId: true } });
-      for (const chargeId of new Set(pendingRefunds.map(r => r.stripeChargeId))) {
-        if (!chargeId) continue;
-        try { await this.synchronizeStripeCharge(chargeId); }
-        catch (error) { this.logger.error(`Unable to reconcile pending refund for ${chargeId}: ${error instanceof Error ? error.message : String(error)}`); }
-      }
-      // Stripe puede publicar la comisión después de confirmar la captura.
-      const pendingCosts = await this.prisma.stripeProcessingCost.findMany({
-        where: { status: 'PENDING' }, orderBy: { updatedAt: 'asc' }, take: 20,
-        select: { stripeChargeId: true },
       });
-      for (const cost of pendingCosts) {
-        try { await this.synchronizeStripeCharge(cost.stripeChargeId); }
-        catch { this.logger.warn(`Processing cost reconciliation pending for ${cost.stripeChargeId}.`); }
-      }
-      await this.reconcilePaidPaymentEffects();
-    } finally {
-      this.reconciliationInProgress = false;
+    }
+  }
+
+  private async reconcileHistoricCheckouts() {
+    const legacy = await this.historicCheckouts.read(({ after, cutoff, take }) => this.prisma.payment.findMany({
+      where: {
+        status: { in: [PaymentStatus.PAID, PaymentStatus.REFUNDED] }, stripeSessionId: { not: null },
+        stripeMethodType: null, amount: { gt: 0 }, createdAt: { lte: cutoff },
+        ...(after && { id: { gt: after.id } }),
+      },
+      select: { id: true, stripeSessionId: true }, orderBy: { id: 'asc' }, take,
+    }));
+    for (const sessionId of new Set(legacy.map(p => p.stripeSessionId!))) {
+      await this.tryReconcile(`historic checkout ${sessionId}`, async () => {
+        const session = await this.stripe.checkout.sessions.retrieve(sessionId);
+        await this.prisma.$transaction(tx => this.processPaidCheckoutSession(tx, session), { timeout: 30000 });
+      });
+    }
+  }
+
+  private async reconcileCreditRefunds() {
+    if (!this.prisma.creditRefundRequest) return;
+    const requests = await this.creditRefunds.read(({ after, cutoff, take }) =>
+      this.prisma.creditRefundRequest.findMany({
+        where: {
+          status: { in: ['RESERVED', 'PENDING'] }, manualReference: null,
+          ...updatedWindow(after, cutoff),
+        },
+        select: { id: true, updatedAt: true, operationId: true },
+        orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }], take,
+      }),
+    );
+    for (const operationId of new Set(requests.map(r => r.operationId))) {
+      await this.tryReconcile(`credit refund operation ${operationId}`, () =>
+        submitCreditRefunds(this.prisma, this.stripe, operationId, id => this.synchronizeStripeCharge(id)),
+      );
+    }
+  }
+
+  private async reconcilePendingRefunds() {
+    const refunds = await this.pendingRefunds.read(({ after, cutoff, take }) => this.prisma.paymentRefund.findMany({
+      where: {
+        status: { in: ['pending', 'requires_action'] }, stripeChargeId: { not: null },
+        ...updatedWindow(after, cutoff),
+      },
+      select: { id: true, updatedAt: true, stripeChargeId: true },
+      orderBy: [{ updatedAt: 'asc' }, { id: 'asc' }], take,
+    }));
+    for (const chargeId of new Set(refunds.map(r => r.stripeChargeId))) {
+      if (!chargeId) continue;
+      await this.tryReconcile(`pending refund for ${chargeId}`, () => this.synchronizeStripeCharge(chargeId));
+    }
+  }
+
+  // Stripe puede publicar la comisión después de confirmar la captura.
+  private async reconcileProcessingCosts() {
+    const costs = await this.processingCosts.read(({ after, cutoff, take }) =>
+      this.prisma.stripeProcessingCost.findMany({
+        where: {
+          status: 'PENDING', updatedAt: { lte: cutoff },
+          ...(after && { OR: [
+            { updatedAt: { gt: after.updatedAt } },
+            { updatedAt: after.updatedAt, stripeChargeId: { gt: after.stripeChargeId } },
+          ] }),
+        },
+        select: { updatedAt: true, stripeChargeId: true },
+        orderBy: [{ updatedAt: 'asc' }, { stripeChargeId: 'asc' }], take,
+      }),
+    );
+    for (const cost of costs) {
+      try { await this.synchronizeStripeCharge(cost.stripeChargeId); }
+      catch { this.logger.warn(`Processing cost reconciliation pending for ${cost.stripeChargeId}.`); }
     }
   }
 

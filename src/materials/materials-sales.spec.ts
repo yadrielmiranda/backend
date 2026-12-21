@@ -1007,6 +1007,59 @@ describe('Material sales and verified payments', () => {
     expect(f.db.materialSale.findMany.mock.calls[0][0].where).not.toHaveProperty('createdById');
   });
 
+  it('passes a full batch of uncertain reservations, including ties, then retries them on the next sweep', async () => {
+    const f = fixture();
+    const first = f.pending();
+    const sales = Array.from({ length: 53 }, (_, index) => {
+      const id = index + 1;
+      const payment = id === 1 ? first : { ...first, id: id + 10, saleId: id, stripeSessionId: `cs_test_${id}` };
+      return { ...f.sale, id, expiresAt: new Date(id === 53 ? 2000 : 1000), payments: id <= 50 ? [payment] : [] };
+    });
+    f.db.materialSale.findMany.mockImplementation(async ({ where, take }) => {
+      return sales.filter(sale =>
+        sale.status === where.status && sale.paidAmount.eq(where.paidAmount) && sale.expiresAt <= where.expiresAt.lte &&
+        (!where.OR || where.OR.some(after => after.expiresAt.gt
+          ? sale.expiresAt > after.expiresAt.gt
+          : sale.expiresAt.getTime() === after.expiresAt.getTime() && sale.id > after.id.gt)),
+      ).slice(0, take).map(({ id, expiresAt }) => ({ id, expiresAt }));
+    });
+    f.db.materialSale.findUnique.mockImplementation(async ({ where }) => sales[where.id - 1]);
+    f.db.materialSale.update.mockImplementation(async ({ where, data }) => Object.assign(sales[where.id - 1], data));
+    const sessions = f.stripe.checkout.sessions;
+    sessions.retrieve.mockRejectedValue(new Error('Unavailable'));
+
+    await f.service.expireUnpaidOnlineOrders();
+    expect(sessions.retrieve).toHaveBeenCalledTimes(50);
+    expect(f.db.materialSale.update).not.toHaveBeenCalled();
+
+    await f.service.expireUnpaidOnlineOrders();
+    expect(sessions.retrieve).toHaveBeenCalledTimes(50);
+    expect(sales.slice(0, 50).every(sale => sale.status === 'CONFIRMED')).toBe(true);
+    expect(sales.slice(50).map(sale => sale.status)).toEqual(['CANCELED', 'CANCELED', 'CANCELED']);
+    expect(f.db.materialSale.findMany.mock.calls[0][0].orderBy).toEqual([{ expiresAt: 'asc' }, { id: 'asc' }]);
+
+    sessions.retrieve.mockResolvedValueOnce(f.session({ status: 'expired', payment_status: 'unpaid' }));
+    await f.service.expireUnpaidOnlineOrders();
+    expect(first.status).toBe('EXPIRED');
+    expect(sales[0].status).toBe('CANCELED');
+    expect(sales.slice(1, 50).every(sale => sale.status === 'CONFIRMED')).toBe(true);
+    expect(f.db.materialSale.update).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps a reservation when the checkout is paid during expiration', async () => {
+    const f = fixture();
+    f.sale.expiresAt = new Date(0);
+    const payment = f.pending();
+    f.stripe.checkout.sessions.retrieve.mockResolvedValueOnce(f.session({ status: 'open', payment_status: 'unpaid' })).mockResolvedValueOnce(f.session());
+    f.stripe.checkout.sessions.expire.mockRejectedValue(new Error('Session already completed'));
+    await f.service.expireUnpaidOnlineOrders();
+    expect(payment.status).toBe('PAID');
+    expect(f.sale.status).toBe('CONFIRMED');
+    expect(f.sale.paidAmount.eq(100)).toBe(true);
+    expect(f.sale.expiresAt).toBeNull();
+    expect(f.inventory.lockProducts).not.toHaveBeenCalled();
+  });
+
   it('preserves staff sales with no expiry and online orders whose Stripe status is uncertain', async () => {
     const staff = fixture();
     await staff.service.expireUnpaidOnlineOrders();

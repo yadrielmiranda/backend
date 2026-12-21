@@ -369,6 +369,180 @@ describe('PaymentsService reconciliation', () => {
     };
   }
 
+  describe('scheduled reconciliation', () => {
+    function worker() {
+      const prisma = {
+        $transaction: jest.fn(),
+        payment: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
+        creditRefundRequest: { findMany: jest.fn().mockResolvedValue([]), updateMany: jest.fn() },
+        paymentRefund: { findMany: jest.fn().mockResolvedValue([]) },
+        stripeProcessingCost: { findMany: jest.fn().mockResolvedValue([]) },
+      };
+      const service = new PaymentsService(prisma as never, config, {} as never, notifications as never);
+      jest.spyOn(service['logger'], 'error').mockImplementation(() => undefined);
+      jest.spyOn(service['logger'], 'warn').mockImplementation(() => undefined);
+      const sync = jest.spyOn(service as any, 'synchronizeStripeCharge').mockResolvedValue(undefined);
+      const retrieve = jest.spyOn(service['stripe'].checkout.sessions, 'retrieve').mockResolvedValue({
+        status: 'open', payment_status: 'unpaid',
+      } as Stripe.Response<Stripe.Checkout.Session>);
+      return { service, prisma, sync, retrieve };
+    }
+
+    it('moves past 20 failing historic checkouts and 100 unchanged payments independently, then retries', async () => {
+      const { service, prisma, retrieve } = worker();
+      const payments = Array.from({ length: 101 }, (_, i) => ({ id: i + 1, stripeSessionId: 'cs_' + (i + 1) }));
+      prisma.payment.findMany.mockImplementation(async ({ where, take }) => {
+        if (where.status === PaymentStatus.PENDING) return [];
+        const rows = where.stripeMethodType === null ? payments.slice(0, 21) : payments;
+        return rows.filter(p => p.id > (where.id?.gt ?? 0)).slice(0, take);
+      });
+      retrieve.mockRejectedValue(new Error('Unavailable'));
+      const tx = {
+        $queryRaw: jest.fn(),
+        payment: { findUnique: jest.fn(async ({ where }) => materialPayment({ id: where.id })) },
+        eventLog: { create: jest.fn() },
+      };
+      prisma.$transaction.mockImplementation(work => work(tx));
+      const repair = jest.spyOn(service as any, 'repairPaidPaymentEffects')
+        .mockImplementation(async (_tx, payment: { id: number }) => payment.id === 101);
+
+      await service.reconcilePendingCheckoutSessions();
+      expect(retrieve).toHaveBeenCalledTimes(20);
+      expect(repair).toHaveBeenCalledTimes(100);
+      expect(tx.eventLog.create).not.toHaveBeenCalled();
+      await service.reconcilePendingCheckoutSessions();
+      expect(retrieve).toHaveBeenLastCalledWith('cs_21');
+      expect(tx.eventLog.create).toHaveBeenCalledWith({ data: expect.objectContaining({ entityId: 101 }) });
+      await service.reconcilePendingCheckoutSessions();
+      expect(retrieve).toHaveBeenNthCalledWith(22, 'cs_1');
+      expect(repair).toHaveBeenNthCalledWith(102, tx, expect.objectContaining({ id: 1 }));
+      expect(tx.eventLog.create).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['creditRefundRequest', 30, 'id'],
+      ['paymentRefund', 20, 'id'],
+      ['stripeProcessingCost', 20, 'stripeChargeId'],
+    ] as const)('rotates %s by timestamp and key despite ties and failures', async (queue, size, key) => {
+      const { service, prisma, sync } = worker();
+      const attempts: string[] = [];
+      const rows = Array.from({ length: size + 2 }, (_, index) => {
+        const id = String(index + 1).padStart(2, '0');
+        return { id, operationId: id, stripeChargeId: id, updatedAt: new Date(index <= size ? 1000 : 2000) };
+      });
+      const find = prisma[queue].findMany;
+      find.mockImplementation(async ({ where, take }) => {
+        if (where.operationId) {
+          attempts.push(where.operationId);
+          throw new Error('Operation unavailable');
+        }
+        return rows.filter(row => row.updatedAt <= where.updatedAt.lte && (!where.OR || where.OR.some(part =>
+          part.updatedAt.gt ? row.updatedAt > part.updatedAt.gt :
+            +row.updatedAt === +part.updatedAt && row[key] > part[key].gt,
+        ))).slice(0, take);
+      });
+      sync.mockImplementation(async (id: string) => {
+        attempts.push(id);
+        throw new Error('Charge unavailable');
+      });
+
+      await service.reconcilePendingCheckoutSessions();
+      expect(find.mock.calls[0][0].orderBy).toEqual([{ updatedAt: 'asc' }, { [key]: 'asc' }]);
+      expect(attempts).toEqual(rows.slice(0, size).map(r => r.id));
+      await service.reconcilePendingCheckoutSessions();
+      expect(attempts).toEqual(rows.map(r => r.id));
+      await service.reconcilePendingCheckoutSessions();
+      expect(attempts.slice(size + 2)).toEqual(rows.slice(0, size).map(r => r.id));
+    });
+
+    it('keeps the cutoff and position on a failed page, then wraps an exact batch without an idle tick', async () => {
+      const { service, prisma, sync } = worker();
+      const find = prisma.paymentRefund.findMany;
+      const rows = Array.from({ length: 20 }, (_, i) => ({
+        id: 'refund-' + i, stripeChargeId: 'ch_' + i, updatedAt: new Date(1000),
+      }));
+      find.mockResolvedValueOnce(rows).mockRejectedValueOnce(new Error('Temporary outage'))
+        .mockResolvedValueOnce([]).mockResolvedValueOnce(rows);
+      jest.useFakeTimers();
+      try {
+        await service.reconcilePendingCheckoutSessions();
+        jest.advanceTimersByTime(300000);
+        await service.reconcilePendingCheckoutSessions();
+        expect(sync).toHaveBeenCalledTimes(20);
+        jest.advanceTimersByTime(300000);
+        await service.reconcilePendingCheckoutSessions();
+        const [first, failed, retry, wrapped] = find.mock.calls.map(([q]) => q.where);
+        expect(failed.updatedAt).toEqual(first.updatedAt);
+        expect(failed.OR).toContainEqual({ updatedAt: rows[19].updatedAt, id: { gt: rows[19].id } });
+        expect(retry).toEqual(failed);
+        expect(wrapped.OR).toBeUndefined();
+        expect(+wrapped.updatedAt.lte).toBeGreaterThan(+first.updatedAt.lte);
+        expect(sync).toHaveBeenCalledTimes(40);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('continues to the next distinct refund operation and later jobs after an operation lookup fails', async () => {
+      const { service, prisma, sync } = worker();
+      const updatedAt = new Date();
+      prisma.creditRefundRequest.findMany
+        .mockResolvedValueOnce(['op1', 'op2', 'op2'].map((operationId, i) => ({ id: String(i), operationId, updatedAt })))
+        .mockRejectedValueOnce(new Error('Unable to read op1'))
+        .mockResolvedValueOnce([{
+          id: '1', status: 'PENDING', stripeRefundId: 're_2', receipt: { stripeChargeId: 'ch_2' },
+        }]);
+      prisma.paymentRefund.findMany.mockResolvedValue([{ id: 're_3', stripeChargeId: 'ch_3', updatedAt }]);
+      prisma.stripeProcessingCost.findMany.mockResolvedValue([{ stripeChargeId: 'ch_4', updatedAt }]);
+
+      await service.reconcilePendingCheckoutSessions();
+
+      expect(prisma.creditRefundRequest.findMany.mock.calls.slice(1).map(([query]) => query.where.operationId))
+        .toEqual(['op1', 'op2']);
+      expect(sync.mock.calls).toEqual([['ch_2'], ['ch_3'], ['ch_4']]);
+      expect(prisma.payment.findMany).toHaveBeenCalledTimes(3);
+    });
+
+    it.each(['pending', 'legacy', 'creditRefundRequest', 'paymentRefund', 'stripeProcessingCost'] as const)(
+      'still runs the other batches when the %s lookup fails',
+      async batch => {
+        const { service, prisma } = worker();
+        const failure = new Error('Batch unavailable');
+        if (batch === 'pending') prisma.payment.findMany.mockRejectedValueOnce(failure);
+        else if (batch === 'legacy') prisma.payment.findMany.mockResolvedValueOnce([]).mockRejectedValueOnce(failure);
+        else prisma[batch].findMany.mockRejectedValueOnce(failure);
+
+        await service.reconcilePendingCheckoutSessions();
+
+        expect(prisma.creditRefundRequest.findMany).toHaveBeenCalledTimes(1);
+        expect(prisma.paymentRefund.findMany).toHaveBeenCalledTimes(1);
+        expect(prisma.stripeProcessingCost.findMany).toHaveBeenCalledTimes(1);
+        expect(prisma.payment.findMany).toHaveBeenCalledTimes(3);
+        expect(prisma.payment.findMany).toHaveBeenLastCalledWith(expect.objectContaining({
+          where: expect.objectContaining({ OR: expect.arrayContaining([expect.objectContaining({ type: PaymentType.MATERIAL })]) }),
+        }));
+      },
+    );
+
+    it('continues after a missing session fails to close, without repeating sessions or overlapping runs', async () => {
+      const { service, prisma, retrieve } = worker();
+      prisma.payment.findMany.mockResolvedValueOnce([
+        { id: 1, stripeSessionId: 'cs_missing' }, { id: 2, stripeSessionId: 'cs_missing' },
+        { id: 3, stripeSessionId: 'cs_open' },
+      ]);
+      retrieve.mockRejectedValueOnce({ code: 'resource_missing' });
+      prisma.payment.updateMany.mockRejectedValueOnce(new Error('Unable to close session'));
+
+      await Promise.all([service.reconcilePendingCheckoutSessions(), service.reconcilePendingCheckoutSessions()]);
+
+      expect(prisma.payment.updateMany).toHaveBeenCalledTimes(1);
+      expect(retrieve.mock.calls).toEqual([['cs_missing'], ['cs_open']]);
+      expect(prisma.payment.findMany).toHaveBeenCalledTimes(3);
+      await service.reconcilePendingCheckoutSessions();
+      expect(prisma.payment.findMany).toHaveBeenCalledTimes(6);
+    });
+  });
+
   it('limits automatic repairs to paid or revised contributions and excludes canceled installations from permit repairs', async () => {
     const payment = { findMany: jest.fn().mockResolvedValue([]) };
     const prisma = {

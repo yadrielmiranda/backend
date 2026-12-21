@@ -5,6 +5,7 @@ import { MaterialPayment, PaymentMethod, Prisma } from '@prisma/client';
 import Stripe = require('stripe');
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { PrismaService } from '@/prisma/prisma.service';
+import { ReconciliationBatch } from '@/common/reconciliation-batch';
 import { NotificationsService } from '@/notifications/notifications.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { MaterialsInventoryService } from './materials-inventory.service';
@@ -62,6 +63,7 @@ const accountCustomerName = (account: { firstName?: string | null; lastName?: st
 export class MaterialsSalesService {
   private stripeClient?: Stripe;
   private expiring = false;
+  private readonly expiredReservations = new ReconciliationBatch<{ expiresAt: Date; id: number }>(50);
   constructor(private readonly prisma: PrismaService, private readonly config: ConfigService, private readonly inventory: MaterialsInventoryService, private readonly notifications: NotificationsService, private readonly saleEmails: MaterialSaleEmailService) {}
 
   private transaction<T>(work: (tx: Prisma.TransactionClient) => Promise<T>) {
@@ -369,7 +371,20 @@ export class MaterialsSalesService {
     if (this.expiring) return;
     this.expiring = true;
     try {
-      const expired = await this.prisma.materialSale.findMany({ where: { status: 'CONFIRMED', paidAmount: 0, expiresAt: { lte: new Date() } }, select: { id: true }, take: 50, orderBy: { expiresAt: 'asc' } });
+      const expired = await this.expiredReservations.read(({ after, cutoff, take }) =>
+        this.prisma.materialSale.findMany({
+          where: {
+            status: 'CONFIRMED', paidAmount: 0, expiresAt: { lte: cutoff },
+            ...(after && { OR: [
+              { expiresAt: { gt: after.expiresAt } },
+              { expiresAt: after.expiresAt, id: { gt: after.id } },
+            ] }),
+          },
+          select: { id: true, expiresAt: true },
+          orderBy: [{ expiresAt: 'asc' }, { id: 'asc' }],
+          take,
+        }),
+      );
       for (const item of expired) {
         try {
           // A reservation is released only after every provider checkout has a terminal state.
