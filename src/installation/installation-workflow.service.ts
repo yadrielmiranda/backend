@@ -448,6 +448,29 @@ function startDeliveryOverride<T extends InstallationDelivery>(deliveries: reado
     delivery.status !== DeliveryStatus.CANCELED);
 }
 
+function assertStartDelivery(order: {
+  status: { name: string };
+  fulfillmentMethod: OrderFulfillmentMethod;
+  deliveries: readonly (InstallationDelivery & { id: number })[];
+}) {
+  const deliveryOverride = startDeliveryOverride(order.deliveries);
+  if (deliveryOverride && !paymentIsCovered(deliveryOverride.payment)) {
+    throw new BadRequestException(
+      'The delivery charge must be paid before installation can start.',
+    );
+  }
+  const deliveredBeforeInstallation = order.status.name === 'Delivered';
+  const deliveredWithInstallation =
+    ['Preparing for pickup', 'Ready to pick up'].includes(order.status.name) &&
+    order.fulfillmentMethod === OrderFulfillmentMethod.INSTALLATION_DELIVERY;
+  if (!deliveredBeforeInstallation && !deliveredWithInstallation) {
+    throw new BadRequestException(
+      'The order must be delivered beforehand or assigned to delivery with installation.',
+    );
+  }
+  return deliveryOverride;
+}
+
 function legacyStartCovered(job: InstallationReviewJob, approvedQuote: InstallationReviewJob['quotes'][number]) {
   const paid = installationPaymentCredits(job.payments.filter(payment =>
     payment.status === PaymentStatus.PAID || payment.netPaidBaseAmount != null));
@@ -1688,14 +1711,25 @@ export class InstallationWorkflowService {
     };
   }
 
-  private async requireActiveInstallation(jobId: number, tx: PrismaTransactionClient, checkStage = false) {
+  private async requireActiveInstallation(jobId: number, tx: PrismaTransactionClient, transition?: 'start' | 'complete') {
     // Leer de nuevo bajo el mismo bloqueo del estimado que utilizan el cierre y la cancelación.
     const job = await tx.installationJob.findUnique({
       where: { id: jobId },
       select: {
         estimateId: true, status: true, canceledAt: true, completedAt: true,
-        estimate: { select: { order: { select: installationOrderSelect } } },
-        quotes: checkStage && { orderBy: { version: 'desc' }, take: 1, select: { id: true, status: true } },
+        estimate: { select: { order: {
+          select: {
+            ...installationOrderSelect,
+            fulfillmentMethod: transition === 'start',
+            deliveries: transition === 'start' && {
+              where: { type: DeliveryType.INSTALLATION_OVERRIDE, status: { not: DeliveryStatus.CANCELED } },
+              orderBy: { sequence: 'asc' },
+              take: 1,
+              select: { id: true, type: true, status: true, payment: true },
+            },
+          },
+        } } },
+        quotes: Boolean(transition) && { orderBy: { version: 'desc' }, take: 1, select: { id: true, status: true } },
       },
     });
     if (!job) throw new NotFoundException('Installation job not found.');
@@ -5495,24 +5529,7 @@ export class InstallationWorkflowService {
         'The material order is required before installation can start.',
       );
     }
-    const deliveryOverride = startDeliveryOverride(order.deliveries);
-    if (
-      deliveryOverride &&
-      !paymentIsCovered(deliveryOverride.payment)
-    ) {
-      throw new BadRequestException(
-        'The delivery charge must be paid before installation can start.',
-      );
-    }
-    const deliveredBeforeInstallation = order.status.name === 'Delivered';
-    const deliveredWithInstallation =
-      ['Preparing for pickup', 'Ready to pick up'].includes(order.status.name) &&
-      order.fulfillmentMethod === OrderFulfillmentMethod.INSTALLATION_DELIVERY;
-    if (!deliveredBeforeInstallation && !deliveredWithInstallation) {
-      throw new BadRequestException(
-        'The order must be delivered beforehand or assigned to delivery with installation.',
-      );
-    }
+    assertStartDelivery(order);
 
     const approvedQuote = job.quotes.find(
       (quote) => quote.status === InstallationQuoteStatus.APPROVED,
@@ -5528,12 +5545,14 @@ export class InstallationWorkflowService {
     }
 
     await this.withAgreementJobTransaction(jobId, async (tx) => {
-      const current = await this.requireActiveInstallation(jobId, tx, true);
+      await tx.$queryRaw`SELECT id FROM \`Order\` WHERE id = ${order.id} FOR UPDATE`;
+      const current = await this.requireActiveInstallation(jobId, tx, 'start');
       const currentPermit = await tx.installationPermit.findUnique({ where: { jobId } });
       if (currentPermit && currentPermit.status !== InstallationPermitStatus.APPROVED) {
         throw new BadRequestException('The company-managed permit must be approved before installation can start.');
       }
       this.assertInstallationStage(current, job);
+      const deliveryOverride = assertStartDelivery(current.estimate.order);
       await assertScheduleMilestone(tx, job.estimateId, 'INSTALL');
       const inProgress = await tx.orderStatus.findUnique({
         where: { name: 'Installation in progress' },
@@ -5604,7 +5623,7 @@ export class InstallationWorkflowService {
       );
     }
     await this.withAgreementJobTransaction(jobId, async (tx) => {
-      const current = await this.requireActiveInstallation(jobId, tx, true);
+      const current = await this.requireActiveInstallation(jobId, tx, 'complete');
       this.assertInstallationStage(current, job);
       const installed = await tx.orderStatus.findUnique({
         where: { name: 'Installed' },

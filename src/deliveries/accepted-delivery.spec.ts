@@ -333,6 +333,28 @@ describe('Concurrent fulfillment choices', () => {
     expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(first === 'STANDARD' ? 1 : 0);
   });
 
+  it.each([
+    ['INSTALLATION_OVERRIDE', 'Ready to pick up', true],
+    ['PRE_DELIVERY', 'Preparing for pickup', true],
+    ['INSTALLATION_OVERRIDE', 'Preparing for pickup', false],
+    ['PRE_DELIVERY', 'Ready to pick up', false],
+  ] as const)('rejects %s if installation starts during route calculation (%s, selection: %s)', async (type, stage, modern) => {
+    const f = fixture(modern);
+    f.order.status.name = stage;
+    f.order.fulfillmentMethod = 'INSTALLATION_DELIVERY';
+    f.order.estimate.installationJob = { status: 'SCHEDULED' };
+    if (modern) Object.assign(f.order.estimateFulfillment, { choice: 'INSTALLATION', quote: null });
+    f.race(() => {
+      f.order.status.name = 'Installation in progress';
+      f.order.estimate.installationJob.status = 'IN_PROGRESS';
+    });
+    await expect(f.service.createDelivery(40, { type, internalReason: 'Requested by customer' }, admin))
+      .rejects.toBeInstanceOf(ConflictException);
+    expect(f.order.status.name).toBe('Installation in progress');
+    expect(f.db.orderDelivery.create).not.toHaveBeenCalled();
+    expect(f.db.order.update).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])('keeps only the first legacy selection (pickup first: %s)', async pickupFirst => {
     const f = fixture(false);
     const pickup = () => f.service.selectPickup(40, customer);

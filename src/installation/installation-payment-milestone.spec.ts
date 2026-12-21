@@ -265,7 +265,7 @@ describe('Installation scheduling follows the payment plan', () => {
   });
 });
 
-describe('Installation changes while another request closes the job', () => {
+describe('Concurrent installation changes', () => {
   const staff = { user: admin } as never;
   const owner = { user: { id: 7, role: { name: 'client' } } } as never;
   const closed = { status: 409, response: { code: 'INSTALLATION_CLOSED' } };
@@ -302,6 +302,97 @@ describe('Installation changes while another request closes the job', () => {
     expect(notifications.createAndSend).not.toHaveBeenCalled();
     expect(notifications.createAndSendToRoles).not.toHaveBeenCalled();
   }
+
+  describe.each([true, false])('delivery at installation start (payment plan: %s)', planned => {
+    function scheduled() {
+      const f = activeJob('SCHEDULED');
+      const { job, estimate, tx } = f;
+      if (!planned) {
+        estimate.paymentPlanSnapshot = null;
+        job.payments = estimate.payments = [
+          { type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250.00' },
+          { type: 'INSTALLATION', status: 'PAID', baseAmount: '200.00' },
+        ];
+        tx.payment = { findMany: jest.fn(async () => job.payments) };
+      }
+      tx.orderDelivery = { update: jest.fn() };
+      const start = () => f.controller.start(job.id, staff);
+      return { ...f, order: estimate.order, start };
+    }
+
+    const paid = { status: 'PAID', originalBaseAmount: '300', netPaidBaseAmount: '300' };
+    const charge = { id: 51, type: 'INSTALLATION_OVERRIDE', status: 'READY_TO_SCHEDULE', payment: paid };
+
+    it.each([
+      ['new unpaid charge', null],
+      ['partial refund', { ...paid, netPaidBaseAmount: '250', refundedAmount: '50' }],
+      ['refund under review', { ...paid, refundReviewPending: true }],
+    ] as const)('blocks a %s saved before the start acquires the lock', async (_, payment) => {
+      const f = scheduled();
+      if (payment) f.order.deliveries = [charge];
+      f.onLock(() => {
+        f.order.deliveries = [{ ...charge, status: payment ? charge.status : 'PAYMENT_DUE', payment }];
+      });
+      await expect(f.start()).rejects.toThrow('delivery charge must be paid before installation');
+      expect(f.job.status).toBe('SCHEDULED');
+      expect(f.job.appointments[0].status).toBe('ACCEPTED');
+      expect(f.tx.orderDelivery.update).not.toHaveBeenCalled();
+      expectNoChanges(f);
+    });
+
+    it.each([false, true])('waits for a newly selected pre-delivery to be completed (paid: %s)', async isPaid => {
+      const f = scheduled();
+      f.order.status.name = 'Preparing for pickup';
+      f.onLock(() => {
+        f.order.fulfillmentMethod = 'COMPANY_DELIVERY';
+        f.order.deliveries = [{
+          ...charge, type: 'PRE_DELIVERY', status: isPaid ? charge.status : 'PAYMENT_DUE', payment: isPaid ? paid : null,
+        }];
+      });
+      await expect(f.start()).rejects.toThrow('The order must be delivered beforehand');
+      expectNoChanges(f);
+      f.order.status.name = 'Delivered';
+      Object.assign(f.order.deliveries[0], { status: 'COMPLETED', payment: paid });
+      f.order.deliveries.push({ id: 52, type: 'REDELIVERY', status: 'PAYMENT_DUE', payment: null });
+      await expect(f.start()).resolves.toMatchObject({ status: 'IN_PROGRESS' });
+      expect(f.tx.orderDelivery.update).not.toHaveBeenCalled();
+    });
+
+    it.each([paid, { ...paid, netPaidBaseAmount: '250', refundedAmount: '50', refundCreditAmount: '50' }])(
+      'completes a newly covered charge exactly once (net $netPaidBaseAmount)', async payment => {
+        const f = scheduled();
+        f.onLock(() => { f.order.deliveries = [{ ...charge, payment }]; });
+        await expect(f.start()).resolves.toMatchObject({ status: 'IN_PROGRESS' });
+        expect(f.tx.orderDelivery.update).toHaveBeenCalledTimes(1);
+        expect(f.tx.orderDelivery.update).toHaveBeenCalledWith({
+          where: { id: charge.id }, data: { status: 'COMPLETED', completedAt: expect.any(Date) },
+        });
+        expect(f.tx.eventLog.create).toHaveBeenCalledTimes(1);
+        expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it('only completes the replacement charge when the original charge was canceled', async () => {
+      const f = scheduled();
+      f.order.deliveries = [charge];
+      f.onLock(() => {
+        f.order.deliveries = [{ ...charge, status: 'CANCELED' }, { ...charge, id: 52 }];
+      });
+      await f.start();
+      expect(f.tx.orderDelivery.update).toHaveBeenCalledTimes(1);
+      expect(f.tx.orderDelivery.update).toHaveBeenCalledWith({
+        where: { id: 52 }, data: { status: 'COMPLETED', completedAt: expect.any(Date) },
+      });
+    });
+
+    it.each(['CANCELED', 'COMPLETED'])('does not overwrite a charge that became %s', async status => {
+      const f = scheduled();
+      f.order.deliveries = [charge];
+      f.onLock(() => { f.order.deliveries = [{ ...charge, status }]; });
+      await expect(f.start()).resolves.toMatchObject({ status: 'IN_PROGRESS' });
+      expect(f.tx.orderDelivery.update).not.toHaveBeenCalled();
+    });
+  });
 
   it.each([
     ['addLine', 'IN_PROGRESS', 'APPROVED'],
