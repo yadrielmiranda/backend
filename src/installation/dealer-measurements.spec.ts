@@ -6,6 +6,8 @@ import {
   Prisma,
 } from '@prisma/client';
 import { InstallationWorkflowService } from './installation-workflow.service';
+import { InstallationWorkflowController } from './installation-workflow.controller';
+import { defaultPlan } from '@/payment-plans/payment-plan';
 import { PaymentsService } from '@/payments/payments.service';
 
 const admin = { id: 1, role: { name: 'admin' } } as const;
@@ -635,6 +637,88 @@ describe('Accepting dealer measurements without deposit or site visit', () => {
   });
 });
 
+
+describe('Dealer controls after the company submits a permit', () => {
+  const dealerRequest = { user: dealer } as never;
+  const adminRequest = { user: admin } as never;
+  const changeManager = { ...confirmedAddress, permitRequested: false };
+  const locked = { status: 409, response: { code: 'PERMIT_MANAGEMENT_LOCKED' } };
+
+  function plannedRequest() {
+    const f = fixture();
+    f.estimate.paymentPlanSnapshot = { version: 1, planId: 1, name: 'Test', definition: defaultPlan };
+    f.tx.$queryRaw.mockResolvedValue([{ id: f.estimate.id, paymentPlanSnapshot: f.estimate.paymentPlanSnapshot }]);
+    f.job.permit = { status: 'PAYMENT_PENDING', permitFeeSnapshot: new Prisma.Decimal(1500), cityFee: null };
+    f.tx.installationPermit.update = jest.fn(async ({ data }) =>
+      Object.assign(f.job.permit, data, { updatedAt: new Date() }));
+    return { ...f, controller: new InstallationWorkflowController(f.workflow) };
+  }
+
+  it.each([
+    ['INTERNAL', false], ['EXTERNAL', false], ['INTERNAL', true], ['EXTERNAL', true],
+  ] as const)('protects an unpaid %s request (waived: %s) after admin submission', async (mode, waived) => {
+    const f = plannedRequest();
+    f.estimate.user.dealerMode = f.estimate.dealerModeSnapshot = mode;
+    if (waived) await f.workflow.acceptDealerMeasurements(f.job.id, admin);
+    const { id } = f.job;
+    const stage = f.job.status;
+    const submission = { status: 'SUBMITTED' } as const;
+    await expect(f.controller.findByEstimate(f.estimate.id, dealerRequest))
+      .resolves.toMatchObject({ permitManagementLocked: false });
+    await expect(f.controller.updatePermit(id, submission, dealerRequest)).rejects.toThrow('Only company staff');
+    expect(f.tx.installationPermit.update).not.toHaveBeenCalled();
+    await expect(f.controller.updatePermit(id, submission, adminRequest))
+      .resolves.toMatchObject({ permitManagementLocked: false, permit: { status: 'SUBMITTED' } });
+    await expect(f.controller.findByEstimate(f.estimate.id, dealerRequest))
+      .resolves.toMatchObject({ permitManagementLocked: true });
+    await expect(f.controller.updateInstallationRequest(id, changeManager, dealerRequest)).rejects.toMatchObject(locked);
+    await expect(f.controller.cancelInstallation(id, {}, dealerRequest)).rejects.toMatchObject(locked);
+    expect(f.tx.installationQuoteCoverageSnapshot.upsert).not.toHaveBeenCalled();
+    expect(f.tx.installationPermit.delete).not.toHaveBeenCalled();
+    expect(f.tx.installationJob.delete).not.toHaveBeenCalled();
+    await expect(f.controller.updateInstallationRequest(id, { ...confirmedAddress, permitRequested: true }, dealerRequest))
+      .resolves.toMatchObject({ status: stage, permitManagementLocked: true, permit: { status: 'SUBMITTED' } });
+    expect(f.estimate.payments).toEqual([]);
+  });
+
+  it.each(['CHANGES_REQUIRED', 'REJECTED', 'APPROVED'] as const)(
+    'keeps the lock for %s even without a recorded submission date', async status => {
+      const f = plannedRequest();
+      f.job.permit.status = status;
+      if (status === 'APPROVED') f.job.permit.cityFee = new Prisma.Decimal(0);
+      await expect(f.workflow.updateInstallationRequest(f.job.id, changeManager, dealer)).rejects.toMatchObject(locked);
+      await expect(f.workflow.cancelInstallation(f.job.id, {}, dealer)).rejects.toMatchObject(locked);
+      expect(f.tx.installationPermit.delete).not.toHaveBeenCalled();
+      expect(f.tx.installationJob.delete).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['edit', 'remove'])('rechecks the permit under the estimate lock before %s', async action => {
+    const f = plannedRequest();
+    const transaction = f.prisma.$transaction.getMockImplementation();
+    f.prisma.$transaction.mockImplementationOnce(work => {
+      f.job.permit = { ...f.job.permit, submittedAt: new Date() };
+      return transaction(work);
+    });
+    await expect(action === 'edit' ? f.workflow.updateInstallationRequest(f.job.id, changeManager, dealer)
+      : f.workflow.cancelInstallation(f.job.id, {}, dealer)).rejects.toMatchObject(locked);
+    expect(f.tx.installationJob.findUnique.mock.calls.at(-1)[0].include.permit).toBeTruthy();
+    expect(f.tx.installationPermit.delete).not.toHaveBeenCalled();
+    expect(f.tx.installationJob.delete).not.toHaveBeenCalled();
+  });
+
+  it('applies the restriction to the acting dealer while keeping existing administrator access', async () => {
+    const f = plannedRequest();
+    f.job.permit.status = 'SUBMITTED';
+    const parent = { ...dealer, id: 42 };
+    f.prisma.user = { findUnique: jest.fn().mockResolvedValue({ parentDealerId: parent.id }) };
+    await expect(f.workflow.updateInstallationRequest(f.job.id, changeManager, parent)).rejects.toMatchObject(locked);
+    await expect(f.workflow.updateInstallationRequest(f.job.id, changeManager, admin)).resolves.toMatchObject({ permit: null });
+    const other = plannedRequest();
+    other.job.permit.status = 'SUBMITTED';
+    await expect(other.workflow.cancelInstallation(other.job.id, {}, admin)).resolves.toBeNull();
+  });
+});
 
 describe('Editing and removing an unpaid installation after waiving its deposit', () => {
   it.each(['INTERNAL', 'EXTERNAL'])(

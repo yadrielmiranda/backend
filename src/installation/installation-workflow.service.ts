@@ -97,6 +97,7 @@ import {
   didInstallationMeasurementPricingInputChange,
   canViewAllInstallations,
   installationCancellationState,
+  isDealerPermitManagementLocked,
   isInstallationCanceled,
   paidInstallationCancellationAccess,
   resolveApprovedPreOrderStage,
@@ -173,6 +174,15 @@ type RevisionUnit = Prisma.EstimateRevisionItemGetPayload<{}>;
 function assertInstallationNotCanceled(job: Parameters<typeof isInstallationCanceled>[0]) {
   if (isInstallationCanceled(job)) {
     throw new ConflictException('This installation was canceled. Its quote and measurements are read-only.');
+  }
+}
+
+function assertPermitRemovalAllowed(user: AuthUser, permit: Parameters<typeof isDealerPermitManagementLocked>[1]) {
+  if (isDealerPermitManagementLocked(user.role?.name, permit)) {
+    throw new ConflictException({
+      code: 'PERMIT_MANAGEMENT_LOCKED',
+      message: 'The permit application has been submitted. You can no longer change the permit coordinator or remove the installation.',
+    });
   }
 }
 
@@ -620,6 +630,7 @@ export class InstallationWorkflowService {
         } : {}),
       } } : {}),
       quoteReviewToken: installationQuoteReviewToken(job, user, { revisionComparison, manualDiscountSummary }),
+      permitManagementLocked: isDealerPermitManagementLocked(user.role?.name, job.permit),
       canChangePermitResponsibility: user.role?.name === 'admin' &&
         await this.permitChangeAvailable(job, this.prisma),
       ...paidInstallationCancellationAccess(
@@ -2782,6 +2793,7 @@ export class InstallationWorkflowService {
           'Only the preliminary installation quote can be changed.',
         );
       }
+      if (!dto.permitRequested) assertPermitRemovalAllowed(user, job.permit);
 
       await tx.installationQuoteCoverageSnapshot.upsert({
         where: { quoteId: quote.id },
@@ -2925,6 +2937,7 @@ export class InstallationWorkflowService {
           where: { id: jobId },
           include: {
             payments: true,
+            permit: { select: { status: true, submittedAt: true, approvedAt: true } },
             estimate: { include: {
               status: true, order: { select: cancellationOrderSelect },
               payments: { select: { ...estimatePaymentLockSelect, stripePaymentIntentId: true, sequence: true, deliveryId: true } },
@@ -2947,6 +2960,7 @@ export class InstallationWorkflowService {
           isInstallationRequestLocked(current.estimate.payments)) {
           throw new BadRequestException('Installation can only be removed before payment starts.');
         }
+        assertPermitRemovalAllowed(user, current.permit);
         // Removing an unpaid draft must never bypass the decision about an existing delivery.
         if (dto.installationDeliveryCancellation || (current.estimate.order && current.estimate.paymentPlanSnapshot) ||
             installationDeliveryChange(current.estimate.order, current.estimate.payments).action !== 'keep') {

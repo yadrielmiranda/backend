@@ -295,6 +295,20 @@ function canChangePermitDuringRemeasurement(
   }
 }
 
+// A submission can precede the first payment. Paying the fee alone is not a submission.
+export function isDealerPermitManagementLocked(
+  role: string | undefined,
+  permit: Pick<InstallationPermit, 'status' | 'submittedAt' | 'approvedAt'> | null,
+): boolean {
+  return role === 'dealer' && !!permit && (
+    permit.submittedAt != null || permit.approvedAt != null ||
+    permit.status === InstallationPermitStatus.SUBMITTED ||
+    permit.status === InstallationPermitStatus.CHANGES_REQUIRED ||
+    permit.status === InstallationPermitStatus.APPROVED ||
+    permit.status === InstallationPermitStatus.REJECTED
+  );
+}
+
 export function canChangePermitResponsibility(job: Pick<InstallationJob,
   'id' | 'status' | 'canceledAt' | 'completedAt' | 'dealerMeasurementsAcceptedAt'> & {
   estimate: {
