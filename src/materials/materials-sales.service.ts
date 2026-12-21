@@ -39,6 +39,9 @@ const cents = (value: Prisma.Decimal | number | string) => {
 };
 const paymentBalance = (sale: { total: Prisma.Decimal; paidAmount: Prisma.Decimal }) => Prisma.Decimal.max(0, sale.total.minus(sale.paidAmount));
 const payable = (sale: Sale) => ['CONFIRMED', 'DELIVERED'].includes(sale.status);
+const reservationExpiredMessage = 'This online reservation has expired. Start a new order after its inventory is released.';
+const reservationExpired = (sale: Sale, now: number) =>
+  sale.expiresAt != null && sale.expiresAt.getTime() <= now && sale.paidAmount.eq(0);
 const cardRangeMessage = 'Stripe card payments must be between $0.50 and $999,999.99. Please contact the store for another payment method.';
 const syncRequiredMessage = 'An administrator must sync Stripe payments for this sale before another payment can be opened.';
 const refundReviewMessage = 'Review the delivered sale refund before collecting another payment.';
@@ -49,9 +52,9 @@ const needsCheckoutSync = (payment: MaterialPayment) =>
 const deliveryBalanceDue = (sale: Sale) => sale.requireFullPayment && paymentBalance(sale).gt(0);
 
 // Used on reads and again under the sale lock. Reads never contact Stripe.
-function checkoutBlock(sale: Sale, balance: Prisma.Decimal, pending?: MaterialPayment) {
+function checkoutBlock(sale: Sale, balance: Prisma.Decimal, pending?: MaterialPayment, now = Date.now()) {
   if (!payable(sale)) return 'This sale is not available for payment.';
-  if (sale.paidAmount.eq(0) && sale.expiresAt && sale.expiresAt <= new Date()) return 'This online reservation has expired. Start a new order after its inventory is released.';
+  if (reservationExpired(sale, now)) return reservationExpiredMessage;
   if (balance.lte(0)) return 'This sale is already paid.';
   if (outsideCardRange(balance)) return cardRangeMessage;
   if (pending && needsCheckoutSync(pending)) return syncRequiredMessage;
@@ -111,7 +114,8 @@ export class MaterialsSalesService {
     const pending = pendingCheckout(sale);
     const confirmed = sale.status === 'CONFIRMED';
     const collectible = (confirmed && balance.gt(0)) || refunds?.summary.canCollect === true;
-    const checkoutError = collectible ? checkoutBlock(sale, balance, pending) : null;
+    const now = Date.now();
+    const checkoutError = collectible ? checkoutBlock(sale, balance, pending, now) : null;
     return {
       id: sale.id, code: sale.code, status: sale.status,
       canPayByCard: collectible && !checkoutError,
@@ -129,7 +133,7 @@ export class MaterialsSalesService {
         }),
       }),
       ...(staff && {
-        canRecordPayment: staff.role.name === 'admin' && collectible && !pending,
+        canRecordPayment: staff.role.name === 'admin' && collectible && !pending && !this.firstPaymentExpired(sale, now),
         canDeliver: confirmed && !deliveryBalanceDue(sale),
         canCancelSale: (confirmed || sale.status === 'DRAFT') && sale.paidAmount.eq(0),
       }),
@@ -175,6 +179,10 @@ export class MaterialsSalesService {
   }
   private hasReceivedPayment(sale: Sale) {
     return sale.paidAmount.gt(0) || sale.payments.some(payment => payment.status === 'PAID' || payment.paidAt || payment.refundedAmount.gt(0));
+  }
+  private firstPaymentExpired(sale: Sale, now: number) {
+    // A fully refunded receipt can also leave a zero net balance.
+    return sale.status === 'CONFIRMED' && reservationExpired(sale, now) && !this.hasReceivedPayment(sale);
   }
   private customerOrderView(sale: Sale) {
     return { ...this.view(sale), publicUrl: `${this.frontend()}/public/material-sales/${sale.publicToken}`, canCancel: sale.status === 'CONFIRMED' && !!sale.expiresAt && !this.hasReceivedPayment(sale) };
@@ -568,6 +576,10 @@ export class MaterialsSalesService {
       }
       if (!payable(sale)) throw new ConflictException('Confirm the sale before receiving payment.');
       if (pendingCheckout(sale)) throw new ConflictException('Close the active Stripe checkout before recording another payment.');
+      // Check server time under the sale lock, after honoring a previously saved receipt.
+      if (this.firstPaymentExpired(sale, Date.now())) {
+        throw new ConflictException({ code: 'MATERIAL_RESERVATION_EXPIRED', message: reservationExpiredMessage });
+      }
       const refunds = materialRefundBalance(sale);
       if (refunds?.summary.reviewPending) throw new ConflictException(refundReviewMessage);
       if (amount.gt(refunds?.balance ?? paymentBalance(sale))) throw new BadRequestException('The payment exceeds the outstanding balance.');

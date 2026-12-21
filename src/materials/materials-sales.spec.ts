@@ -521,7 +521,7 @@ describe('Material sale payment actions', () => {
   it('keeps unpaid expiry, resumable checkout and an unresolved attempt separate', async () => {
     const f = customerOrderFixture();
     f.sale.expiresAt = new Date(0);
-    expect(await f.service.get(1, admin)).toMatchObject({ canPayByCard: false, canRecordPayment: true, canCancelSale: true });
+    expect(await f.service.get(1, admin)).toMatchObject({ canPayByCard: false, canRecordPayment: false, canCancelSale: true });
     f.sale.paidAmount = D(2);
     const p = f.pending();
     expect(await f.service.get(1, admin)).toMatchObject({ canPayByCard: true, canRecordPayment: false });
@@ -951,6 +951,66 @@ describe('Material sales and verified payments', () => {
     f.inventory.loadStock.mockResolvedValue({ basePresentationId: 1, packs: [{ id: 1, baseUnits: 1, quantity: 0 }, { id: 2, baseUnits: 20, quantity: 3 }], reservations: [{ presentationId: 1, quantity: 58 }] });
     await expect(f.service.confirm(1, admin)).rejects.toThrow('Insufficient');
     expect(f.db.materialSale.update).not.toHaveBeenCalled();
+  });
+
+  it.each([1, 100])('rejects a first manual payment of $%i on an expired reservation even if backdated', async amount => {
+    const f = customerOrderFixture();
+    const expiresAt = new Date(Date.now() - 1000);
+    f.sale.expiresAt = expiresAt;
+    const sale = await f.service.get(1, admin);
+    expect(sale).toMatchObject({ canRecordPayment: false, canPayByCard: false, canCancelSale: true });
+    expect(sale.checkoutError).toMatch(/reservation has expired/);
+    await expect(f.service.recordPayment(1, {
+      requestKey, amount, paymentMethod: 'CASH', fundsVerified: true, paidAt: new Date(expiresAt.getTime() - 60000).toISOString(),
+    }, admin)).rejects.toMatchObject({
+      status: 409, response: { code: 'MATERIAL_RESERVATION_EXPIRED', message: sale.checkoutError },
+    });
+    expect(f.db.materialPayment.create).not.toHaveBeenCalled();
+    expect(f.db.materialSale.update).not.toHaveBeenCalled();
+    expect(f.inventory.lockProducts).not.toHaveBeenCalled();
+    expect(f.db.eventLog.create).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+    expect(f.saleEmails.enqueue).not.toHaveBeenCalled();
+    expect(f.sale).toMatchObject({ status: 'CONFIRMED', expiresAt });
+    await f.service.expireUnpaidOnlineOrders();
+    expect(f.sale.status).toBe('CANCELED');
+  });
+
+  it('checks the deadline after waiting for the sale lock, even if the form was opened in time', async () => {
+    const f = customerOrderFixture();
+    const deadline = f.sale.expiresAt.getTime();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(deadline - 1);
+    try {
+      expect(await f.service.get(1, admin)).toMatchObject({ canRecordPayment: true, canPayByCard: true });
+      f.db.$queryRaw.mockImplementationOnce(async () => { clock.mockReturnValue(deadline); return [{ id: 1 }]; });
+      await expect(f.service.recordPayment(1, { requestKey, amount: 100, paymentMethod: 'ZELLE', fundsVerified: true }, admin))
+        .rejects.toMatchObject({ status: 409, response: { code: 'MATERIAL_RESERVATION_EXPIRED' } });
+      expect(await f.service.get(1, admin)).toMatchObject({ canRecordPayment: false, canPayByCard: false });
+      expect(f.db.materialPayment.create).not.toHaveBeenCalled();
+    } finally { clock.mockRestore(); }
+  });
+
+  it('keeps a timely partial payment, its retry and the remaining manual balance valid past the original deadline', async () => {
+    const f = customerOrderFixture();
+    const deadline = f.sale.expiresAt.getTime();
+    const dto = { requestKey, amount: 40, paymentMethod: 'CASH', fundsVerified: true } as const;
+    expect(await f.service.recordPayment(1, dto, admin)).toMatchObject({ balance: '60.00', expiresAt: null });
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(deadline + 1);
+    try {
+      expect(await f.service.recordPayment(1, dto, admin)).toMatchObject({ balance: '60.00', canRecordPayment: true });
+      const final = await f.service.recordPayment(1, { ...dto, requestKey: 'cb887a17-9b76-454c-a98c-8a7e03efedca', amount: 60 }, admin);
+      expect(final).toMatchObject({ paidAmount: '100.00', balance: '0.00', canDeliver: true });
+      expect(f.db.materialPayment.create).toHaveBeenCalledTimes(2);
+    } finally { clock.mockRestore(); }
+  });
+
+  it('keeps an earlier refunded payment distinct from a reservation that never received money', async () => {
+    const f = customerOrderFixture();
+    Object.assign(f.pending(), { status: 'PAID', paidAt: new Date(), refundedAmount: D(100) });
+    f.sale.expiresAt = new Date(Date.now() - 1000);
+    expect(await f.service.get(1, admin)).toMatchObject({ canRecordPayment: true });
+    expect(await f.service.recordPayment(1, { requestKey: 'cb887a17-9b76-454c-a98c-8a7e03efedca', amount: 100, paymentMethod: 'CASH', fundsVerified: true }, admin))
+      .toMatchObject({ balance: '0.00', paidAmount: '100.00' });
   });
 
   it('accepts a partial manual receipt idempotently and rejects changed retries', async () => {

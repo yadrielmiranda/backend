@@ -254,13 +254,23 @@ async function main() {
   assert.equal(competing.filter(r => r.status === 'fulfilled').length, 1);
   assert.equal(competing.filter(r => r.status === 'rejected').length, 1);
   const held = competing.find(r => r.status === 'fulfilled').value;
+  assert.equal((await sales.get(held.id, admin)).canRecordPayment, true);
   await db.materialSale.update({ where: { id: held.id }, data: { expiresAt: new Date(Date.now() - 60000) } });
+  const expired = await sales.get(held.id, admin);
+  assert.equal(expired.canRecordPayment, false);
+  assert.equal(expired.canPayByCard, false);
+  await Promise.all([1, Number(held.total)].map(amount => assert.rejects(
+    () => sales.recordPayment(held.id, { ...request(), amount, paymentMethod: 'CASH', fundsVerified: true }, admin),
+    error => error.status === 409 && error.response.code === 'MATERIAL_RESERVATION_EXPIRED',
+  )));
+  assert.equal(await db.materialPayment.count({ where: { saleId: held.id } }), 0);
+  assert.equal((await inventory.product(product.id, admin)).reservedBaseQuantity, 6);
   await sales.expireUnpaidOnlineOrders();
   assert.equal((await db.materialSale.findUnique({ where: { id: held.id } })).status, 'CANCELED');
   assert.equal((await inventory.product(product.id, admin)).availableBaseQuantity, 9);
   await assert.rejects(() => inventory.createUnit({ ...request(), name: 'Forbidden' }, operator), /authorized|administrator/i);
   await assert.rejects(() => sales.recordPayment(draft.id, { ...request(), amount: 1, paymentMethod: 'CASH', fundsVerified: true }, operator), /administrator/i);
-  console.log('PASS concurrent oversell protection, abandoned public reservation expiry and role restrictions');
+  console.log('PASS concurrent oversell protection, rejected partial/full receipts on expired reservation, normal stock release and roles');
 
   const cancelable = await sales.createCustomerOrder(tubes(3), customer);
   const cancelToken = new URL(cancelable.publicUrl).pathname.split('/').pop();
