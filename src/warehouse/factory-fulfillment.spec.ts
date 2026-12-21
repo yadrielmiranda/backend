@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import { DeliveriesService } from '../deliveries/deliveries.service';
 import { assertScheduleMilestone } from '../payment-plans/payment-schedule';
 import { warehouseFixture } from '../../test/warehouse-fixture';
+import { WarehouseController } from './warehouse.controller';
 import { WarehouseService } from './warehouse.service';
 
 jest.mock('../payment-plans/payment-schedule', () => ({
@@ -123,6 +124,49 @@ describe('Internal collection and direct customer factory pickup', () => {
     expect(f.movements.every(m => m.type === 'FACTORY_RELEASE' && m.actorId === admin.id)).toBe(true);
     await expect(f.warehouse.startFactoryPickup({ poNumbers: ['281374'], technicianIds: [3] }, admin)).rejects.toThrow('direct factory pickup');
     await expect(f.warehouse.scan({ ...request(), barcode: '1096240', action: 'COLLECT' }, admin)).rejects.toThrow('direct factory pickup');
+  });
+
+  it('blocks new expected parts after direct pickup and preserves earlier edits and retries', async () => {
+    const f = fixture(), line = f.stocks[3].lineNumber;
+    const controller = new WarehouseController(f.warehouse);
+    const edit = (expectedParts: number, version: number, key = request()) => controller.parts(
+      line, { ...key, expectedParts, version, reason: 'Verified packaging' }, { user: admin } as never,
+    );
+    f.order.fulfillmentMethod = 'FACTORY_PICKUP';
+    const key = request();
+    await edit(2, 0, key);
+    await f.deliveries.completePickup(f.order.id, admin);
+    const before = structuredClone(f.stocks);
+    await expect(edit(2, 0, key)).resolves.toMatchObject({ replayed: true });
+    await expect(edit(3, 1)).rejects.toThrow('This unit changed');
+    await directPickupConflict(edit(3, 2));
+    await expect(edit(1, 2)).rejects.toThrow('already accounted for');
+    expect(f.stocks).toEqual(before);
+    expect(f.movements.filter(m => m.lineNumber === line).map(m => m.type)).toEqual(['PARTS', 'FACTORY_RELEASE']);
+    await expect(edit(2, 2)).resolves.toMatchObject({ stock: { expectedParts: 2, released: 2, pending: 0 } });
+  });
+
+  it.each(['status', 'timestamp'])('uses the recorded direct pickup %s even when the other marker is missing', async marker => {
+    const f = fixture();
+    f.order.fulfillmentMethod = 'FACTORY_PICKUP';
+    if (marker === 'status') f.order.status.name = 'Picked up';
+    else Object.assign(f.order, { pickupCompletedAt: new Date() });
+    await directPickupConflict(f.warehouse.setParts(f.stocks[3].lineNumber, {
+      ...request(), expectedParts: 2, version: 0, reason: 'Recount',
+    }, admin));
+    expect(f.movements).toHaveLength(0);
+  });
+
+  it('preserves part corrections on a completed ordinary pickup and unrelated external PO', async () => {
+    const f = fixture();
+    await f.deliveries.completePickup(f.order.id, admin);
+    f.externalPos.push({ id: 1, poNumber: 'EX100', orderId: null });
+    f.stocks.push({ ...f.stocks[3], lineNumber: '880001', pieceId: null, externalPoId: 1, description: 'Fixed Window' });
+    for (const line of [f.stocks[3].lineNumber, '880001']) {
+      await expect(f.warehouse.setParts(line, {
+        ...request(), expectedParts: 2, version: 0, reason: 'Recount',
+      }, admin)).resolves.toMatchObject({ stock: { expectedParts: 2 } });
+    }
   });
 
   it.each(['undo', 'parts review'])('keeps the saved part profile after %s and a later catalog family edit', async (setup) => {

@@ -21,7 +21,7 @@ import { applyPartMovement, partTracking, resolvePartQuantities, reconcilePartCo
 import { externalProductFamily, isPanelLabelDescription } from './external-po/external-po-parser';
 import { assertWarehouseRelease } from './warehouse-release';
 import { customerDeliverySignature } from './customer-delivery-signature';
-import { assertWarehouseFulfillment } from './factory-fulfillment';
+import { assertWarehouseFulfillment, isCompletedDirectFactoryPickup } from './factory-fulfillment';
 import { installationDestination, installationDestinationSelect } from './warehouse-installation';
 import {
   WarehouseScanDto,
@@ -3173,7 +3173,19 @@ export class WarehouseService {
         throw new ConflictException(
           'This unit changed. Refresh before editing expected parts.',
         );
-      if (dto.expectedParts !== parts(stock) && await tx.factoryPickupRunOrder.findFirst({
+      const expected = parts(stock);
+      const order = stock.unit.piece?.estim.order;
+      if (order?.fulfillmentMethod === 'FACTORY_PICKUP' && dto.expectedParts > (expected ?? 0)) {
+        const current = await tx.order.findUnique({
+          where: { id: order.id },
+          select: { fulfillmentMethod: true, pickupCompletedAt: true, status: { select: { name: true } } },
+        });
+        if (isCompletedDirectFactoryPickup(current))
+          throw new ConflictException(
+            'Expected parts cannot be increased after the customer has completed direct factory pickup.',
+          );
+      }
+      if (dto.expectedParts !== expected && await tx.factoryPickupRunOrder.findFirst({
         where: { ...pickupSourceWhere(pickupSource(stock)), activeSlot: 1 },
       }))
         throw new ConflictException(

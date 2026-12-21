@@ -12,6 +12,13 @@ const warehouseConflicts = {
   RELEASE: 'Review the pickup method before releasing parts from the warehouse.',
 };
 
+export function isCompletedDirectFactoryPickup(
+  order: (Pick<Order, 'fulfillmentMethod' | 'pickupCompletedAt'> & { status: { name: string } }) | null | undefined,
+) {
+  return order?.fulfillmentMethod === 'FACTORY_PICKUP' &&
+    (order.pickupCompletedAt != null || order.status.name === 'Picked up');
+}
+
 // External POs have no portal order. Direct customer pickup is recorded by recordDirectFactoryPickup.
 export function assertWarehouseFulfillment(
   order: Pick<Order, 'fulfillmentMethod' | 'poNumber'> | null | undefined,

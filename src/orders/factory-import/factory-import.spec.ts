@@ -774,6 +774,100 @@ describe('factory import transaction and authorization', () => {
   });
 });
 
+describe('factory imports after direct customer pickup', () => {
+  const twoUnits = file(document([factoryLine(100), factoryLine(101)]));
+  const reviewed = { reviewed: 'true' };
+
+  function directPickup() {
+    const f = fixture();
+    f.pieces[0].qty = 2;
+    f.pieces[0].panelCount = 1;
+    Object.assign(f.order, {
+      fulfillmentMethod: 'FACTORY_PICKUP', status: { name: 'Ready to pick up' }, pickupCompletedAt: null,
+    });
+    const complete = () => {
+      Object.assign(f.order, { status: { name: 'Picked up' }, pickupCompletedAt: new Date() });
+      for (const stock of f.stocks) Object.assign(stock, { released: stock.expectedParts, version: 1 });
+    };
+    return { ...f, complete };
+  }
+
+  it('allows reviewed partial imports and additional units until direct pickup is completed', async () => {
+    const f = directPickup();
+    await expect(f.confirm(file(), reviewed)).resolves.toMatchObject({ addedUnits: 1 });
+    expect((await f.preview(twoUnits)).costOnly).toBe(false);
+    await expect(f.confirm(twoUnits)).resolves.toMatchObject({ addedUnits: 1 });
+    f.complete();
+    expect((await f.preview(twoUnits)).costOnly).toBe(true);
+    await expect(f.confirm(twoUnits)).resolves.toMatchObject({ unchanged: true });
+  });
+
+  it.each(['both', 'status only', 'date only'])('blocks additions after direct pickup (%s)', async evidence => {
+    const f = directPickup();
+    await f.confirm(file(), reviewed);
+    f.complete();
+    if (evidence === 'status only') Object.assign(f.order, { pickupCompletedAt: null });
+    if (evidence === 'date only') Object.assign(f.order, { status: { name: 'Ready to pick up' } });
+    await expect(f.preview(twoUnits)).rejects.toThrow(/direct factory pickup/);
+    expect(f.units).toHaveLength(1);
+    expect(f.stocks).toHaveLength(1);
+  });
+
+  it('does not create inventory for a completed legacy pickup with only a PO number', async () => {
+    const f = directPickup();
+    f.order.poNumber = '123';
+    f.complete();
+    await expect(f.preview(twoUnits)).rejects.toThrow(/direct factory pickup/);
+    expect(f.db.factoryUnit.createMany).not.toHaveBeenCalled();
+  });
+
+  it('rejects a preview from before pickup without saving the new cost or any new units', async () => {
+    const f = directPickup();
+    await f.confirm(file(), reviewed);
+    const corrected = file({ ...document([factoryLine(100), factoryLine(101)]), discounted_total: 14000 });
+    const preview = await f.preview(corrected);
+    f.complete();
+    const assignments = JSON.stringify(preview.lines.map(({ lineNumber, pieceId }) => ({ lineNumber, pieceId })));
+    await expect(f.service.confirm(1, corrected, { ...reviewed, revision: preview.revision, assignments }, admin))
+      .rejects.toThrow(ConflictException);
+    expect(f.order.rateReal?.toString()).toBe('15651.724');
+    expect(f.units).toHaveLength(1);
+    expect(f.stocks).toEqual([expect.objectContaining({ lineNumber: '100', released: 1 })]);
+    expect(f.db.eventLog.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('preserves partial links, reviewed quantities and missing stock rows on cost-only corrections', async () => {
+    const f = directPickup();
+    f.pieces[0].qty = 3;
+    await f.confirm(twoUnits, reviewed);
+    f.complete();
+    f.stocks.pop();
+    f.db.warehouseStock.createMany.mockClear();
+    f.db.warehouseStock.updateMany.mockClear();
+    const doc = document([factoryLine(101), factoryLine(100)]);
+    Object.assign(doc.lines[1].product_details, { panels: 3 });
+    const corrected = file({ ...doc, discounted_total: 13000 });
+    await expect(f.confirm(corrected)).rejects.toThrow('Review the manual matches');
+    await expect(f.confirm(corrected, reviewed)).resolves.toEqual({ addedUnits: 0, linkedUnits: 2, unchanged: false });
+    await expect(f.confirm(corrected, reviewed)).resolves.toMatchObject({ unchanged: true });
+    expect(f.order.rateReal?.toString()).toBe('13000');
+    expect(f.order.netProfitReal?.toString()).toBe('7000');
+    expect(f.db.eventLog.create).toHaveBeenCalledTimes(2);
+    expect(f.db.warehouseStock.createMany).not.toHaveBeenCalled();
+    expect(f.db.warehouseStock.updateMany).not.toHaveBeenCalled();
+    expect(f.stocks).toEqual([expect.objectContaining({ expectedParts: 1, released: 1, version: 1 })]);
+  });
+
+  it.each(['CUSTOMER_PICKUP', 'COMPANY_DELIVERY', 'INSTALLATION_DELIVERY'])(
+    'leaves imports available for %s', async method => {
+      const f = directPickup();
+      await f.confirm(file(), reviewed);
+      Object.assign(f.order, { fulfillmentMethod: method, status: { name: 'Picked up' }, pickupCompletedAt: new Date() });
+      await expect(f.confirm(twoUnits)).resolves.toMatchObject({ addedUnits: 1 });
+    },
+  );
+});
+
 describe('factory import expected physical parts', () => {
   it('rolls back automatic parts corrections during an active pickup but allows an unchanged reimport', async () => {
     const f = fixture(), doc = document();

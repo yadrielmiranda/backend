@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { createHash } from 'crypto';
+import { isCompletedDirectFactoryPickup } from '@/warehouse/factory-fulfillment';
 import { expectedPhysicalParts } from '@/warehouse/warehouse-parts';
 import { pieceFrameColorName } from '@/pieces/piece-frame-color';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -126,6 +127,9 @@ export class FactoryImportService {
         saleSubtotal: true,
         updatedAt: true,
         statusId: true,
+        status: { select: { name: true } },
+        fulfillmentMethod: true,
+        pickupCompletedAt: true,
         estimate: { select: { name: true } },
       },
     });
@@ -200,6 +204,12 @@ export class FactoryImportService {
         'This file omits previously imported factory lines. Export the complete PO; existing links are preserved.',
       );
     }
+    // Compare against the linked PO, not the estimate: some products may be supplied separately.
+    const costOnly = isCompletedDirectFactoryPickup(data.order);
+    if (costOnly && incoming.size !== existing.length)
+      throw new ConflictException(
+        'The customer has completed direct factory pickup. To update the factory cost, use the same PO with only the previously imported units.',
+      );
     const linked = await db.factoryUnit.findMany({
       where: { lineNumber: { in: [...incoming] } },
       include: { piece: { select: { idEst: true } } },
@@ -211,6 +221,7 @@ export class FactoryImportService {
       throw new ConflictException(
         `Factory line ${conflict.lineNumber} is already linked to another order.`,
       );
+    return { costOnly };
   }
 
   async preview(orderId: number, file: Buffer | undefined, actor: AuthUser) {
@@ -218,9 +229,10 @@ export class FactoryImportService {
     const document = parseFactoryDocument(file);
     const data = await this.load(this.prisma, orderId);
     await assertMaterialReadyForFactory(this.prisma, data.order.idEst);
-    await this.validateDocument(this.prisma, data, document);
+    const { costOnly } = await this.validateDocument(this.prisma, data, document);
     return {
       ...this.context(data),
+      costOnly,
       document: {
         poNumber: document.poNumber,
         factoryCost: document.factoryCost,
@@ -288,7 +300,7 @@ export class FactoryImportService {
             throw new ConflictException(
               'The order or its pieces changed. Preview the file again before importing.',
             );
-          await this.validateDocument(tx, data, document);
+          const { costOnly } = await this.validateDocument(tx, data, document);
           // Both import paths claim the shared unique PO registry inside their transaction.
           await tx.factoryPo.upsert({
             where: { orderId },
@@ -342,18 +354,18 @@ export class FactoryImportService {
             );
           if (additions.length)
             await tx.factoryUnit.createMany({ data: additions });
-          // Solo se guarda el total de partes físicas; no se duplica la ficha ni el JSON.
-          const stockRows = document.lines.map((line) => ({
+          // A completed direct pickup must never recreate missing stock or recalculate parts.
+          const stockRows = costOnly ? [] : document.lines.map((line) => ({
             lineNumber: line.lineNumber,
             expectedParts: expectedPhysicalParts(
               piecesById.get(byLine.get(line.lineNumber)!)!,
               line.panels,
             ),
           }));
-          const initialized = await tx.warehouseStock.createMany({
+          const initialized = stockRows.length ? await tx.warehouseStock.createMany({
             data: stockRows,
             skipDuplicates: true,
-          });
+          }) : { count: 0 };
           let initializedParts = 0;
           const groups = new Map<number | null, string[]>();
           for (const row of stockRows) {
