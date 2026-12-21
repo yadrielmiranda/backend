@@ -21,6 +21,7 @@ import {
   withAgreementTransaction,
 } from './agreement-content';
 import { buildPublicEstimateData } from '@/estimates/public-share/public-estimate-data';
+import { presentApiResponse } from '@/common/response-privacy.interceptor';
 import { defaultPlan } from '@/payment-plans/payment-plan';
 import { installmentContext } from '@/payment-plans/payment-schedule';
 import type { AuthUser } from '@/auth/types/auth-user.type';
@@ -1207,6 +1208,34 @@ describe('Agreement acceptance, access and history', () => {
     };
     return e;
   }
+
+  it('keeps the signed quote intact while hiding installation costs on the public contract', async () => {
+    const e = installation();
+    e.installationJob.quotes[0].total = '500.00';
+    e.installationJob.permit = null;
+    e.manualDiscount = { scope: 'MATERIAL', type: 'AMOUNT', value: '50' };
+    e.customerCharges = [{
+      id: 1, origin: 'SYSTEM', source: 'INSTALLATION', sourceKey: 'INSTALLATION',
+      pricingMode: 'AMOUNT', pricingValue: '100', systemAmountSnapshot: '500.00', sortOrder: 10,
+    }];
+    const agreement = await ready();
+    const row = f.state().estimateAgreement[0];
+    const snapshot = structuredClone(row.snapshot);
+    expect(snapshot.manualDiscountSummary.installation.before).toBe('500.00');
+    const controller = new PublicContractsController(service);
+    for (const signed of [false, true]) {
+      if (signed) await service.sign(token, agreement.id, input(agreement), {});
+      const response = presentApiResponse(await controller.snapshot(token, agreement.id, { set: jest.fn() } as any));
+      expect(response.manualDiscountSummary.material).toMatchObject({ netDiscount: '50.00', tax: '66.50', total: '1016.50' });
+      expect(response.reportAmounts).toMatchObject({ customerServiceCharges: 600, customerProjectTotal: 1616.50 });
+      expect(JSON.stringify(response)).not.toMatch(/"(500|1570|1516)\.\d{2}"/);
+      expect(row.snapshot).toEqual(snapshot);
+      expect(row.contentHash).toBe(agreement.contentHash);
+    }
+    expect((await ready()).id).toBe(agreement.id);
+    expect((await service.publicInfo(token, agreement.id)).current!.state).toBe('SIGNED');
+    expect(pdf.quote).toHaveBeenCalledTimes(1);
+  });
 
   describe('View changes on a public contract', () => {
     const info = async (agreement: any) => {

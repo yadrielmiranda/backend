@@ -1,8 +1,10 @@
 import { EstimatePublicShareService } from './estimate-public-share.service';
+import { PublicEstimatesController } from './public-estimates.controller';
 import { buildPublicEstimateData } from './public-estimate-data';
 import { EstimateCustomerChargesService } from '../estimate-customer-charges.service';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { presentApiResponse } from '@/common/response-privacy.interceptor';
+import { defaultPlan } from '@/payment-plans/payment-plan';
 
 function sharedEstimateFixture() {
   return {
@@ -336,6 +338,73 @@ describe('EstimatePublicShareService customer pricing modes', () => {
     expect(total.manualDiscountSummary).toBeUndefined();
     expect(total.publicProjectTotal).toBe(1624.76);
   });
+  it.each([
+    [{ scope: 'MATERIAL', type: 'AMOUNT', value: '50' }, 50, 0, 1550],
+    [{ scope: 'INSTALLATION', type: 'PERCENTAGE', value: '10' }, 50, 50, 1550],
+    [{ scope: 'MULTIPLE', material: { type: 'AMOUNT', value: '50' },
+      installation: { type: 'PERCENTAGE', value: '10' } }, 100, 50, 1500],
+    [{ scope: 'PROJECT', type: 'PERCENTAGE', value: '10' }, 150, 50, 1450],
+  ] as const)('shares only customer prices for an adjusted installation with %j', async (manualDiscount, discount, serviceDiscount, total) => {
+    const estimate = sharedEstimateFixture();
+    estimate.user.dealerMode = estimate.dealerModeSnapshot = 'INTERNAL';
+    Object.assign(estimate.pieces[0], { customerPrice: '1000.00', customerSubtotal: '1000.00' });
+    Object.assign(estimate, {
+      customerPriceT: '1000.00', customerTaxRate: '0', customerTaxAmount: '0.00', customerTotalPayable: '1000.00',
+      paymentPlanSnapshot: { version: 1, planId: 1, name: 'Default', definition: defaultPlan },
+      payments: [],
+      installationJob: { status: 'DEPOSIT_PAYMENT_PENDING', permit: null,
+        quotes: [{ status: 'DRAFT', total: '500.00', lines: [] }] },
+      customerCharges: [{ id: 1, origin: 'SYSTEM', source: 'INSTALLATION', sourceKey: 'INSTALLATION',
+        pricingMode: 'PERCENTAGE', pricingValue: '20', systemAmountSnapshot: '500.00', sortOrder: 10 }],
+      manualDiscount,
+    });
+    const { service } = buildService(estimate);
+    const controller = new PublicEstimatesController(service);
+    const detailed = presentApiResponse(await controller.findByToken('detailed-token'));
+    expect(detailed.customerChargesSummary.lines[0]).toMatchObject({ customerAmount: '600.00', systemAmount: null });
+    expect(detailed.reportAmounts).toMatchObject({ customerProjectTotal: total, serviceDiscount });
+    expect(detailed.paymentSchedule.total).toBe(total.toFixed(2));
+    const summary = detailed.manualDiscountSummary;
+    expect(summary).toMatchObject({
+      payer: 'CUSTOMER', scope: manualDiscount.scope, discount: discount.toFixed(2), projectTotal: total.toFixed(2),
+      installation: { discount: serviceDiscount.toFixed(2) },
+    });
+    for (const key of ['type', 'value', 'rules', 'base', 'projectBefore']) expect(summary).not.toHaveProperty(key);
+    for (const key of ['installation', 'permit', 'city']) {
+      expect(summary[key]).not.toHaveProperty('before');
+      expect(summary[key]).not.toHaveProperty('total');
+    }
+    expect(JSON.stringify(detailed)).not.toContain('"500.00"');
+    const totalOnly = presentApiResponse(await controller.findByToken('total-token'));
+    expect(totalOnly.publicProjectTotal).toBe(total);
+    expect(totalOnly.manualDiscountSummary).toBeUndefined();
+  });
+
+  it('keeps subdealer service, permit and city fee prices private even with a locked material discount', async () => {
+    const estimate = sharedEstimateFixture();
+    const lockedAt = '2026-09-01T12:00:00Z';
+    estimate.user.dealerMode = estimate.dealerModeSnapshot = 'INTERNAL';
+    estimate.installationJob.permit.cityFee = '75.00';
+    Object.assign(estimate, {
+      networkBillingPriceT: estimate.customerPriceT,
+      dealerNetworkSnapshot: {
+        version: 1, rootMode: 'INTERNAL', rootMarkup: '0', payerType: 'CUSTOMER',
+        nodes: [{ id: 22, mode: 'INTERNAL' }, { id: 44, mode: 'INTERNAL' }],
+        billingIndex: 2, billingAccountId: 44, billingTaxRate: '0.07',
+      },
+      manualDiscount: { scope: 'MATERIAL', type: 'AMOUNT', value: '20', materialDiscountBasis: 'BEFORE_TAX', lockedAt },
+      customerCharges: ['SERVICE:22', 'PERMIT', 'CITY_FEE'].map((sourceKey, index) => ({
+        id: index + 1, origin: 'SYSTEM', sourceKey, pricingMode: 'AMOUNT', pricingValue: '25',
+      })),
+    });
+    const { service } = buildService(estimate);
+    const response = presentApiResponse(await service.findPublicEstimateByToken('detailed-token'));
+    expect(response.manualDiscountSummary).toMatchObject({ lockedAt, discount: '20.00', projectTotal: '1933.89' });
+    expect(response.customerChargesSummary.lines.map(line => line.customerAmount))
+      .toEqual(['400.00', '150.00', '1025.00', '100.00']);
+    expect(JSON.stringify(response)).not.toMatch(/"(125|525|1000|75)\.00"/);
+  });
+
   it('never exposes an external dealer manual discount in public responses', async () => {
     const estimate = sharedEstimateFixture();
     Object.assign(estimate, { manualDiscount: { scope: 'MATERIAL', type: 'PERCENTAGE', value: '10', lockedAt: '2026-09-07T12:00:00Z' } });
