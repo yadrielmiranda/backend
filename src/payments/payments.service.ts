@@ -7,7 +7,7 @@ import { CANCELED_ESTIMATE, assertNoEstimatePaymentHistory, needsPaymentReconcil
 import {
   assertNewPaymentAllowed, estimateExpiredError, firstPaymentExpired, firstPaymentExpiresAt, hasPendingCheckout,
 } from '@/estimates/estimate-payment-expiry';
-import { type AccountedPayment, canCollectInstallmentBalance, cents, hasRefundHistory, paidPrincipal, paymentIsCovered, remainingRefundBalance } from './payment-accounting';
+import { type AccountedPayment, appliedPrincipal, canCollectInstallmentBalance, cents, hasRefundHistory, paymentIsCovered, remainingRefundBalance } from './payment-accounting';
 import { reconcileChargeRefunds, recordManualReceipt, recordStripeReceipt, refreshPaymentAccounting } from './payment-ledger';
 import { stripePaymentMethod } from './stripe-payment-method';
 import { reconcileStripeProcessingCost } from './processing-costs';
@@ -17,7 +17,11 @@ import { allocateInstallationCheckoutShares } from './installation-processing-co
 import { allocateCustomPayment, installmentObligation, partialProcessingComponents } from './custom-payment-allocation';
 import type { RecordManualPaymentDto } from './dto/record-manual-payment.dto';
 import { assertManualPaymentConfirmed, manualPaymentChanged } from './manual-payment-confirmation';
-import { assertPaymentQuote, buildPaymentQuote, paymentCheckoutGroups, type PaymentQuote } from './payment-quote';
+import { assertPaymentQuote, buildPaymentQuote, grossBase, paymentCheckoutGroups, type PaymentQuote } from './payment-quote';
+import { consumeAccountCredit, creditChanged, priceAccountCredit, releaseAccountCredit, reserveAccountCredit, type CreditPrice } from './account-credit';
+import { submitCreditRefunds } from './credit-refunds';
+import { readOrderCredit, reserveOrderRefund, transferOrderCredit, unlockReviewedCredit } from './project-credit';
+import type { TransferCreditDto, RefundCreditDto } from './dto/order-credit.dto';
 import { ReviewRefundDto } from './dto/review-refund.dto';
 import Decimal from 'decimal.js';
 import { randomUUID } from 'node:crypto';
@@ -85,10 +89,11 @@ type AutomaticOrderStatusChange = {
 };
 type PaymentSelection = { type: PaymentType; sequence: number };
 type PreviewSelection = {
+  applyAccountCredit?: boolean;
   estimateId: number; user: AuthUser; type?: PaymentType; sequence?: number; sequences?: number[];
   payFullBalance?: boolean; expectedBalance?: number; customAmount?: number; manual?: boolean; resumeSequence?: number;
 };
-type SelectedPaymentContext = Awaited<ReturnType<InstallationWorkflowService['getPaymentContext']>> & { installmentBalance?: Decimal };
+type SelectedPaymentContext = Awaited<ReturnType<InstallationWorkflowService['getPaymentContext']>> & CreditPrice & { installmentBalance?: Decimal };
 const paymentSelectionKey = (item: { type: PaymentType; sequence?: number }) => `${item.type}:${item.sequence}`;
 
 @Injectable()
@@ -290,7 +295,7 @@ export class PaymentsService {
       const row = schedule?.rows.find(row => row.sequence === payment.sequence);
       if (row?.status === 'REVIEW') return false;
       if (row && Number(row.balance) > 0) {
-        if (payment.status !== PaymentStatus.PAID || !paidPrincipal(payment).gt(0)) return false;
+        if (payment.status !== PaymentStatus.PAID || !appliedPrincipal(payment).gt(0)) return false;
         installmentRemaining = row.balance;
       }
       if (!row && !paymentIsCovered(payment)) return false;
@@ -569,6 +574,7 @@ export class PaymentsService {
     for (const payment of payments) {
       if ([PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(payment.status as any)) continue;
       if (payment.type === PaymentType.INSTALLATION_DEPOSIT) newDepositId = payment.id;
+      await consumeAccountCredit(tx, payment, session.id);
       await tx.payment.update({ where: { id: payment.id }, data: {
         status: PaymentStatus.PAID,
         ...method,
@@ -611,7 +617,7 @@ export class PaymentsService {
           {
             type: PaymentType.INSTALLMENT, sequence: 1,
             status: { in: [PaymentStatus.CANCELED, PaymentStatus.EXPIRED, PaymentStatus.FAILED] },
-            netPaidBaseAmount: { gt: 0 }, refundReviewPending: false,
+            OR: [{ netPaidBaseAmount: { gt: 0 } }, { creditApplied: { gt: 0 } }], refundReviewPending: false,
             estimate: { status: { name: 'Active' }, materialRevisions: { some: { status: 'APPLIED' } } },
           },
         ] },
@@ -705,7 +711,7 @@ export class PaymentsService {
           const changed = payment.status === PaymentStatus.PAID && paymentIsCovered(payment)
             ? await this.repairPaidPaymentEffects(tx, payment)
             : payment.type === PaymentType.INSTALLMENT && payment.sequence === 1 &&
-              payment.status !== PaymentStatus.PENDING && paidPrincipal(payment).gt(0) &&
+              payment.status !== PaymentStatus.PENDING && appliedPrincipal(payment).gt(0) &&
               await reconcileRevisedOrder(tx, this.notifications, payment.idEst, payment);
           if (changed) {
             await tx.eventLog.create({
@@ -741,7 +747,10 @@ export class PaymentsService {
     finalStatus: PaymentStatus,
     db: Prisma.TransactionClient = this.prisma,
   ): Promise<void> {
-    await db.payment.updateMany({
+    if (db === this.prisma && db.creditUse) {
+      return this.prisma.$transaction(tx => this.closeUnpaidCheckoutSession(stripeSessionId, finalStatus, tx));
+    }
+    const closed = await db.payment.updateMany({
       where: {
         status: { notIn: [PaymentStatus.PAID, PaymentStatus.REFUNDED] },
         stripeSessionId,
@@ -752,6 +761,7 @@ export class PaymentsService {
         stripePaymentIntentId: null,
       },
     });
+    if (closed?.count) await releaseAccountCredit(db, stripeSessionId);
   }
 
   // El llamador mantiene bloqueado Estimate: un checkout nuevo o un registro
@@ -793,6 +803,7 @@ export class PaymentsService {
       where: { idEst: estimateId, status: { notIn: [PaymentStatus.PAID, PaymentStatus.REFUNDED] } },
       data: { status: PaymentStatus.CANCELED, stripeSessionId: null, stripePaymentIntentId: null },
     });
+    for (const session of sessions) await releaseAccountCredit(tx, session.id);
   }
 
   @Cron(CronExpression.EVERY_5_MINUTES)
@@ -866,9 +877,18 @@ export class PaymentsService {
           await this.prisma.$transaction(tx => this.processPaidCheckoutSession(tx, session), { timeout: 30000 });
         } catch (error) { this.logger.error(`Unable to reconcile historic checkout ${sessionId}: ${error instanceof Error ? error.message : String(error)}`); }
       }
+      if (this.prisma.creditRefundRequest) {
+        const requests = await this.prisma.creditRefundRequest.findMany({
+          where: { status: { in: ['RESERVED', 'PENDING'] }, manualReference: null },
+          select: { operationId: true }, orderBy: { updatedAt: 'asc' }, take: 30,
+        });
+        for (const operationId of new Set(requests.map(r => r.operationId)))
+          await submitCreditRefunds(this.prisma, this.stripe, operationId, id => this.synchronizeStripeCharge(id));
+      }
       const pendingRefunds = await this.prisma.paymentRefund.findMany({ where: { status: { in: ['pending', 'requires_action'] } },
         orderBy: { updatedAt: 'asc' }, take: 20, select: { stripeChargeId: true } });
       for (const chargeId of new Set(pendingRefunds.map(r => r.stripeChargeId))) {
+        if (!chargeId) continue;
         try { await this.synchronizeStripeCharge(chargeId); }
         catch (error) { this.logger.error(`Unable to reconcile pending refund for ${chargeId}: ${error instanceof Error ? error.message : String(error)}`); }
       }
@@ -1154,7 +1174,11 @@ export class PaymentsService {
       const estimate = contexts[0].estimate;
       if (!params.manual && estimate.dealerModeSnapshot === DealerMode.INTERNAL)
         throw new ConflictException('Internal dealer charges must be paid by the final customer from the public share link.');
-      const quote = buildPaymentQuote(contexts, estimate.payments, params.manual, true);
+      let quote = buildPaymentQuote(contexts, estimate.payments, params.manual, true);
+      if (!params.manual && !quote.checkoutStarted) {
+        await priceAccountCredit(tx, contexts, user.id, params.applyAccountCredit === true);
+        quote = buildPaymentQuote(contexts);
+      }
       if (params.resumeSequence !== undefined && !quote.checkoutStarted) throw estimateExpiredError();
       // Staff can still see the amount due while the customer resumes a pending link.
       // Manual registration independently enforces expiration before any payment changes.
@@ -1336,7 +1360,7 @@ export class PaymentsService {
     existing: Array<{ stripeSessionId: string | null; status: PaymentStatus } | null>,
     contexts: Awaited<ReturnType<PaymentsService['selectedPaymentContexts']>>,
     refreshUrl: string,
-    request: { publicToken?: string; fulfillmentRevision?: string; confirmation?: string },
+    request: { publicToken?: string; fulfillmentRevision?: string; confirmation?: string; applyAccountCredit?: boolean },
     expiredSessions: Set<string>,
   ): Promise<{ url: string } | null> {
     const sessions = [...new Set(existing.filter(p => p && ![PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(p.status as any))
@@ -1360,7 +1384,7 @@ export class PaymentsService {
       const group = await tx.payment.findMany({ where: { stripeSessionId: sessionId } });
       const matchesSelection = group.length === contexts.length && group.every(p =>
         p.idEst === contexts[0].estimate.id && p.status === PaymentStatus.PENDING &&
-        contexts.some(c => c.type === p.type && c.paymentSequence === p.sequence && c.baseAmount.eq(p.baseAmount.toString())));
+        contexts.some(c => c.type === p.type && c.paymentSequence === p.sequence && c.baseAmount.eq(grossBase(p))));
       if (session.status === 'open' && matchesSelection) {
         if (request.confirmation) assertPaymentQuote(request.confirmation, buildPaymentQuote(contexts, group));
         await this.requireDeliveryReviewBeforeCheckout(tx, contexts, request, true);
@@ -1368,7 +1392,11 @@ export class PaymentsService {
         return { url: session.url };
       }
       if (session.status === 'open') {
-        if (request.confirmation) assertPaymentQuote(request.confirmation, buildPaymentQuote(contexts));
+        if (request.confirmation) {
+          const preview = contexts.map(c => ({ ...c }));
+          if (request.applyAccountCredit) await priceAccountCredit(tx, preview, billingAccountId(contexts[0].estimate), true);
+          assertPaymentQuote(request.confirmation, buildPaymentQuote(preview));
+        }
         await this.requireDeliveryReviewBeforeCheckout(tx, contexts, request);
         assertNewPaymentAllowed(contexts[0].estimate);
         try {
@@ -1383,9 +1411,8 @@ export class PaymentsService {
         }
       } else if (session.status !== 'expired') {
         throw new ConflictException('The previous checkout is still processing. Refresh before trying again.');
-      } else {
-        expiredSessions.add(sessionId);
       }
+      expiredSessions.add(sessionId);
       await this.closeUnpaidCheckoutSession(sessionId, PaymentStatus.CANCELED, tx);
     }
     return null;
@@ -1403,6 +1430,7 @@ export class PaymentsService {
   }
 
   async createCheckoutSessionForEstimate(params: {
+    applyAccountCredit?: boolean;
     estimateId: number;
     confirmation?: string;
     fulfillmentRevision?: string;
@@ -1422,6 +1450,7 @@ export class PaymentsService {
   }) {
     const type = params.type ?? (params.customAmount !== undefined ? PaymentType.INSTALLMENT : PaymentType.MATERIAL);
     const expiredSessions = new Set<string>();
+    if (params.applyAccountCredit && (params.publicToken || !params.confirmation)) throw creditChanged();
 
     return this.prisma.$transaction(async (tx) => {
       if (params.publicToken) {
@@ -1574,6 +1603,9 @@ export class PaymentsService {
         throw new ConflictException(`${type} payment is already paid.`);
       }
 
+      if (existingPayment?.stripeSessionId && expiredSessions.has(existingPayment.stripeSessionId))
+        await this.closeUnpaidCheckoutSession(existingPayment.stripeSessionId, PaymentStatus.EXPIRED, tx);
+      const lots = params.applyAccountCredit ? await priceAccountCredit(tx, contexts, params.user.id, true) : [];
       if (params.confirmation) assertPaymentQuote(params.confirmation, buildPaymentQuote(contexts));
       assertNewPaymentAllowed(context.estimate);
       await this.requireDeliveryReviewBeforeCheckout(tx, contexts, params);
@@ -1625,6 +1657,7 @@ export class PaymentsService {
             userId: context.estimate.idUser,
             ...payer,
             ...obligation,
+            ...(context.accountCreditApplied && { creditReserved: context.accountCreditApplied.toFixed(2) }),
             ...(requiresMaterialAcceptance && context.paymentSequence === 1 ? materialAcceptance : {}),
             baseAmount: new Prisma.Decimal(context.baseAmount.toFixed(2)),
             surchargePercent: new Prisma.Decimal(
@@ -1649,6 +1682,7 @@ export class PaymentsService {
             userId: context.estimate.idUser,
             ...payer,
             ...obligation,
+            ...(context.accountCreditApplied && { creditReserved: context.accountCreditApplied.toFixed(2) }),
             ...(requiresMaterialAcceptance && context.paymentSequence === 1 ? materialAcceptance : {}),
             baseAmount: new Prisma.Decimal(context.baseAmount.toFixed(2)),
             surchargePercent: new Prisma.Decimal(
@@ -1665,7 +1699,9 @@ export class PaymentsService {
             paymentMethodLabel: 'Stripe — awaiting confirmation',
             stripeMethodType: null,
             stripeFundingSourceGroup: null,
-            paidAt: null,
+            // A credit-only partial installment has no cash receipt. Keep its
+            // payment history visible even if the next attempt is canceled.
+            paidAt: cents(previous?.creditApplied) && !cents(previous?.netPaidBaseAmount) ? previous?.paidAt : null,
             manualReference: null,
             manualNote: null,
             recordedById: null,
@@ -1679,6 +1715,24 @@ export class PaymentsService {
 
       // The previous session lookup and local writes can cross the deadline.
       assertNewPaymentAllowed(context.estimate);
+      const reservations = await reserveAccountCredit(tx, params.estimateId, payments, contexts, lots);
+      if (reservations.length && contexts.every(c => c.totalAmount.isZero())) {
+        // A fully covered purchase still requires the confirmed quote, all
+        // original acceptances, and the ordinary order/milestone workflow.
+        const before = await readInstallmentNoticeEligibility(tx, params.estimateId, [], { includePreOrder: true });
+        const paidAt = new Date();
+        for (const { id } of payments) {
+          const row = await tx.payment.findUniqueOrThrow({ where: { id } });
+          await consumeAccountCredit(tx, row, null);
+          await tx.payment.update({ where: { id }, data: {
+            status: PaymentStatus.PAID, paidAt, paymentMethodLabel: 'Account credit',
+          } });
+        }
+        const collection = await this.applyCollectedPaymentEffects(tx, params.estimateId, payments.map(p => p.id), before);
+        await reconcileCompanyProfit(tx, params.estimateId);
+        await this.notifyPaymentCollection(tx, collection, `credit:${checkoutRef}`);
+        return { url: successUrl };
+      }
       const session = await this.stripe.checkout.sessions.create({
         mode: 'payment',
         ui_mode: 'hosted_page',
@@ -1686,7 +1740,7 @@ export class PaymentsService {
         success_url: successUrl,
         cancel_url: cancelUrl,
         payment_method_types: ['card'],
-        line_items: contexts.map(context => {
+        line_items: contexts.filter(c => !reservations.length || c.totalAmount.gt(0)).map(context => {
           const feeDescription = context.surchargeAmount.gt(0)
             ? `Card processing fee: $${context.surchargeAmount.toFixed(2)}.` : '';
           return { quantity: 1, price_data: {
@@ -1720,17 +1774,14 @@ export class PaymentsService {
       for (const payment of payments) {
         await tx.payment.update({ where: { id: payment.id }, data: { stripeSessionId: session.id } });
       }
+      if (reservations.length) await tx.creditUse.updateMany({
+        where: { id: { in: reservations } }, data: { stripeSessionId: session.id },
+      });
       return { url: session.url };
     }, { timeout: 30_000 }).catch(async error => {
       // Roll back checkout writes, but don't keep quoting a session Stripe confirmed has expired.
-      const code = error instanceof ConflictException ? (error.getResponse() as { code?: string }).code : undefined;
-      if (code === 'PAYMENT_QUOTE_CHANGED' || code === 'ESTIMATE_EXPIRED') {
-        for (const stripeSessionId of expiredSessions) {
-          await this.prisma.payment.updateMany({
-            where: { idEst: params.estimateId, stripeSessionId, status: PaymentStatus.PENDING },
-            data: { status: PaymentStatus.EXPIRED, stripeSessionId: null, stripePaymentIntentId: null },
-          });
-        }
+      for (const stripeSessionId of expiredSessions) {
+        await this.closeUnpaidCheckoutSession(stripeSessionId, PaymentStatus.EXPIRED);
       }
       throw error;
     });
@@ -2076,6 +2127,9 @@ export class PaymentsService {
       for (const context of contexts) {
         const payer = this.getPayerSnapshot(context.estimate);
         const baseAmount = new Prisma.Decimal(context.baseAmount.toFixed(2));
+        const processingCostSnapshot = context.processingComponents ? freezeProcessingCostSnapshot({
+          ...context, totalAmount: context.baseAmount, surchargeAmount: new Decimal(0),
+        }) : Prisma.DbNull;
         const obligation = context.installmentBalance === undefined ? {} : {
           originalBaseAmount: new Prisma.Decimal(installmentObligation(context.installmentBalance, priorPayments.get(context.paymentSequence)).toFixed(2)),
         };
@@ -2097,6 +2151,7 @@ export class PaymentsService {
             userId: context.estimate.idUser,
             ...payer,
             ...obligation,
+            processingCostSnapshot,
             baseAmount,
             surchargePercent: new Prisma.Decimal(0),
             surchargeAmount: new Prisma.Decimal(0),
@@ -2119,6 +2174,7 @@ export class PaymentsService {
             userId: context.estimate.idUser,
             ...payer,
             ...obligation,
+            processingCostSnapshot,
             baseAmount,
             surchargePercent: new Prisma.Decimal(0),
             surchargeAmount: new Prisma.Decimal(0),
@@ -2136,7 +2192,6 @@ export class PaymentsService {
             stripeSessionId: null,
             stripePaymentIntentId: null,
             stripeCustomerId: null,
-            processingCostSnapshot: Prisma.DbNull,
             // Un cobro manual no debe heredar la aceptación de otro checkout.
             materialAcceptanceText: null,
             materialAcceptedAt: null,
@@ -2204,6 +2259,10 @@ export class PaymentsService {
       if (page.has_more && !after) throw new Error('Incomplete Stripe refund page.');
     } while (after);
     const result = await reconcileChargeRefunds(tx, charge, refunds);
+    if (refunds.length && result.paymentIds.length && tx.creditLot) {
+      const payment = await tx.payment.findUniqueOrThrow({ where: { id: result.paymentIds[0] }, select: { idEst: true } });
+      await unlockReviewedCredit(tx, payment.idEst);
+    }
     await reconcileStripeProcessingCost(tx, this.stripe, charge, refunds);
     if (result.newRefundIds.length && result.paymentIds.length) {
       const payment = await tx.payment.findUniqueOrThrow({ where: { id: result.paymentIds[0] }, include: { estimate: { select: { number: true } } } });
@@ -2258,8 +2317,39 @@ export class PaymentsService {
     return estimate;
   }
 
+  readCredit(actor: AuthUser, estimateId?: number) {
+    return this.prisma.$transaction(tx => readOrderCredit(tx, actor, estimateId));
+  }
+
+  private async verifyCreditSources(actor: AuthUser, estimateId: number, dto: TransferCreditDto) {
+    if (actor.role?.name !== 'admin') throw new ForbiddenException();
+    const { project } = await this.readCredit(actor, estimateId);
+    if (!project || project.version !== dto.version || project.review || Number(project.pending))
+      throw new ConflictException('The available credit changed. Refresh and review the balance.');
+    const receipts = await this.prisma.paymentReceipt.findMany({
+      where: { payment: { idEst: estimateId, type: { in: ['MATERIAL', 'INSTALLMENT'] } }, stripeChargeId: { not: null } },
+      select: { stripeChargeId: true },
+    });
+    for (const chargeId of new Set(receipts.map(row => row.stripeChargeId))) {
+      if (chargeId) await this.synchronizeStripeCharge(chargeId);
+    }
+  }
+
+  async transferCredit(actor: AuthUser, estimateId: number, dto: TransferCreditDto) {
+    await this.verifyCreditSources(actor, estimateId, dto);
+    await this.prisma.$transaction(tx => transferOrderCredit(tx, actor, estimateId, dto));
+    return this.readCredit(actor, estimateId);
+  }
+
+  async refundCredit(actor: AuthUser, estimateId: number, dto: RefundCreditDto) {
+    if (dto.fundsReturned || dto.manualReference) await this.verifyCreditSources(actor, estimateId, dto);
+    const operation = await this.prisma.$transaction(tx => reserveOrderRefund(tx, actor, estimateId, dto));
+    if (operation) await submitCreditRefunds(this.prisma, this.stripe, operation, id => this.synchronizeStripeCharge(id));
+    return this.readCredit(actor, estimateId);
+  }
+
   async getPaymentHistory(estimateId: number, actor: AuthUser) {
-    await this.requireEstimateAccess(estimateId, actor);
+    const estimate = await this.requireEstimateAccess(estimateId, actor);
     const payments = await this.prisma.payment.findMany({ where: { idEst: estimateId }, orderBy: { id: 'asc' }, include: {
       receipts: { orderBy: { paidAt: 'asc' }, include: { allocations: { include: { refund: true } } } },
     } });
@@ -2280,14 +2370,18 @@ export class PaymentsService {
         refunded: receipt.allocations.filter(a => a.refund.status === 'succeeded').reduce((sum, a) => sum.add(a.amount), new Prisma.Decimal(0)).toFixed(2) };
     }));
     // Recibos anteriores a esta migración siguen visibles mientras se sincroniza Stripe.
-    for (const payment of payments.filter(p => !p.receipts.length && p.paidAt)) receipts.push({
+    for (const payment of payments.filter(p => !p.receipts.length && p.paidAt && !cents(p.creditApplied))) receipts.push({
       id: -payment.id, title: this.paymentNotificationCopy(payment.type, payment.sequence).label,
       amount: payment.amount.toFixed(2), principal: payment.baseAmount.toFixed(2), fee: payment.surchargeAmount.toFixed(2),
       method: payment.stripeSessionId ? 'Stripe — pending verification' : payment.paymentMethodLabel ?? payment.paymentMethod,
       paidAt: payment.paidAt!, refunded: payment.refundedAmount.toFixed(2),
     });
     const history = [...refunds.values()].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
-    return { receipts, refunds: history.map(refund => ({
+    const creditApplied = payments.reduce((sum, p) => sum.add(p.creditApplied ?? 0), new Prisma.Decimal(0));
+    return { receipts: receipts.filter(receipt => Number(receipt.amount) > 0 ||
+      !payments.some(p => cents(p.creditApplied) && p.receipts.some(r => r.id === receipt.id))),
+      ...(creditApplied.gt(0) && (admin || billingAccountId(estimate) === actor.id) && { creditApplied: creditApplied.toFixed(2) }),
+      refunds: history.map(refund => ({
       ...refund,
       approvedReduction: refund.allocations.reduce((sum, item) => sum.add(item.creditAmount), new Decimal(0)).toFixed(2),
     })),
@@ -2341,6 +2435,7 @@ export class PaymentsService {
       for (const input of dto.allocations) await tx.paymentRefundAllocation.update({ where: { id: input.id }, data: { creditAmount: input.creditAmount } });
       await tx.paymentRefund.update({ where: { id: refund.id }, data: { reviewedAt: new Date(), reviewedById: actor.id, reviewNote: note } });
       for (const paymentId of new Set(refund.allocations.map(a => a.receipt.paymentId))) await refreshPaymentAccounting(tx, paymentId);
+      await unlockReviewedCredit(tx, estimateId);
       await reconcileCompanyProfit(tx, estimateId);
       await refreshScheduledInstallation(tx, estimateId);
       const estimate = await tx.estimate.findUnique({ where: { id: estimateId }, include: { order: true, status: true } });

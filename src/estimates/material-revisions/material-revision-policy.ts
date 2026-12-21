@@ -62,7 +62,7 @@ export function ownerCanAddBeforeRemeasurement(estimate: any, actorId: number): 
 export function materialRevisionPaymentBlock(estimate: any) {
   if ((estimate.payments ?? []).some((payment: any) => payment.status === 'PENDING' && payment.stripeSessionId))
     return 'Cancel the open checkout before preparing or approving a material revision.';
-  if ((estimate.payments ?? []).some((payment: any) => payment.refundReviewPending))
+  if (estimate.creditRefundRequests?.length || (estimate.payments ?? []).some((payment: any) => payment.refundReviewPending))
     return 'Complete the pending refund review before changing the material agreement.';
   return null;
 }

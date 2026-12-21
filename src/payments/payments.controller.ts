@@ -1,4 +1,5 @@
 import { ReviewRefundDto } from './dto/review-refund.dto';
+import { TransferCreditDto, RefundCreditDto } from './dto/order-credit.dto';
 // @/payments/payments.controller.ts
 import {
   Body,
@@ -25,6 +26,30 @@ import { InstallationPricingInterceptor } from '@/installation/installation-pric
 @Controller('payments')
 export class PaymentsController {
   constructor(private readonly payments: PaymentsService) {}
+
+  @Get('account-credit')
+  @Roles('client', 'dealer', 'admin')
+  ownCredit(@Req() req: Request) {
+    return this.payments.readCredit(req.user as AuthUser);
+  }
+
+  @Get('estimates/:estimateId/credit')
+  @Roles('client', 'dealer', 'admin')
+  estimateCredit(@Param('estimateId', ParseIntPipe) id: number, @Req() req: Request) {
+    return this.payments.readCredit(req.user as AuthUser, id);
+  }
+
+  @Post('estimates/:estimateId/credit/transfer')
+  @Roles('admin')
+  transferCredit(@Param('estimateId', ParseIntPipe) id: number, @Body() dto: TransferCreditDto, @Req() req: Request) {
+    return this.payments.transferCredit(req.user as AuthUser, id, dto);
+  }
+
+  @Post('estimates/:estimateId/credit/refund')
+  @Roles('admin')
+  refundCredit(@Param('estimateId', ParseIntPipe) id: number, @Body() dto: RefundCreditDto, @Req() req: Request) {
+    return this.payments.refundCredit(req.user as AuthUser, id, dto);
+  }
 
   @Roles('admin', 'dealer')
   @UseInterceptors(InstallationPricingInterceptor)
@@ -111,6 +136,7 @@ export class PaymentsController {
       estimateId: dto.estimateId, type: dto.type, sequence: dto.sequence, sequences: dto.sequences,
       payFullBalance: dto.payFullBalance, customAmount: dto.customAmount, expectedBalance: dto.expectedBalance,
       manual: dto.manual, resumeSequence: dto.resumeSequence, user: req.user as AuthUser,
+      applyAccountCredit: dto.applyAccountCredit,
     });
   }
 
@@ -123,6 +149,7 @@ export class PaymentsController {
     const user = req.user as AuthUser;
 
     return this.payments.createCheckoutSessionForEstimate({
+      applyAccountCredit: dto.applyAccountCredit,
       estimateId: dto.estimateId,
       confirmation: dto.confirmation,
       fulfillmentRevision: dto.fulfillmentRevision,

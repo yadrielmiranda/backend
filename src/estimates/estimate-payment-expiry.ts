@@ -1,7 +1,7 @@
 import { ConflictException } from '@nestjs/common';
 import { hasRetainedInstallationDeposit } from '@/payment-plans/payment-plan';
 import {
-  type AccountedPayment, hasRefundHistory, paidPrincipal, paymentIsCovered,
+  type AccountedPayment, hasRefundHistory, appliedPrincipal, paymentIsCovered,
 } from '@/payments/payment-accounting';
 
 type ProjectPayment = AccountedPayment & {
@@ -28,14 +28,14 @@ function belongsToCurrentInstallation(estimate: Project, payment: ProjectPayment
 }
 
 function hasCoveredPrincipal(payment: ProjectPayment) {
-  return paidPrincipal(payment).gt(0) && paymentIsCovered(payment);
+  return appliedPrincipal(payment).gt(0) && paymentIsCovered(payment);
 }
 
 export function hasConfirmedProjectPayment(estimate: Project) {
   return estimate.payments.some(payment => {
     // An installment can be PENDING again while still carrying a confirmed partial receipt.
     if (payment.type === 'MATERIAL' || payment.type === 'INSTALLMENT')
-      return !payment.refundReviewPending && paidPrincipal(payment).gt(0);
+      return !payment.refundReviewPending && appliedPrincipal(payment).gt(0);
     // Before installment plans, a separate permit could be the first payment
     // when the dealer supplied the measurements and the deposit was waived.
     const standalonePermit = payment.type === 'PERMIT' && !estimate.paymentPlanSnapshot &&

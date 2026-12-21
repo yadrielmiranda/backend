@@ -60,7 +60,7 @@ type ExistingBusiness = {
 export function hasExistingBusiness(estimate: ExistingBusiness): boolean {
   return Boolean(estimate.order || estimate.payments?.some(payment =>
     payment.status === 'PAID' || payment.status === 'REFUNDED' || payment.paidAt ||
-    paidPrincipal(payment).gt(0) || decimalAmount(payment.refundedAmount).gt(0) ||
+    paidPrincipal(payment).gt(0) || decimalAmount(payment.creditApplied).gt(0) || decimalAmount(payment.refundedAmount).gt(0) ||
     decimalAmount(payment.refundCreditAmount).gt(0) || payment.refundReviewPending,
   ));
 }

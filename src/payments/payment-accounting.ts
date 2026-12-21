@@ -5,6 +5,9 @@ export type AccountedPayment = {
   status?: string;
   baseAmount?: Money;
   netPaidBaseAmount?: Money;
+  creditApplied?: Money;
+  creditTransferred?: Money;
+  creditReserved?: Money;
   originalBaseAmount?: Money;
   refundedAmount?: Money;
   refundCreditAmount?: Money;
@@ -35,6 +38,11 @@ export const paidPrincipal = (payment: AccountedPayment) =>
       ? decimalAmount(payment.baseAmount)
       : new Decimal(0);
 
+// Only funds still assigned to this project settle its milestones. Cash
+// reporting and refunds continue to use the original receipt ledger.
+export const appliedPrincipal = (payment: AccountedPayment) => Decimal.max(0,
+  paidPrincipal(payment).add(decimalAmount(payment.creditApplied)).minus(decimalAmount(payment.creditTransferred)));
+
 // Remeasurement retains the net principal only, excluding fees and refund credits.
 export function netInstallationDeposit(payments: readonly (AccountedPayment & { type: string })[]) {
   const net = payments.reduce((sum, payment) => payment.type === 'INSTALLATION_DEPOSIT'
@@ -54,6 +62,7 @@ export const remainingRefundBalance = (payment: AccountedPayment) =>
     0,
     decimalAmount(payment.originalBaseAmount ?? payment.baseAmount)
       .minus(paidPrincipal(payment))
+      .minus(decimalAmount(payment.creditApplied))
       .minus(decimalAmount(payment.refundCreditAmount)),
   );
 
@@ -70,7 +79,7 @@ export const paymentIsCovered = (payment?: AccountedPayment | null) =>
       !payment.refundReviewPending &&
       (payment.originalBaseAmount != null || hasRefundHistory(payment)
         ? remainingRefundBalance(payment).eq(0)
-          && (payment.status === 'PAID' || paidPrincipal(payment).gt(0)
+          && (payment.status === 'PAID' || appliedPrincipal(payment).gt(0)
             || decimalAmount(payment.refundCreditAmount).gt(0))
         : payment.status === 'PAID'),
   );

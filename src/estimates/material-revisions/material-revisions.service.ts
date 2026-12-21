@@ -35,6 +35,7 @@ import { BeginMaterialRevisionDto, MaterialRevisionCustomerDto, MaterialRevision
 const include = {
   ...agreementEstimateInclude,
   order: { include: { status: true } }, payments: { include: paymentReceiptCount },
+  creditRefundRequests: { where: { status: { in: ['RESERVED', 'PENDING', 'REVIEW'] } }, take: 1, select: { id: true } },
   pieces: { orderBy: { id: 'asc' as const }, include: { ...revisionPieceInclude, factoryUnits: { select: { lineNumber: true } } } },
   installationJob: { include: {
     measurements: { orderBy: { id: 'asc' as const } }, permit: true,

@@ -9,7 +9,7 @@ import type { CalculatedPieceCombined } from '@/estimates/calculation/estimate-p
 import { buildPublicEstimateData } from '@/estimates/public-share/public-estimate-data';
 import { scheduleAmounts } from '@/payment-plans/payment-schedule';
 import { hasRetainedInstallationDeposit, sumAmounts } from '@/payment-plans/payment-plan';
-import { decimalAmount, paidPrincipal } from '@/payments/payment-accounting';
+import { decimalAmount, appliedPrincipal } from '@/payments/payment-accounting';
 import { stripEnergySnapshotMetadata } from '@/energy-ratings/energy-rating-lookup';
 
 export type MaterialRevisionItemSnapshot = {
@@ -132,7 +132,7 @@ export function revisionProjectSummary(estimate: any) {
   const payments = (estimate.payments ?? []).filter((payment: any) =>
     !(retainedDeposit && payment.type === 'INSTALLATION_DEPOSIT') &&
     ['MATERIAL', 'INSTALLMENT', 'INSTALLATION_DEPOSIT', 'INSTALLATION', 'PERMIT'].includes(payment.type));
-  const paid = payments.reduce((sum: Decimal, payment: any) => sum.add(paidPrincipal(payment)), new Decimal(0));
+  const paid = payments.reduce((sum: Decimal, payment: any) => sum.add(appliedPrincipal(payment)), new Decimal(0));
   const credits = payments.reduce((sum: Decimal, payment: any) => sum.add(decimalAmount(payment.refundCreditAmount)), new Decimal(0));
   return {
     material: amounts.material,

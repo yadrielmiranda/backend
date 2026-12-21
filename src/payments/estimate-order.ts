@@ -9,7 +9,7 @@ import { calculateMaterialFinancials, resolveMaterialSaleSubtotal } from '@/orde
 import { PENDING_ORDER_REVIEW, planSnapshot } from '@/payment-plans/payment-plan';
 import { getPaymentSchedule, hasOutstandingOrderInstallments, preOrderMaterialCredits, synchronizeScheduleChanges } from '@/payment-plans/payment-schedule';
 import { snapshotReferralReward } from '@/referrals/referral-terms';
-import { paidPrincipal } from './payment-accounting';
+import { appliedPrincipal } from './payment-accounting';
 
 export const paymentEstimateInclude = {
   order: true, status: true, installationJob: true, user: { include: { role: true } },
@@ -25,7 +25,7 @@ type Schedule = NonNullable<Awaited<ReturnType<typeof getPaymentSchedule>>>;
 // El depósito o una cuota futura por sí solos no confirman la primera cuota.
 export function initialPaymentConfirmed(payment: Payment) {
   return !payment.refundReviewPending &&
-    (payment.status === PaymentStatus.PAID || payment.paidAt != null || paidPrincipal(payment).gt(0));
+    (payment.status === PaymentStatus.PAID || payment.paidAt != null || appliedPrincipal(payment).gt(0));
 }
 
 async function loadInitialPayment(tx: Prisma.TransactionClient, idEst: number, sequence: number) {
@@ -64,7 +64,7 @@ export async function ensureEstimateOrder(
 ): Promise<boolean> {
   const fromRevision = Boolean(revisedSchedule);
   const estimate = payment.estimate;
-  let amount = payment.baseAmount;
+  let amount = payment.creditApplied?.gt(0) ? new Prisma.Decimal(appliedPrincipal(payment).toFixed(2)) : payment.baseAmount;
   let paymentPlanSnapshot: Prisma.InputJsonValue | undefined;
   if (payment.type === PaymentType.INSTALLMENT) {
     const schedule = revisedSchedule ?? await getPaymentSchedule(tx, payment.idEst);
@@ -95,7 +95,7 @@ export async function ensureEstimateOrder(
       }
       // El abono inicial puede estar repartido entre varios recibos. No sumar
       // depósitos, créditos, City Fee ni anticipos de etapas posteriores.
-      amount = new Prisma.Decimal(paidPrincipal(payment).toFixed(2));
+      amount = new Prisma.Decimal(appliedPrincipal(payment).toFixed(2));
       for (const row of schedule.rows) {
         if (row.materialRevision && row.milestone === 'ORDER' && row.kind !== 'CITY_FEE' && row.sequence !== initial.sequence)
           amount = amount.add(row.paid);

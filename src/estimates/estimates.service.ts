@@ -3101,6 +3101,9 @@ export class EstimatesService {
         await tx.installationJob.delete({ where: { id: estimate.installationJob.id } });
       }
       await tx.piece.deleteMany({ where: { idEst: where.id } });
+      // Released holds on a discarded, unpaid checkout carry no funds.
+      // The foreign keys still protect every active or consumed credit.
+      await tx.creditUse?.deleteMany({ where: { estimateId: estimate.id, status: 'RELEASED' } });
       await tx.estimate.delete({ where: { id: where.id } });
 
       // EventLog + TempLog (tu LogsService nuevo)

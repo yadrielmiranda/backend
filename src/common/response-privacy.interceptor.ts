@@ -172,6 +172,10 @@ export function presentApiResponse(value: unknown, user?: AuthUser, privateDetai
     const isUser = 'username' in input && ('idRole' in input || 'password' in input);
     const output = Object.fromEntries(Object.entries(input)
       .filter(([key]) => !credentials.has(key) && (!isUser || userFields.has(key)) &&
+        // Account movements are scoped by the credit endpoints. Never expose
+        // internal tender counters via embedded payment records or public views.
+        key !== 'creditReserved' && key !== 'creditTransferred' &&
+        !(key === 'creditApplied' && 'baseAmount' in input) &&
         (key !== 'contactEmail' || staff) &&
         (user?.role?.name === 'admin' || !referralAdministration.has(key)) &&
         (user?.role?.name === 'admin' || !paymentPlanAdministration.has(key)) &&

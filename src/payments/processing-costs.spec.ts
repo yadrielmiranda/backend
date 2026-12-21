@@ -56,6 +56,29 @@ function fixture(receipts = [receipt(1, { material: '100.00' })]) {
 }
 
 describe('Stripe processing costs from immutable payment allocations', () => {
+  it('returns only material principal on a mixed installment, preserving the surcharge and installation split', async () => {
+    const item = receipt(1, { material: '103.00', installation: '185.40' }, '8.40', '3.00');
+    item.processingCostSnapshot = freezeProcessingCostSnapshot({ baseAmount: '280', surchargeAmount: '8.40', totalAmount: '288.40',
+      processingComponents: withInstallationProcessingShare({ ...singleProcessingComponent('material', '100'), installation: '180.00' },
+        buildInstallationProcessingShare({ quote: { total: '180', providerCostSnapshot: { schema: 1, total: '150' } } })) });
+    const f = fixture([item]);
+    await f.run();
+    const before = f.cost().allocationSnapshot.installationProcessing;
+    const returned = refund('re_material', 4259, balance('txn_return', 0));
+    Object.assign(item, { creditRefundRequests: [{ stripeRefundId: returned.id }] });
+    item.allocations.push({ refundId: returned.id, amount: decimal('42.59'), baseAmount: decimal('42.59') });
+    await f.run([returned]); await f.run([returned]);
+    expect(f.cost().status).toBe('CONFIRMED');
+    expect(f.cost().allocationSnapshot.refunds).toEqual([expect.objectContaining({
+      materialOnly: true, components: { material: '42.59', installation: '0.00', permit: '0.00', city: '0.00', other: '0.00' },
+    })]);
+    expect(f.cost().materialSurcharge.toFixed(2)).toBe('3.00');
+    expect(f.cost().fee.toFixed(2)).toBe('3.00');
+    expect(f.cost().allocationSnapshot.installationProcessing).toMatchObject({
+      status: 'CONFIRMED', provider: before.provider, company: before.company,
+    });
+  });
+
   it('removes only the retained deposit fee and surcharge on cancellation, retries and refunds', async () => {
     const item = receipt(1, { material: '257.50' }, '7.50', '7.50');
     item.payment.type = 'INSTALLATION_DEPOSIT';

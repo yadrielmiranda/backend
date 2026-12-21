@@ -4,6 +4,10 @@ import { PaymentType } from '@prisma/client';
 
 export class CreateCheckoutSessionDto {
   @IsOptional()
+  @IsBoolean()
+  applyAccountCredit?: boolean;
+
+  @IsOptional()
   @Matches(/^[0-9a-f]{64}$/)
   confirmation?: string;
 

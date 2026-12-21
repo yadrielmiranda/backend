@@ -74,7 +74,7 @@ export async function estimateClientCoverage(db: Prisma.TransactionClient, estim
       payments: { where: {
         type: { in: ['MATERIAL', 'INSTALLMENT'] },
         OR: [{ status: { in: ['PAID', 'REFUNDED'] } }, { paidAt: { not: null } },
-          { netPaidBaseAmount: { gt: 0 } }, { receipts: { some: {} } }],
+          { netPaidBaseAmount: { gt: 0 } }, { creditApplied: { gt: 0 } }, { receipts: { some: {} } }],
       }, select: { id: true }, take: 1 },
     },
   });

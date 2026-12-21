@@ -5,12 +5,15 @@ import { decimalAmount } from './payment-accounting';
 
 type Amount = { toString(): string };
 type Charge = {
+  creditReserved?: Amount;
+  accountCreditApplied?: Amount;
   baseAmount: Amount;
   surchargePercent?: Amount;
   surchargeAmount?: Amount;
   amount?: Amount;
 };
 type QuoteContext = Omit<Charge, 'amount'> & {
+  accountCreditAvailable?: Amount;
   type: PaymentType;
   paymentSequence: number;
   totalAmount?: Amount;
@@ -21,6 +24,9 @@ type QuoteContext = Omit<Charge, 'amount'> & {
 type CheckoutRow = Pick<Payment, 'status' | 'stripeSessionId' | 'type' | 'sequence'> & Charge;
 
 export type PaymentQuote = {
+  accountCreditAvailable?: string;
+  accountCreditApplied?: string;
+  amountBeforeCredit?: string;
   baseAmount: string;
   surchargePercent: string;
   surchargeAmount: string;
@@ -63,10 +69,14 @@ function totals(rows: readonly Charge[]) {
   };
 }
 
+export const grossBase = (row: Charge) =>
+  decimalAmount(row.baseAmount).add(decimalAmount(row.creditReserved ?? row.accountCreditApplied));
+
 export function paymentCheckoutGroups(rows: readonly CheckoutRow[]) {
   return pendingGroups(rows).map(group => ({
     items: group.map(({ type, sequence }) => ({ type, sequence })),
     ...totals(group),
+    baseAmount: group.reduce((sum, row) => sum.add(grossBase(row)), decimalAmount(0)).toFixed(2),
   }));
 }
 
@@ -81,20 +91,21 @@ export function buildPaymentQuote(
   const saved = manual ? undefined : pendingGroups(checkoutRows).find(group =>
     group.length === contexts.length && contexts.every(context => group.some(row =>
       row.type === context.type && row.sequence === context.paymentSequence &&
-      (useSavedBase || decimalAmount(row.baseAmount).eq(decimalAmount(context.baseAmount))))));
+      (useSavedBase || grossBase(row).eq(grossBase(context))))));
 
   const zero = decimalAmount(0);
-  const charges = contexts.map(context => {
+  const charges: Charge[] = contexts.map(context => {
     const prior = saved?.find(row => row.type === context.type && row.sequence === context.paymentSequence);
     return prior ?? {
       baseAmount: context.baseAmount,
+      accountCreditApplied: context.accountCreditApplied,
       surchargePercent: manual ? zero : context.surchargePercent,
       surchargeAmount: manual ? zero : context.surchargeAmount,
       amount: manual ? context.baseAmount : context.totalAmount,
     };
   });
   const items = contexts.map((context, index) => {
-    const baseAmount = decimalAmount(charges[index].baseAmount).toFixed(2);
+    const baseAmount = grossBase(charges[index]).toFixed(2);
     return {
       type: context.type,
       sequence: context.paymentSequence,
@@ -106,8 +117,11 @@ export function buildPaymentQuote(
     };
   });
   const cityFees = items.filter(item => item.cityFeeAmount != null);
+  const applied = charges.reduce((sum, c) => sum.add(decimalAmount(c.creditReserved ?? c.accountCreditApplied)), zero);
   const amounts = {
     ...totals(charges),
+    ...(applied.gt(0) && { accountCreditApplied: applied.toFixed(2),
+      amountBeforeCredit: items.reduce((sum, item) => sum.add(item.baseAmount), zero).toFixed(2) }),
     ...(cityFees.length ? {
       cityFeeAmount: cityFees.reduce((sum, item) => sum.add(item.cityFeeAmount), zero).toFixed(2),
     } : {}),
@@ -115,10 +129,14 @@ export function buildPaymentQuote(
   // Fresh and resumed sessions with the same money are interchangeable. Bind each fee to its item.
   const allocation = items.map((item, index) => ({
     ...item,
+    ...(applied.gt(0) && { cash: decimalAmount(charges[index].baseAmount).toFixed(2) }),
     surchargeAmount: decimalAmount(charges[index].surchargeAmount).toFixed(2),
   })).sort((a, b) => a.type.localeCompare(b.type) || a.sequence - b.sequence);
   const confirmation = createHash('sha256').update(JSON.stringify({ ...amounts, allocation })).digest('hex');
-  return { ...amounts, checkoutStarted: Boolean(saved), confirmation, items };
+  return { ...amounts, checkoutStarted: Boolean(saved), confirmation, items,
+    ...(!saved && contexts[0].accountCreditAvailable && {
+      accountCreditAvailable: decimalAmount(contexts[0].accountCreditAvailable).toFixed(2),
+    }) };
 }
 
 export function assertPaymentQuote(confirmation: string | undefined, quote: PaymentQuote): void {

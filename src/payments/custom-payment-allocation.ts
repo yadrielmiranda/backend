@@ -1,7 +1,7 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import Decimal from 'decimal.js';
 import { milestones } from '@/payment-plans/payment-plan';
-import { cents, distributeCents, paidPrincipal, type AccountedPayment } from './payment-accounting';
+import { cents, distributeCents, appliedPrincipal, type AccountedPayment } from './payment-accounting';
 import type { ProcessingComponents } from './processing-cost-snapshot';
 import { withInstallationProcessingShare } from './installation-processing-cost';
 
@@ -47,5 +47,5 @@ export function partialProcessingComponents(components: ProcessingComponents, am
 /** The obligation excludes credits from deposits/other rows, but includes this
  * payment's captured principal and approved refund reductions. */
 export function installmentObligation(balance: Decimal, previous?: AccountedPayment | null): Decimal {
-  return balance.add(paidPrincipal(previous ?? {})).add(String(previous?.refundCreditAmount ?? 0));
+  return balance.add(appliedPrincipal(previous ?? {})).add(String(previous?.refundCreditAmount ?? 0));
 }

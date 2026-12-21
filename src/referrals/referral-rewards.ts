@@ -5,7 +5,7 @@ import { calculateMaterialProfitBases } from '@/common/material-profit-bases';
 import type { EarningsPlanSnapshot } from '@/earnings-plans/earnings-plan';
 import { buildPaymentSchedule, paymentPlanForEstimate, scheduleAmounts, scheduleInclude } from '@/payment-plans/payment-schedule';
 import { paymentsForSchedule } from '@/payment-plans/payment-plan';
-import { decimalAmount, paidPrincipal } from '@/payments/payment-accounting';
+import { decimalAmount, appliedPrincipal } from '@/payments/payment-accounting';
 import { installmentProcessingComponents, refundedProcessingComponents } from '@/payments/processing-cost-snapshot';
 import { internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
 
@@ -76,7 +76,7 @@ export function referralMaterialSettlement(estimate: any): MaterialSettlement {
       if (components.allocationPending) allocationPending = true;
       return new Decimal(components.material);
     };
-    const received = material.reduce((sum: Decimal, payment: any) => sum.add(materialShare(payment, paidPrincipal(payment))), new Decimal(0));
+    const received = material.reduce((sum: Decimal, payment: any) => sum.add(materialShare(payment, appliedPrincipal(payment))), new Decimal(0));
     const refundCredit = material.reduce((sum: Decimal, payment: any) => sum.add(materialShare(payment, decimalAmount(payment.refundCreditAmount))), new Decimal(0));
     return {
       gross, refundCredit,

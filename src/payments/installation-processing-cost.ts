@@ -201,7 +201,9 @@ export function allocateInstallationCheckoutShares(
             parties.some(party => surcharge[party] > captured[party])) throw new Error('Invalid previous installation split.');
         for (const party of parties) principal[party] += captured[party] - surcharge[party];
       }
-      if (successes.length) {
+      // Manual returns of surplus material principal have no Stripe fee
+      // snapshot and never consume any part of the installation allocation.
+      if (successes.length && (group[0].stripeChargeId || successes.some(row => !row.refundId.startsWith('manual:')))) {
         const cost = costs.find(item => item.stripeChargeId === chargeId);
         const saved = record(cost?.allocationSnapshot);
         const refundAmounts = new Map<string, number>();
@@ -299,7 +301,9 @@ export function buildInstallationProcessingAllocation(
       const refundComponents = componentKeys.map(() => 0);
       frozen.forEach((item, index) => {
         const amount = amounts[index];
-        const portions = distributeCents(amount, item.remaining);
+        const portions = distributeCents(amount, refund.materialOnly
+          ? item.remaining.map((value, i) => componentKeys[i] === 'material' ? value : 0)
+          : item.remaining);
         portions.forEach((value, i) => { refundComponents[i] += value; item.remaining[i] -= value; });
         const receiptSurcharge = cents(item.receipt.surchargeAmount);
         const refundedSurcharge = hasLedger ? amount - (ledger[index].length ? cents(ledger[index][0].baseAmount) : 0)

@@ -382,7 +382,8 @@ describe('PaymentsService reconciliation', () => {
     expect(repairs[0].where.AND.OR).toEqual(expect.arrayContaining([
       { status: PaymentStatus.PAID },
       expect.objectContaining({
-        type: PaymentType.INSTALLMENT, sequence: 1, netPaidBaseAmount: { gt: 0 }, refundReviewPending: false,
+        type: PaymentType.INSTALLMENT, sequence: 1, refundReviewPending: false,
+        OR: [{ netPaidBaseAmount: { gt: 0 } }, { creditApplied: { gt: 0 } }],
         status: { in: [PaymentStatus.CANCELED, PaymentStatus.EXPIRED, PaymentStatus.FAILED] },
         estimate: { status: { name: 'Active' }, materialRevisions: { some: { status: 'APPLIED' } } },
       }),

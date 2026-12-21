@@ -35,7 +35,7 @@ export const paymentReceiptCount = {
 
 export const estimatePaymentLockSelect = {
   type: true, status: true, paidAt: true, stripeSessionId: true,
-  netPaidBaseAmount: true, refundedAmount: true, refundCreditAmount: true,
+  netPaidBaseAmount: true, creditApplied: true, creditTransferred: true, refundedAmount: true, refundCreditAmount: true,
   refundReviewPending: true, ...paymentReceiptCount,
 } satisfies Prisma.PaymentSelect;
 
@@ -53,6 +53,7 @@ function hasPaymentHistory(payment: PaymentHistory): boolean {
     payment.receipts?.length ||
     payment._count?.receipts ||
     paidPrincipal(payment).gt(0) ||
+    decimalAmount(payment.creditApplied).gt(0) ||
     decimalAmount(payment.refundedAmount).gt(0) ||
     decimalAmount(payment.refundCreditAmount).gt(0) ||
     payment.refundReviewPending,
@@ -120,6 +121,7 @@ export const paymentBlockingEstimateExpiry = {
         { paidAt: { not: null } },
         { receipts: { some: {} } },
         { netPaidBaseAmount: { gt: 0 } },
+        { creditApplied: { gt: 0 } },
         { refundedAmount: { gt: 0 } },
         { refundCreditAmount: { gt: 0 } },
         { refundReviewPending: true },

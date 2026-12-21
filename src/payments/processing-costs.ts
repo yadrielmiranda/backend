@@ -12,6 +12,7 @@ type Receipt = {
   id: number; amount: { toString(): string }; surchargeAmount: { toString(): string };
   currency: string; processingCostSnapshot: unknown; payment: { idEst: number };
   allocations: Array<{ refundId: string; amount: { toString(): string }; baseAmount: { toString(): string } }>;
+  creditRefundRequests?: Array<{ stripeRefundId: string | null }>;
 };
 type FrozenReceipt = {
   receipt: Receipt; components: Components; total: number; surcharge: number; materialSurcharge: number;
@@ -93,7 +94,7 @@ async function readFee(stripe: Stripe, reference: string | Stripe.BalanceTransac
   return { fee: transaction.fee, balanceTransactionId: transaction.id, status: 'CONFIRMED' };
 }
 
-function refundWeights(refund: Stripe.Refund, receipts: FrozenReceipt[]): Components {
+function refundWeights(refund: Stripe.Refund, receipts: FrozenReceipt[], materialOnly: boolean): Components {
   if (!Number.isSafeInteger(refund.amount) || refund.amount < 0) throw new Error('Invalid refunded amount.');
   const allocations = receipts.map(item => item.receipt.allocations.filter(row => row.refundId === refund.id));
   if (allocations.some(rows => rows.length > 1)) throw new Error('Duplicate refund allocation.');
@@ -116,7 +117,11 @@ function refundWeights(refund: Stripe.Refund, receipts: FrozenReceipt[]): Compon
       refundedSurcharge = distributeCents(amount, [item.total - item.refunded - remainingSurcharge, remainingSurcharge])[1];
     }
     if (refundedSurcharge > item.surcharge - item.refundedSurcharge) throw new Error('Refunded surcharge exceeds receipt.');
-    const componentParts = distributeCents(amount, COMPONENTS.map(key => item.remaining[key]));
+    // A matched project-credit refund is a return of material principal only.
+    // It carries neither a surcharge refund nor a share of unrelated services.
+    if (materialOnly && (!fromLedger || refundedSurcharge)) throw new Error('Invalid material credit refund.');
+    const componentParts = distributeCents(amount, COMPONENTS.map(key =>
+      materialOnly && key !== 'material' ? 0 : item.remaining[key]));
     COMPONENTS.forEach((key, i) => { result[key] += componentParts[i]; item.remaining[key] -= componentParts[i]; });
     item.refunded += amount;
     item.refundedSurcharge += refundedSurcharge;
@@ -133,7 +138,8 @@ export async function reconcileStripeProcessingCost(
 ) {
   const receipts = await tx.paymentReceipt.findMany({
     where: { stripeChargeId: charge.id }, orderBy: { id: 'asc' },
-    include: { payment: { select: { idEst: true } }, allocations: true },
+    include: { payment: { select: { idEst: true } }, allocations: true,
+      creditRefundRequests: { where: { status: 'SUCCEEDED' }, select: { stripeRefundId: true } } },
   }) as unknown as Receipt[];
   if (!receipts.length || receipts.every(receipt => receipt.processingCostSnapshot == null)) return { status: 'SKIPPED' as const };
   const existing = await tx.stripeProcessingCost.findUnique({ where: { stripeChargeId: charge.id } });
@@ -200,7 +206,8 @@ export async function reconcileStripeProcessingCost(
     });
     for (const refund of succeeded) {
       if (refund.currency !== charge.currency) throw new Error('Refund currency mismatch.');
-      const weights = refundWeights(refund, frozen);
+      const materialOnly = receipts.some(r => r.creditRefundRequests?.some(request => request.stripeRefundId === refund.id));
+      const weights = refundWeights(refund, frozen, materialOnly);
       const previous = Array.isArray(saved?.refunds) ? saved.refunds.find((item: any) => item.refundId === refund.id) : null;
       if (previous && (previous.amount !== display(refund.amount) || !sameComponents(previous.components, weights)))
         throw new Error('Frozen refund allocation changed.');
@@ -212,6 +219,7 @@ export async function reconcileStripeProcessingCost(
       if (cost.fee !== null) fee = (fee ?? 0) + cost.fee;
       if (material !== null) materialFee = (materialFee ?? 0) + material;
       allocationSnapshot.refunds.push({ refundId: refund.id, amount: display(refund.amount), components: componentJson(weights),
+        ...(materialOnly && { materialOnly: true }),
         fee: cost.fee === null ? null : display(cost.fee), materialFee: material === null ? null : display(material),
         balanceTransactionId: cost.balanceTransactionId });
     }

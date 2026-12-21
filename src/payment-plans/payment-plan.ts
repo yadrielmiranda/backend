@@ -1,4 +1,4 @@
-import { AccountedPayment, decimalAmount, paidPrincipal } from '@/payments/payment-accounting';
+import { AccountedPayment, decimalAmount, appliedPrincipal, paidPrincipal } from '@/payments/payment-accounting';
 import Decimal from 'decimal.js';
 import { BadRequestException } from '@nestjs/common';
 
@@ -350,7 +350,7 @@ export function allocateSchedule(
     const approvedCredit = matching.reduce((sum, p) => sum.add(decimalAmount(p.refundCreditAmount)), new Decimal(0));
     const originalAmount = new Decimal(row.amount);
     const amount = originalAmount.lt(0) ? originalAmount : Decimal.max(0, originalAmount.minus(approvedCredit));
-    const direct = matching.reduce((sum, p) => sum.add(paidPrincipal(p)), new Decimal(0));
+    const direct = matching.reduce((sum, p) => sum.add(appliedPrincipal(p)), new Decimal(0));
     return { row, matching, approvedCredit, originalAmount, amount, direct, reserved: new Decimal(0) };
   });
   // Reservar cada reducción para las cuotas de su etapa antes de
@@ -430,7 +430,7 @@ export function allocateSchedule(
     : (result.find((row) => row.status === 'DUE') ?? null);
   const installmentsPaid = paid
     .filter((p) => p.type === 'INSTALLMENT')
-    .reduce((sum, p) => sum.add(paidPrincipal(p)), new Decimal(0));
+    .reduce((sum, p) => sum.add(appliedPrincipal(p)), new Decimal(0));
   const total = Decimal.max(0, rows.reduce((sum, row) => sum.add(row.amount), new Decimal(0)).minus(approvedCredits));
   const received = deposit.add(permit).add(installmentsPaid);
   return {

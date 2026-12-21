@@ -250,7 +250,7 @@ describe('Payment protection across installment retries', () => {
         type: { in: ['MATERIAL', 'INSTALLMENT'] },
         OR: expect.arrayContaining([
           { status: 'REFUNDED' }, { paidAt: { not: null } }, { receipts: { some: {} } },
-          { netPaidBaseAmount: { gt: 0 } }, { refundedAmount: { gt: 0 } },
+          { netPaidBaseAmount: { gt: 0 } }, { creditApplied: { gt: 0 } }, { refundedAmount: { gt: 0 } },
           { refundCreditAmount: { gt: 0 } }, { refundReviewPending: true },
         ]),
       },
