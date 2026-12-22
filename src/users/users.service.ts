@@ -27,7 +27,7 @@ import {
 } from '@/common/username-policy';
 
 export type UserSafe = Omit<User,
-  'password' | 'networkSuspendedByAdmin' | 'networkTaxRate' |
+  'password' | 'hideBalanceInHeader' | 'networkSuspendedByAdmin' | 'networkTaxRate' |
   'companyName' | 'estimatedMonthlySales' | 'yearsOfExperience'
 > & {
   role: Prisma.RoleGetPayload<{

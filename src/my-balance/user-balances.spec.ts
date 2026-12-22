@@ -53,6 +53,7 @@ function fixture() {
   return {
     write,
     user: { findMany: jest.fn(allowed), findFirst: jest.fn(args => allowed(args)[0]),
+      findUniqueOrThrow: jest.fn(() => ({ hideBalanceInHeader: true })),
       findUnique: jest.fn(({ where }) => users.find(u => u.id === where.id)) },
     creditLot: {
       groupBy: jest.fn(({ where }) => {
@@ -149,6 +150,8 @@ describe('Admin User Balances', () => {
       referralHistory: { payouts: [{ amount: '33.33', status: 'PROCESSING' }], rewards: [{ orderNumber: 'ORD-1' }, { orderNumber: 'ORD-2' }] },
     });
     expect(detail.body.amounts.total).toBe(mine.total);
+    expect(mine.hidden).toBe(true);
+    expect(list.text + detail.text).not.toMatch(/hideBalanceInHeader|"hidden"/);
     expect(detail.body.referrals).toEqual(mine.referrals);
     expect(detail.body.creditEntries).toContainEqual(expect.objectContaining({ kind: 'TRANSFER', orderNumber: 'ORD-1032' }));
     expect(list.text + detail.text).not.toMatch(/never-return-this|bankName|receiptId|saleSubtotal|rateT|paymentPlan|password/);

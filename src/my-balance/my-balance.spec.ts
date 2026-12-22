@@ -1,4 +1,4 @@
-import { Module, type INestApplication } from '@nestjs/common';
+import { Module, ValidationPipe, type INestApplication } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { Test } from '@nestjs/testing';
 import { Prisma } from '@prisma/client';
@@ -36,7 +36,7 @@ describe('GET /api/my-balance', () => {
     companyProfitEnrollment: { findUnique: jest.fn() },
     companyProfitPayout: { groupBy: jest.fn() },
     companyProfitExpenseAllocation: { groupBy: jest.fn() },
-    user: { findUnique: jest.fn() },
+    user: { findUnique: jest.fn(), findUniqueOrThrow: jest.fn(), update: jest.fn() },
     referralProfile: { findUnique: jest.fn() },
     referralReward: { findMany: jest.fn() },
     referralPayout: { aggregate: jest.fn() },
@@ -51,10 +51,11 @@ describe('GET /api/my-balance', () => {
     const module = await Test.createTestingModule({
       imports: [MyBalanceModule], providers: [{ provide: APP_GUARD, useClass: RolesGuard }],
     }).overrideModule(NotificationsModule).useModule(NoNotifications)
-      .overrideProvider(PrismaService).useValue({ $transaction: (read: (tx: typeof db) => unknown) => read(db) })
+      .overrideProvider(PrismaService).useValue({ ...db, $transaction: (read: (tx: typeof db) => unknown) => read(db) })
       .compile();
     app = module.createNestApplication();
     app.setGlobalPrefix('api');
+    app.useGlobalPipes(new ValidationPipe({ transform: true, whitelist: true, transformOptions: { enableImplicitConversion: true } }));
     app.useGlobalInterceptors(new ResponsePrivacyInterceptor());
     app.use((req: any, _res: unknown, next: () => void) => {
       if (req.headers['x-role']) req.user = { id: Number(req.headers['x-id']), role: { name: req.headers['x-role'] } };
@@ -66,6 +67,12 @@ describe('GET /api/my-balance', () => {
 
   beforeEach(() => {
     jest.resetAllMocks();
+    const hidden = new Map<number, boolean>();
+    db.user.findUniqueOrThrow.mockImplementation(async ({ where }) => ({ hideBalanceInHeader: hidden.get(where.id) ?? false }));
+    db.user.update.mockImplementation(async ({ where, data }) => {
+      hidden.set(where.id, data.hideBalanceInHeader);
+      return { hideBalanceInHeader: data.hideBalanceInHeader };
+    });
     db.$queryRaw.mockImplementation(async query => Array.isArray(query) ? [{ total: 2 }] : []);
     db.companyProfitEnrollment.findUnique.mockResolvedValue({
       firstConfirmedPlan: { validatedAt: new Date(), yadrielUserId: 91, anthonyUserId: 92 },
@@ -97,7 +104,7 @@ describe('GET /api/my-balance', () => {
     db.referralPayout.aggregate.mockResolvedValueOnce(sum('33.33'));
     const { body } = await get('client', 5).expect('Cache-Control', 'private, no-store').expect(200);
     expect(body).toEqual({
-      visible: true, total: '142.59', earnings: null,
+      visible: true, hidden: false, total: '142.59', earnings: null,
       credit: { available: '42.59', reserved: '8.25', hasHistory: true },
       referrals: { available: '66.67', reserved: '33.33', pending: '100.00', adjustmentDebt: '0.00' },
     });
@@ -125,7 +132,7 @@ describe('GET /api/my-balance', () => {
 
   it.each([5, 9, 10, 11])('returns zero for a new client, external account or distributor (%i) without creating a profile', async id => {
     const { body } = await get(id === 5 ? 'client' : 'dealer', id).expect(200);
-    expect(body).toEqual({ visible: true, total: '0.00', credit: noCredit, referrals: noReferrals, earnings: null });
+    expect(body).toEqual({ visible: true, hidden: false, total: '0.00', credit: noCredit, referrals: noReferrals, earnings: null });
     expect(db.referralReward.findMany).not.toHaveBeenCalled();
     expect(db.creditUse.aggregate).not.toHaveBeenCalled();
     expect(db.$queryRaw).not.toHaveBeenCalled();
@@ -164,7 +171,7 @@ describe('GET /api/my-balance', () => {
     }));
     db.creditLot.groupBy.mockResolvedValue([lot('12.34', true)]);
     const { body } = await get('dealer', 11).expect(200);
-    expect(body).toEqual({ visible: true, total: '0.00', credit: { ...noCredit, hasHistory: true }, referrals: null, earnings: null });
+    expect(body).toEqual({ visible: true, hidden: false, total: '0.00', credit: { ...noCredit, hasHistory: true }, referrals: null, earnings: null });
     expect(db.referralProfile.findUnique).not.toHaveBeenCalled();
     expect(db.referralReward.findMany).not.toHaveBeenCalled();
     expect(db.referralPayout.aggregate).not.toHaveBeenCalled();
@@ -176,7 +183,7 @@ describe('GET /api/my-balance', () => {
       { beneficiary: userId === 91 ? 'YADRIEL' : 'ANTHONY', userId, earned: money('33.17') },
     ]);
     const { body } = await get(role, userId).expect(200);
-    expect(body).toEqual({ visible: true, total: '33.17', credit: role === 'client' ? noCredit : null,
+    expect(body).toEqual({ visible: true, hidden: false, total: '33.17', credit: role === 'client' ? noCredit : null,
       referrals: role === 'client' ? noReferrals : null, earnings: { payable: '33.17', carryforward: '0.00' } });
     expect(db.$queryRaw.mock.calls[1][0].values).not.toContain('IMPACT_PLUS');
     expect(db.companyProfitPayout.groupBy.mock.calls[0][0].where).toEqual({ userId });
@@ -193,5 +200,31 @@ describe('GET /api/my-balance', () => {
     await get('technician', 1).expect(403);
     await request(app.getHttpServer()).get('/api/my-balance').expect(403);
     expect(db.creditLot.groupBy).not.toHaveBeenCalled();
+  });
+
+  const save = (role: string, id: number, body: object) => request(app.getHttpServer())
+    .patch('/api/my-balance/visibility?userId=999').set('x-role', role).set('x-id', String(id)).send(body);
+
+  it.each([['dealer', 9], ['client', 5], ['admin', 91], ['operator', 92]] as const)(
+    'persists only the authenticated %s header preference without affecting the amount or access', async (role, id) => {
+      db.creditLot.groupBy.mockResolvedValue([lot('42.59')]);
+      const before = (await get(role, id).expect(200)).body;
+      expect(before.hidden).toBe(false);
+      await save(role, id, { hidden: true }).expect('Cache-Control', 'private, no-store').expect(200, { hidden: true });
+      expect(db.user.update).toHaveBeenCalledWith({
+        where: { id, isActive: true, deletedAt: null }, data: { hideBalanceInHeader: true }, select: { hideBalanceInHeader: true },
+      });
+      await get(role, id).expect(200, { ...before, hidden: true });
+      expect((await get('dealer', 11).expect(200)).body.hidden).toBe(false);
+      await save(role, id, { hidden: false }).expect(200, { hidden: false });
+      await get(role, id).expect(200, before);
+    });
+
+  it('rejects non-boolean preferences, other fields and accounts without personal balance access', async () => {
+    for (const body of [{}, { hidden: 'false' }, { hidden: 1 }, { hidden: null }, { hidden: true, userId: 5 }])
+      await save('dealer', 7, body).expect(400);
+    for (const role of ['admin', 'operator', 'technician', ''])
+      await save(role, 1, { hidden: true }).expect(403);
+    expect(db.user.update).not.toHaveBeenCalled();
   });
 });

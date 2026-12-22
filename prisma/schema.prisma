@@ -517,6 +517,8 @@ model User {
   // Omite depósito y remedición en nuevas solicitudes del dealer.
   noInstallationDeposit Boolean @default(false)
 
+  hideBalanceInHeader Boolean @default(false)
+
   isActive  Boolean   @default(true)
   deletedAt DateTime?
 
