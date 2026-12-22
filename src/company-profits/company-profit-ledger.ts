@@ -134,11 +134,34 @@ async function confirmedCashEstimate(tx: Prisma.TransactionClient, estimate: Est
     ? { ...payment, refundReviewPending: false, refundReviewBaseAmount: new Prisma.Decimal(0) } : payment) };
 }
 
+// A payment can span several charges, including receipts outside the profit plan.
+// Verify the whole payment, but deduct each transfer only from its source receipt.
+// Spending or freezing credit changes availability, never the original transfer.
+async function materialTransfersByReceipt(tx: Prisma.TransactionClient, estimate: Estimate) {
+  const byReceipt = new Map<number, number>();
+  const remaining = new Map(estimate.payments.map(payment => [payment.id, signed(payment.creditTransferred ?? 0)]));
+  if (![...remaining.values()].some(value => value !== 0)) return byReceipt;
+  const lots = await tx.creditLot.findMany({
+    where: { estimateId: estimate.id },
+    select: { receiptId: true, amount: true, returned: true, receipt: { select: { paymentId: true } } },
+  });
+  for (const lot of lots) {
+    // Successful returns are already included in the processor's refund allocation.
+    const amount = signed(lot.amount), returned = signed(lot.returned);
+    const net = amount - returned;
+    const pending = remaining.get(lot.receipt.paymentId);
+    if (pending == null || returned < 0 || net < 0 || net > pending) return null;
+    remaining.set(lot.receipt.paymentId, pending - net);
+    byReceipt.set(lot.receiptId, (byReceipt.get(lot.receiptId) ?? 0) + net);
+  }
+  return [...remaining.values()].some(value => value !== 0) ? null : byReceipt;
+}
+
 type CaptureFacts = {
   principal: number; fee: number; materialAffected: boolean; installation: number; installationDealer: number;
   reasons: string[]; evidence: Record<string, Prisma.InputJsonValue>;
 };
-function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefined, estimateId: number,
+function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefined, estimateId: number, transfers: Map<number, number> | null,
   deposit?: 'DEPOSIT' | 'MIXED'): CaptureFacts {
   const facts: CaptureFacts = { principal: 0, fee: 0, materialAffected: false, installation: 0, installationDealer: 0, reasons: [],
     evidence: { receiptIds: receipts.map(row => row.id), refundIds: [] } };
@@ -186,6 +209,7 @@ function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefine
       saved.refunds.some(row => !validComponents(row.components) || cents(row.amount) !== refundTotals.get(row.refundId) ||
         componentKeys.reduce((sum, key) => sum + cents(row.components[key]), 0) !== cents(row.amount))) return pending('RECEIPT_REVIEW');
     const amounts = componentKeys.map(() => 0);
+    let transferred = 0;
     for (const [index, receipt] of receipts.entries()) {
       const frozen = asRecord(receipt.processingCostSnapshot);
       const row = saved.receipts[index];
@@ -196,6 +220,13 @@ function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefine
         componentKeys.reduce((sum, key) => sum + cents(row.components[key]), 0) !== cents(receipt.amount) ||
         cents(row.total) !== cents(receipt.amount) || cents(receipt.baseAmount) + cents(receipt.surchargeAmount) !== cents(receipt.amount))
         return pending('RECEIPT_REVIEW');
+      const credit = transfers?.get(receipt.id) ?? 0;
+      if (credit) {
+        const refunded = receipt.allocations.reduce((sum, a) => a.refund.status === 'succeeded' ? sum + cents(a.baseAmount) : sum, 0);
+        const material = Math.min(cents(receipt.baseAmount), cents(row.components.material) - cents(row.materialSurcharge));
+        if (credit + refunded > material) return pending('RECEIPT_REVIEW');
+        transferred += credit;
+      }
       componentKeys.forEach((key, i) => { amounts[i] += cents(row.components[key]); });
     }
     if (amounts.reduce((sum, value) => sum + value, 0) !== cents(cost.capturedAmount) ||
@@ -204,13 +235,16 @@ function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefine
     // deposit as earnings from either the materials or the canceled installation.
     if (deposit === 'DEPOSIT') return facts;
     const refundedMaterial = saved.refunds.reduce((total: number, row: any) => total + cents(row.components.material), 0);
-    const principal = amounts[0] - refundedMaterial - cents(cost.materialSurcharge);
+    // The revised sale already sets the profit pool. Align collected principal
+    // before allocating it, keeping the actual processing fee on the charge.
+    const principal = amounts[0] - refundedMaterial - cents(cost.materialSurcharge) - transferred;
     if (principal < 0 || (amounts[0] > 0 && cost.materialFee == null)) return pending('PROCESSING_REVIEW');
     facts.materialAffected = amounts[0] > 0;
     facts.principal = principal;
     facts.fee = signed(cost.materialFee ?? 0) - cents(cost.materialSurcharge);
     facts.evidence.components = saved.components;
     facts.evidence.refundedMaterialWithSurcharge = money(refundedMaterial);
+    if (transferred) facts.evidence.materialCreditTransferred = money(transferred);
     facts.evidence.retainedMaterialSurcharge = cost.materialSurcharge.toFixed(2);
     facts.evidence.materialPrincipal = money(principal);
     facts.evidence.materialProcessingCost = money(facts.fee);
@@ -240,7 +274,7 @@ function splitMaterial(material: number, terms: OrderShares) {
 }
 
 type Progress = { principal: number; fee: number; unknownFee: boolean; company: number };
-function amountsForCapture(estimate: Estimate, terms: OrderShares, facts: CaptureFacts, progress: Progress, eligiblePrincipal: number) {
+function amountsForCapture(estimate: Estimate, terms: OrderShares, facts: CaptureFacts, progress: Progress, eligiblePrincipal: number | null) {
   const balances = empty();
   balances.installation = facts.installation;
   balances.impactPlus = facts.installation;
@@ -268,7 +302,7 @@ function amountsForCapture(estimate: Estimate, terms: OrderShares, facts: Captur
     facts.evidence.companyMaterialBeforeFees = zeroFee.material == null ? null : money(zeroFee.material);
     facts.evidence.expectedCompanyMaterial = zeroFee.expected;
     facts.evidence.factoryCost = estimate.order.rateReal?.toString() ?? null;
-    if (gross < eligiblePrincipal || (gross <= 0 && eligiblePrincipal > 0) ||
+    if (eligiblePrincipal == null || gross < eligiblePrincipal || (gross <= 0 && eligiblePrincipal > 0) ||
       estimate.materialRevisions.length || (estimate.order.referralReward && settlement.review)) {
       facts.reasons.push('MATERIAL_REVIEW');
       return balances;
@@ -452,9 +486,11 @@ export async function reconcileCompanyProfit(tx: Prisma.TransactionClient, estim
   const enrolled = new Set(captures.map(row => row.stripeChargeId));
   const costByCharge = new Map(costs.map(cost => [cost.stripeChargeId, cost]));
   const deposits = await retainedDepositCharges(tx, estimate, [...new Set([...enrolled, ...costByCharge.keys()])]);
+  const transfers = await materialTransfersByReceipt(tx, estimate);
   const facts = captures.map(row => {
     if (!needsIdentityReview.has(row.stripeChargeId))
-      return captureFacts(byCharge.get(row.stripeChargeId) ?? [], costByCharge.get(row.stripeChargeId), estimateId, deposits.get(row.stripeChargeId));
+      return captureFacts(byCharge.get(row.stripeChargeId) ?? [], costByCharge.get(row.stripeChargeId),
+        estimateId, transfers, deposits.get(row.stripeChargeId));
     // Do not reverse or increase previously recognized earnings on contradictory identity.
     // Preserve the last audited basis for the unaffected installments on this same order.
     const evidence = asRecord(row.evidence);
@@ -465,7 +501,7 @@ export async function reconcileCompanyProfit(tx: Prisma.TransactionClient, estim
   // never earn principal or entries, even when their order later receives a qualifying payment.
   const progress: Progress = { principal: 0, fee: 0, unknownFee: false, company: 0 };
   for (const cost of costs) if (!enrolled.has(cost.stripeChargeId) && !deposits.has(cost.stripeChargeId)) advanceFeeBasis(progress, cost);
-  const eligiblePrincipal = facts.reduce((sum, row) => sum + row.principal, 0);
+  const eligiblePrincipal = transfers ? facts.reduce((sum, row) => sum + row.principal, 0) : null;
   const confirmedEstimate = await confirmedCashEstimate(tx, estimate);
   // Manual settlements lock this same row exclusively while checking the available balance.
   // Shared locks keep independent captures concurrent and order a refund against a payout.

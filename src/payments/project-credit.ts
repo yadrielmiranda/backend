@@ -253,6 +253,7 @@ export async function transferOrderCredit(tx: Prisma.TransactionClient, actor: A
     remaining -= part;
   }
   if (remaining) throw changed();
+  await reconcileCompanyProfit(tx, estimateId);
   return { recipientId: decision.accountId, orderNumber: decision.orderNumber, amount: money(decision.excess) };
 }
 

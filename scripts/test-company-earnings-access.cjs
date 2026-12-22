@@ -11,12 +11,12 @@ exports.run = async ({ http, db, users, cutoff, createOrder, makeCharge, run }) 
     assert.match(access.headers['cache-control'], /no-store/);
     const result = await get(actor, '/me' + foreignAccount).expect(allowed ? 200 : 403);
     if (!allowed) {
-      for (const field of ['entries', 'balances', 'payouts', 'expenses']) assert(!Object.hasOwn(result.body, field), actor);
+      for (const field of ['orders', 'entries', 'balances', 'payouts', 'expenses']) assert(!Object.hasOwn(result.body, field), actor);
     }
     return result.body;
   }
   function atZero(statement) {
-    assert.deepEqual(statement.entries, []);
+    assert.deepEqual(statement.orders, []);
     assert.deepEqual(statement.payouts, []);
     assert.deepEqual(statement.expenses, []);
     assert(statement.balances.every(row => Number(row.balance) === 0));
@@ -41,15 +41,41 @@ exports.run = async ({ http, db, users, cutoff, createOrder, makeCharge, run }) 
   console.log('PASS both explicit beneficiaries at zero, all excluded roles, and independent administrative access');
 
   const order = await createOrder('EARNINGS-ACCESS');
-  const payment = await makeCharge(order, 'personal_access', cutoff, [{ parts: { material: '107.00' } }]);
+  const payment = await makeCharge(order, 'personal_access', cutoff, [{ parts: { material: '53.50' } }]);
   await run(order, payment);
   for (const [actor, role] of [['partnerA', 'YADRIEL'], ['partnerC', 'ANTHONY'], ['dealer', 'DEALER']]) {
     const personal = await check(actor, true);
-    assert(personal.entries.length > 0 && personal.entries.every(row => row.beneficiary === role));
+    assert(!Object.hasOwn(personal, 'entries'));
+    assert.equal(personal.orders.length, 1);
+    assert.equal(personal.orders[0].orderNumber, order.order.number);
     assert.equal(personal.balances.length, 1);
+    assert.equal(personal.balances[0].beneficiary, role);
     assert.equal(personal.balances[0].userId, users[actor].id);
     assert(Number(personal.balances[0].earned) > 0);
+    assert.equal(personal.orders[0].amount, personal.balances[0].earned);
+    assert.equal(personal.orders[0].charges[0].movements[0].amount, personal.orders[0].amount);
   }
+  const second = await makeCharge(order, 'second', new Date(+cutoff + 1000), [{ parts: { material: '53.50' } }]);
+  await run(order, second);
+  const latest = new Date(+cutoff + 2000);
+  for (let i = 0; i < 40; i++) {
+    const next = await createOrder('PAGE-' + i, i === 39 ? { real: null } : {});
+    const item = await makeCharge(next, 'page_' + i, latest, [{ parts: { material: '107.00' } }]);
+    await run(next, item);
+  }
+  const firstPage = await check('dealer', true);
+  const lastPage = (await get('dealer', '/me?page=2').expect(200)).body;
+  assert.equal(firstPage.orders.length, 40);
+  assert.equal(firstPage.hasMore, true);
+  assert.equal(firstPage.orders[0].status, 'PROVISIONAL');
+  assert.deepEqual(firstPage.orders[0].charges, []);
+  assert.equal(lastPage.hasMore, false);
+  assert.equal(lastPage.orders.length, 1);
+  assert.equal(lastPage.orders[0].orderNumber, order.order.number);
+  assert.equal(lastPage.orders[0].charges.length, 2);
+  assert.equal(new Set([...firstPage.orders, ...lastPage.orders].map(o => o.estimateId)).size, 41);
+  assert.deepEqual(firstPage.summary, lastPage.summary);
+  console.log('PASS 41 orders across two pages, tied timestamps, pending without zero reviews, two charges in one row');
   await db.user.update({ where: { id: users.dealer.id }, data: { dealerMode: 'EXTERNAL' } });
   await check('dealer', false);
   const adminView = (await get('admin', '/admin').expect(200)).body;

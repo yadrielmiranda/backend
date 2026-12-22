@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const Decimal = require('decimal.js');
 const expenseTests = require('./test-company-profit-expenses.cjs');
+const creditTests = process.argv.includes('--credit') ? require('./test-company-profit-credit.cjs') : null;
 
 process.chdir(path.resolve(__dirname, '..'));
 const source = process.env.DATABASE_URL || require('dotenv').parse(fs.readFileSync('.env')).DATABASE_URL;
@@ -357,7 +358,7 @@ async function createHttpFixture() {
     if (!req.user) throw new UnauthorizedException();
     return true;
   } };
-  const module = await Test.createTestingModule({ imports: [CompanyProfitsModule] })
+  const module = await Test.createTestingModule({ imports: [CompanyProfitsModule], ...(creditTests?.paymentRoutes(db)) })
     .overrideProvider(PrismaService).useValue(db).overrideGuard(JwtAuthGuard).useValue(auth).compile();
   app = module.createNestApplication();
   app.useGlobalGuards(auth, new RolesGuard(module.get(Reflector)));
@@ -390,11 +391,11 @@ async function permissionTests(http) {
     await get(actor, '/me').expect(403);
   }
   const own = (await get('yadriel', '/me').expect(200)).body;
-  assert(own.entries.length > 0 && own.balances.length === 1);
+  assert(own.orders.length > 0 && own.balances.length === 1);
   assert.equal(own.balances[0].userId, users.yadriel.id);
   assert.equal(own.balances[0].beneficiary, 'YADRIEL');
   const internal = (await get('dealer', '/me?userId=' + users.yadriel.id).expect(200)).body;
-  assert(internal.entries.length > 0 && internal.balances.length === 1);
+  assert(internal.orders.length > 0 && internal.balances.length === 1);
   assert.equal(internal.balances[0].beneficiary, 'DEALER');
   assert.equal(internal.balances[0].userId, users.dealer.id);
   const mixed = await db.estimate.findUniqueOrThrow({ where: { number: 'SPLIT-MIXED' } });
@@ -409,9 +410,17 @@ async function permissionTests(http) {
   assert.equal(await db.companyProfitCapture.count({ where: { estimateId: priorOnly.estimate.id } }), 0);
   assert.equal(await db.companyProfitOrder.count({ where: { estimateId: priorOnly.estimate.id } }), 0);
   console.log('PASS admin review is idempotent, dealer access denied, review cannot enroll historical receipts');
-  const serviceAndMaterial = internal.entries.filter(e => e.estimateId === mixed.id);
-  assert.equal(serviceAndMaterial.reduce((sum, e) => sum.plus(e.amount), new Decimal(0)).toFixed(2), '29.37');
-  for (const field of ['yadriel', 'anthony', 'impactPlus', 'material', 'installation', 'evidence', 'authentic']) {
+  const serviceAndMaterial = internal.orders.filter(e => e.estimateId === mixed.id);
+  assert.equal(serviceAndMaterial.length, 1);
+  assert.equal(serviceAndMaterial[0].amount, '29.37');
+  const movements = serviceAndMaterial[0].charges.flatMap(c => c.movements);
+  assert(movements.every(m => m.amount !== '0.00' && m.kind !== 'REVIEW'));
+  assert.equal(movements.reduce((sum, e) => sum.plus(e.amount), new Decimal(0)).toFixed(2), '29.37');
+  const reversed = internal.orders.find(o => o.orderNumber === 'SPLIT-SURCHARGE');
+  assert.equal(reversed.amount, '0.00');
+  assert.deepEqual(reversed.charges[0].movements.map(m => m.kind), ['RECOGNITION', 'REFUND']);
+  assert.equal(internal.orders.find(o => o.orderNumber === 'SPLIT-CUTOFF').charges.length, 2);
+  for (const field of ['yadriel', 'anthony', 'impactPlus', 'material', 'installation', 'evidence', 'authentic', 'stripeChargeId']) {
     assert(!JSON.stringify(internal).includes('"' + field + '":'), 'Private field exposed by dealer projection: ' + field);
   }
   await get('client', '/me').expect(403);
@@ -762,6 +771,9 @@ async function main() {
   assert.equal(sql('SELECT DATABASE()'), database);
   const migrations = fs.readdirSync('prisma/migrations', { withFileTypes: true })
     .filter(item => item.isDirectory()).map(item => item.name).sort();
+  // Upgrade only the profit tables in stages. Seeding with the current Prisma client
+  // already needs the latest user and payment columns, including header visibility.
+  migrations.sort((a, b) => Number(a.includes('company_profit')) - Number(b.includes('company_profit')));
   const feature = migrations.findIndex(name => name.includes('company_profit'));
   assert(feature > 0);
   const migrate = names => sql(names.map(name => fs.readFileSync(path.join('prisma/migrations', name, 'migration.sql'), 'utf8')).join('\n'));
@@ -810,8 +822,9 @@ async function main() {
   }
   const browser = process.argv.includes('--browser');
   const personalAccess = process.argv.includes('--earnings-access');
-  const handoff = browser || personalAccess ? null : await seedHandoff();
-  if (browser || personalAccess) {
+  const cleanSetup = browser || personalAccess || creditTests;
+  const handoff = cleanSetup ? null : await seedHandoff();
+  if (cleanSetup) {
     migrate(migrations.slice(automatic));
     assert.equal((await db.companyProfitEnrollment.findUniqueOrThrow({ where: { id: 1 } })).cutoffAt.toISOString(),
       cutoff.toISOString());
@@ -824,6 +837,7 @@ async function main() {
   await db.user.update({ where: { id: users.inactive.id }, data: { isActive: false } });
   await db.user.update({ where: { id: users.deleted.id }, data: { deletedAt: new Date() } });
   const fixture = { app, db, http, users, cutoff, createOrder, makeCharge, run, capture, entries, ledger };
+  if (creditTests) return creditTests.run(fixture);
   if (browser || personalAccess) {
     await createAccount('operator', 'operator');
     await createAccount('internalDealerZero', 'dealer', 'INTERNAL');

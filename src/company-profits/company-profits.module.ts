@@ -171,23 +171,9 @@ export async function userEarningsBalances(db: Prisma.TransactionClient, users: 
   return result;
 }
 
-// The caller authorizes this identity in the same snapshot before requesting history.
-export async function personalEarningsHistory(
-  db: Prisma.TransactionClient, user: AuthUser, page: number, expensesAvailable?: boolean,
-) {
-  const skip = pageOffset(page);
-  const ownShares = personalShares(user);
-  const ownOrder = { OR: ownShares.map(s => ({ [s.owner]: user.id })) };
+async function personalActivity(db: Prisma.TransactionClient, user: AuthUser, skip: number, expensesAvailable?: boolean) {
   const includeExpenses = user.role?.name !== 'dealer' && (expensesAvailable ?? await hasExpenseTables(db));
-  const [entries, payouts, expenses] = await Promise.all([
-    db.companyProfitEntry.findMany({
-      where: { capture: { order: ownOrder } }, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
-      select: { id: true, kind: true, createdAt: true, evidence: true, yadriel: true, anthony: true, dealer: true, subdealer: true,
-        capture: { select: { estimateId: true, effectiveAt: true,
-          order: { select: { yadrielUserId: true, anthonyUserId: true, dealerUserId: true, subdealerUserId: true,
-            estimate: { select: { number: true, order: { select: { number: true } } } },
-          } } } } },
-    }),
+  const [payouts, expenses] = await Promise.all([
     db.companyProfitPayout.findMany({
       where: { userId: user.id, ...(user.role?.name === 'dealer' ? { beneficiary: 'DEALER' as const } : {}) },
       orderBy: { id: 'desc' }, skip, take: pageSize + 1,
@@ -195,7 +181,29 @@ export async function personalEarningsHistory(
     }),
     includeExpenses ? accountExpenseHistory(db, { userId: user.id }, skip, pageSize + 1) : [],
   ]);
-  return { payouts: pageOf(payouts), expenses: pageOf(expenses),
+  return { payouts: pageOf(payouts), expenses: pageOf(expenses), hasMore: payouts.length > pageSize || expenses.length > pageSize };
+}
+
+const personalAmounts = { yadriel: true, anthony: true, dealer: true, subdealer: true } as const;
+const personalOrder = {
+  yadrielUserId: true, anthonyUserId: true, dealerUserId: true, subdealerUserId: true,
+  estimate: { select: { number: true, order: { select: { number: true } } } },
+} as const;
+
+// User Balances retains the audit history for administrators, including zero-value reviews.
+export async function personalEarningsHistory(db: Prisma.TransactionClient, user: AuthUser, page: number) {
+  const skip = pageOffset(page);
+  const ownShares = personalShares(user);
+  const ownOrder = { OR: ownShares.map(s => ({ [s.owner]: user.id })) };
+  const [entries, activity] = await Promise.all([
+    db.companyProfitEntry.findMany({
+      where: { capture: { order: ownOrder } }, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
+      select: { id: true, kind: true, createdAt: true, evidence: true, ...personalAmounts,
+        capture: { select: { estimateId: true, effectiveAt: true, order: { select: personalOrder } } } },
+    }),
+    personalActivity(db, user, skip),
+  ]);
+  return { ...activity,
     entries: pageOf(entries).flatMap(e => ownShares.filter(s => e.capture.order[s.owner] === user.id).map(s => ({
       id: e.id, kind: e.kind, createdAt: e.createdAt, estimateId: e.capture.estimateId,
       orderNumber: e.capture.order.estimate.order?.number, estimateNumber: e.capture.order.estimate.number,
@@ -203,7 +211,62 @@ export async function personalEarningsHistory(
       servicesUnderReview: s.beneficiary === 'DEALER' &&
         String((e.evidence as Prisma.JsonObject)?.reason ?? '').split(',').includes('DEALER_SERVICES_REVIEW'),
       beneficiary: s.beneficiary, amount: e[s.column].toFixed(2),
-    }))), hasMore: entries.length > pageSize || payouts.length > pageSize || expenses.length > pageSize };
+    }))), hasMore: entries.length > pageSize || activity.hasMore };
+}
+
+async function earningsByOrder(db: Prisma.TransactionClient, user: AuthUser, skip: number) {
+  const allowed = personalShares(user);
+  // The estimate is the stable ledger key, even before an order number exists.
+  // Page whole orders, keeping pending ones and real movements that later netted to zero.
+  const groups = await db.companyProfitCapture.groupBy({
+    by: ['estimateId'],
+    where: { OR: allowed.map(({ owner, column }) => ({
+      order: { [owner]: user.id },
+      OR: [{ status: 'PROVISIONAL' }, { [column]: { not: 0 } }, { entries: { some: { [column]: { not: 0 } } } }],
+    })) },
+    orderBy: [{ _max: { effectiveAt: 'desc' } }, { estimateId: 'desc' }], skip, take: pageSize + 1,
+  });
+  const ids = pageOf(groups).map(group => group.estimateId);
+  const rows = ids.length ? await db.companyProfitOrder.findMany({
+    where: { estimateId: { in: ids }, OR: allowed.map(s => ({ [s.owner]: user.id })) },
+    select: { estimateId: true, ...personalOrder, captures: {
+      orderBy: [{ effectiveAt: 'asc' }, { stripeChargeId: 'asc' }],
+      select: { effectiveAt: true, status: true, ...personalAmounts, entries: {
+        where: { OR: allowed.map(s => ({ [s.column]: { not: 0 } })) },
+        orderBy: { revision: 'asc' }, select: { id: true, createdAt: true, kind: true, ...personalAmounts },
+      } },
+    } },
+  }) : [];
+
+  const byId = new Map(rows.map(row => [row.estimateId, row]));
+  const orders = ids.map(id => {
+    const row = byId.get(id)!;
+    const owned = allowed.filter(s => row[s.owner] === user.id);
+    const amountOf = (values: Record<keyof typeof personalAmounts, Prisma.Decimal>) =>
+      owned.reduce((amount, s) => amount.plus(values[s.column]), new Prisma.Decimal(0));
+    // Captures are current amounts, entries are deltas explaining those amounts.
+    let amount = new Prisma.Decimal(0);
+    const charges = row.captures.flatMap(capture => {
+      const current = amountOf(capture);
+      amount = amount.plus(current);
+      const movements: { id: number; createdAt: Date; kind: 'RECOGNITION' | 'ADJUSTMENT' | 'REFUND'; amount: string }[] = [];
+      for (const entry of capture.entries) {
+        const delta = amountOf(entry);
+        if (delta.isZero()) continue;
+        // A first credit can follow several technical reviews. Later reviews
+        // that move money still belong in the user's breakdown as adjustments.
+        const firstCredit = !movements.length && delta.isPositive();
+        const kind = entry.kind === 'REFUND' ? 'REFUND' : firstCredit ? 'RECOGNITION' : 'ADJUSTMENT';
+        movements.push({ id: entry.id, createdAt: entry.createdAt, kind, amount: delta.toFixed(2) });
+      }
+      if (current.isZero() && !movements.length) return [];
+      return [{ effectiveAt: capture.effectiveAt, amount: current.toFixed(2), movements }];
+    });
+    return { estimateId: id, estimateNumber: row.estimate.number, orderNumber: row.estimate.order?.number ?? null,
+      status: row.captures.some(c => c.status === 'PROVISIONAL') ? 'PROVISIONAL' : 'SETTLED',
+      amount: amount.toFixed(2), charges };
+  });
+  return { orders, hasMore: groups.length > pageSize };
 }
 
 @Injectable()
@@ -306,14 +369,17 @@ export class CompanyProfitsService {
       authorized = await canViewMyEarnings(db, user);
       if (!authorized) throw new ForbiddenException('My earnings is unavailable for this account.');
       const expensesAvailable = await hasExpenseTables(db);
-      const [history, accountBalances] = await Promise.all([
-        personalEarningsHistory(db, user, page, expensesAvailable),
+      const skip = pageOffset(page);
+      const [history, activity, accountBalances] = await Promise.all([
+        earningsByOrder(db, user, skip),
+        personalActivity(db, user, skip, expensesAvailable),
         balances(db, expensesAvailable, user),
       ]);
-      return { balances: accountBalances, summary: statementSummary(accountBalances), expensesAvailable, ...history };
+      return { balances: accountBalances, summary: statementSummary(accountBalances), expensesAvailable, ...activity,
+        orders: history.orders, hasMore: history.hasMore || activity.hasMore };
     }).catch(error => {
       if (!authorized || !awaitingMigration(error)) throw error;
-      return { schemaPending: true, summary: null, balances: [], entries: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
+      return { schemaPending: true, summary: null, balances: [], orders: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };
     });
   }
 

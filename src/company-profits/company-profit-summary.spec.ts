@@ -118,6 +118,9 @@ describe('Company profit statement totals', () => {
   const initialRules = { materialImpactBps: 5000, materialAuthenticBps: 5000, authenticYadrielBps: 5000,
     authenticAnthonyBps: 5000, installationImpactBps: 10000 };
   const emptyHistory = () => ({ findMany: jest.fn(async () => []) });
+  const captures = { ...emptyHistory(), groupBy: jest.fn() };
+  const profitOrders = { findMany: jest.fn() };
+  const entries = { findMany: jest.fn() };
   const payouts = { ...emptyHistory(), groupBy: jest.fn() };
   const allocations = { ...emptyHistory(), groupBy: jest.fn() };
   const dealer = { beneficiary: 'DEALER', userId: 7 };
@@ -138,7 +141,7 @@ describe('Company profit statement totals', () => {
         parentDealerId: [8, 10].includes(id) ? 7 : null, parentDealer: { parentDealerId: id === 10 ? 6 : null },
       }) },
       companyProfitPlan: { findMany: plans, findFirst: async () => null },
-      companyProfitPlanDraft: emptyHistory(), companyProfitCapture: emptyHistory(), companyProfitEntry: emptyHistory(),
+      companyProfitPlanDraft: emptyHistory(), companyProfitCapture: captures, companyProfitOrder: profitOrders, companyProfitEntry: entries,
       companyProfitExpense: emptyHistory(), companyProfitPayout: payouts, companyProfitExpenseAllocation: allocations,
     };
     const module = await Test.createTestingModule({
@@ -160,6 +163,9 @@ describe('Company profit statement totals', () => {
   afterAll(async () => { await app?.close(); });
   beforeEach(() => {
     plans.mockReset().mockResolvedValue([]);
+    captures.groupBy.mockReset().mockResolvedValue([]);
+    profitOrders.findMany.mockReset().mockResolvedValue([]);
+    entries.findMany.mockReset().mockResolvedValue([]);
     query.mockReset().mockImplementation(async sql => Array.isArray(sql) ? [{ total: 2 }] : []);
     payouts.groupBy.mockReset().mockResolvedValue([]);
     allocations.groupBy.mockReset().mockResolvedValue([]);
@@ -210,10 +216,70 @@ describe('Company profit statement totals', () => {
     query.mockResolvedValueOnce([{ total: 2 }]).mockResolvedValueOnce([{ ...dealer, userId: id, earned: decimal('12.34') }]);
     const { body } = await get('me?page=2', 'dealer', id).expect(200);
     expect(body.summary.payable).toBe('12.34');
+    expect(body.orders).toEqual([]);
+    expect(captures.groupBy).toHaveBeenCalledWith(expect.objectContaining({
+      by: ['estimateId'], skip: 40, take: 41,
+      where: { OR: [
+        expect.objectContaining({ order: { dealerUserId: id } }),
+        expect.objectContaining({ order: { subdealerUserId: id } }),
+      ] },
+    }));
     expect(query.mock.calls[1][0].values).toEqual(['DEALER', id, 'DEALER', id]);
     for (const source of [payouts, allocations]) expect(source.groupBy)
       .toHaveBeenCalledWith(expect.objectContaining({ where: { ...dealer, userId: id } }));
     await get('admin', 'dealer', id).expect(403);
+  });
+
+  it('shows only personal earnings by order, including adjustments, reversals and pending estimates', async () => {
+    const at = new Date('2026-12-14T15:00:00.000Z');
+    const share = (amount: string) => ({
+      dealer: decimal('100'), subdealer: decimal(amount), yadriel: decimal('50'), anthony: decimal('40'),
+    });
+    const move = (id: number, amount: string, kind: string) => ({ id, kind, createdAt: at, ...share(amount) });
+    const charge = (amount: string, movements: ReturnType<typeof move>[], status = 'SETTLED') => ({
+      ...share(amount), status, effectiveAt: at, entries: movements, stripeChargeId: 'private', evidence: { reason: 'private' },
+    });
+    const order = (estimateId: number, charges: ReturnType<typeof charge>[], number: string | null) => ({
+      estimateId, dealerUserId: 7, subdealerUserId: 8, yadrielUserId: 8, anthonyUserId: 92,
+      estimate: { number: 'EST-' + estimateId, order: number ? { number } : null }, captures: charges,
+    });
+    const reviews = Array.from({ length: 45 }, (_, i) => move(i + 2, '0', 'REVIEW'));
+    captures.groupBy.mockResolvedValue([{ estimateId: 3 }, { estimateId: 2 }, { estimateId: 1 }]);
+    profitOrders.findMany.mockResolvedValue([
+      order(1, [charge('0', [move(50, '3', 'RECOGNITION'), move(51, '-3', 'REFUND')])], 'ORD-1024'),
+      order(2, [
+        charge('5.39', [move(1, '5.39', 'RECOGNITION'), ...reviews]),
+        charge('65.65', [move(47, '0', 'REVIEW'), move(48, '66', 'ADJUSTMENT'), move(49, '-0.35', 'REVIEW')]),
+      ], 'ORD-1025'),
+      order(3, [charge('0', reviews, 'PROVISIONAL')], null),
+    ]);
+    query.mockResolvedValueOnce([{ total: 2 }]).mockResolvedValueOnce([{ ...dealer, userId: 8, earned: decimal('71.04') }]);
+    const { body } = await get('me?userId=7', 'dealer', 8).expect(200);
+    expect(body).not.toHaveProperty('entries');
+    expect(body.hasMore).toBe(false);
+    expect(body.summary.earned).toEqual('71.04');
+    expect(body.orders).toEqual([
+      { estimateId: 3, estimateNumber: 'EST-3', orderNumber: null, status: 'PROVISIONAL', amount: '0.00', charges: [] },
+      { estimateId: 2, estimateNumber: 'EST-2', orderNumber: 'ORD-1025', status: 'SETTLED', amount: '71.04', charges: [
+        { effectiveAt: at.toISOString(), amount: '5.39', movements: [
+          { id: 1, kind: 'RECOGNITION', amount: '5.39', createdAt: at.toISOString() },
+        ] },
+        { effectiveAt: at.toISOString(), amount: '65.65', movements: [
+          { id: 48, kind: 'RECOGNITION', amount: '66.00', createdAt: at.toISOString() },
+          { id: 49, kind: 'ADJUSTMENT', amount: '-0.35', createdAt: at.toISOString() },
+        ] },
+      ] },
+      { estimateId: 1, estimateNumber: 'EST-1', orderNumber: 'ORD-1024', status: 'SETTLED', amount: '0.00', charges: [
+        { effectiveAt: at.toISOString(), amount: '0.00', movements: [
+          { id: 50, kind: 'RECOGNITION', amount: '3.00', createdAt: at.toISOString() },
+          { id: 51, kind: 'REFUND', amount: '-3.00', createdAt: at.toISOString() },
+        ] },
+      ] },
+    ]);
+    expect(entries.findMany).not.toHaveBeenCalled();
+    entries.findMany.mockResolvedValue([{ ...reviews[0], capture: { estimateId: 3, effectiveAt: at } }]);
+    const admin = await get('admin').expect(200);
+    expect(admin.body.entries[0]).toMatchObject({ kind: 'REVIEW', subdealer: '0' });
   });
 
   it('restricts admin account history to its beneficiary and keeps personal partner totals private', async () => {
