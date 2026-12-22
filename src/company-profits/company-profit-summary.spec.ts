@@ -5,8 +5,111 @@ import { Prisma } from '@prisma/client';
 import * as request from 'supertest';
 import { RolesGuard } from '@/auth/guards/roles/roles.guard';
 import { ResponsePrivacyInterceptor } from '@/common/response-privacy.interceptor';
-import { CompanyProfitsController, CompanyProfitsService } from './company-profits.module';
+import {
+  CompanyProfitsController, CompanyProfitsService, personalEarningsBalance, personalEarningsHistory, userEarningsBalances,
+} from './company-profits.module';
 import { CompanyProfitPlanController, CompanyProfitPlanService } from './company-profit-plans';
+
+describe('Earnings in User Balances', () => {
+  const money = (n: string) => new Prisma.Decimal(n);
+  const internal = { id: 7, role: { name: 'dealer' as const }, dealerMode: 'INTERNAL' as const,
+    parentDealerId: null, parentDealer: null };
+  const subdealer = { ...internal, id: 8, parentDealerId: 7, parentDealer: { parentDealerId: null } };
+  const partner = { ...internal, id: 91, role: { name: 'admin' as const }, dealerMode: null };
+  const excluded = [
+    { ...internal, id: 9, dealerMode: 'EXTERNAL' as const },
+    { ...subdealer, id: 10, parentDealer: { parentDealerId: 6 } },
+    { ...subdealer, id: 11, dealerMode: 'EXTERNAL' as const },
+    { ...partner, id: 12 }, { ...partner, id: 13, role: { name: 'operator' as const } },
+    { ...partner, id: 14, role: { name: 'client' as const } },
+    { ...partner, id: 15, role: { name: 'technician' as const } },
+  ];
+  const users = [internal, subdealer, partner, { ...partner, id: 92, role: { name: 'client' as const } }, ...excluded];
+  const earned = [
+    { userId: 7, beneficiary: 'DEALER', earned: money('100.10') },
+    { userId: 7, beneficiary: 'DEALER', earned: money('20.20') },
+    { userId: 7, beneficiary: 'YADRIEL', earned: money('700') },
+    { userId: 9, beneficiary: 'DEALER', earned: money('900') },
+    { userId: 91, beneficiary: 'YADRIEL', earned: money('80') },
+    { userId: 91, beneficiary: 'DEALER', earned: money('21.17') },
+    { userId: null, beneficiary: 'IMPACT_PLUS', earned: money('1000') },
+  ];
+  const expenses = [
+    { userId: 7, beneficiary: 'DEALER', _sum: { amount: money('0.01') } },
+    { userId: 91, beneficiary: 'YADRIEL', _sum: { amount: money('95.15') } },
+  ];
+  const paid = [
+    { userId: 7, beneficiary: 'DEALER', _sum: { amount: money('100') } },
+    { userId: 8, beneficiary: 'DEALER', _sum: { amount: money('0.30') } },
+  ];
+  function fixture() {
+    return {
+      companyProfitEnrollment: { findUnique: jest.fn().mockResolvedValue({
+        firstConfirmedPlan: { validatedAt: new Date(), yadrielUserId: 91, anthonyUserId: 92 },
+      }) },
+      $queryRaw: jest.fn().mockImplementation(async q => Array.isArray(q) ? [{ total: 2 }] : earned),
+      companyProfitPayout: { groupBy: jest.fn().mockResolvedValue(paid) },
+      companyProfitExpenseAllocation: { groupBy: jest.fn().mockResolvedValue(expenses) },
+    };
+  }
+
+  it('matches personal eligibility and amounts for all roles using a single grouped ledger read', async () => {
+    const db = fixture();
+    const results = await userEarningsBalances(db as never, users);
+    expect(db.companyProfitEnrollment.findUnique).toHaveBeenCalledTimes(1);
+    expect(db.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(db.companyProfitPayout.groupBy).toHaveBeenCalledTimes(1);
+    expect(db.companyProfitExpenseAllocation.groupBy).toHaveBeenCalledTimes(1);
+    expect(results).toEqual(new Map([
+      [7, { payable: '20.29', carryforward: '0.00' }],
+      [8, { payable: '0.00', carryforward: '0.30' }],
+      [91, { payable: '21.17', carryforward: '15.15' }],
+      [92, { payable: '0.00', carryforward: '0.00' }],
+    ]));
+    for (const user of users) {
+      const own = (row: { userId: number | null; beneficiary: string }) => row.userId === user.id &&
+        (user.role.name !== 'dealer' || row.beneficiary === 'DEALER');
+      const personal = {
+        ...fixture(), user: { findUnique: async () => user },
+        $queryRaw: async q => Array.isArray(q) ? [{ total: 2 }] : earned.filter(own),
+        companyProfitPayout: { groupBy: async () => paid.filter(own) },
+        companyProfitExpenseAllocation: { groupBy: async () => expenses.filter(own) },
+      };
+      expect(results.get(user.id) ?? null).toEqual(await personalEarningsBalance(personal as never, user));
+    }
+  });
+
+  it('skips the ledger for unauthorized roles and distinguishes missing tables from failures', async () => {
+    const db = fixture();
+    expect(await userEarningsBalances(db as never, excluded)).toEqual(new Map());
+    expect(db.$queryRaw).not.toHaveBeenCalled();
+    db.$queryRaw.mockRejectedValueOnce(new Prisma.PrismaClientKnownRequestError('missing table', {
+      code: 'P2021', clientVersion: 'test', meta: { table: 'company_profit_captures' },
+    }));
+    expect(await userEarningsBalances(db as never, users)).toEqual(new Map());
+    db.$queryRaw.mockRejectedValueOnce(new Error('connection failed'));
+    await expect(userEarningsBalances(db as never, users)).rejects.toThrow('connection failed');
+  });
+
+  it('returns only the requested dealer shares, even when the entry also includes a partner and another dealer', async () => {
+    const entry = { id: 1, kind: 'PAYMENT', dealer: money('22.14'), subdealer: money('10.32'), yadriel: money('100'),
+      capture: { estimateId: 48, order: { dealerUserId: 7, subdealerUserId: 8, yadrielUserId: 91,
+        estimate: { number: '1234', order: { number: '1007' } } } } };
+    const db = {
+      companyProfitEntry: { findMany: jest.fn().mockResolvedValue([entry]) },
+      companyProfitPayout: { findMany: jest.fn().mockResolvedValue([]) },
+    };
+    const result = await personalEarningsHistory(db as never, subdealer, 2);
+    expect(result.entries).toEqual([expect.objectContaining({ amount: '10.32', beneficiary: 'DEALER', orderNumber: '1007' })]);
+    expect(result.entries[0]).not.toHaveProperty('capture');
+    expect(db.companyProfitEntry.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      skip: 40, where: { capture: { order: { OR: [{ dealerUserId: 8 }, { subdealerUserId: 8 }] } } },
+    }));
+    expect(db.companyProfitPayout.findMany).toHaveBeenCalledWith(expect.objectContaining({
+      skip: 40, where: { userId: 8, beneficiary: 'DEALER' },
+    }));
+  });
+});
 
 describe('Company profit statement totals', () => {
   let app: INestApplication;

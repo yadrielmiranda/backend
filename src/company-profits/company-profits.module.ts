@@ -14,7 +14,7 @@ import { CompanyProfitPlanController, CompanyProfitPlanService, profitDisplayRul
 import { automaticProfitCutoff, CompanyProfitRecovery, recoverCompanyProfitReceipts } from './company-profit-recovery';
 import { CompanyProfitExpensesController, CompanyProfitExpensesService } from './company-profit-expenses';
 import { accountExpenseHistory, adminExpenseHistory, hasExpenseTables } from './company-profit-expense-statements';
-import { canViewMyEarnings } from './company-profit-accounts';
+import { canViewMyEarnings, type EarningsUser, eligibleEarningsUsers } from './company-profit-accounts';
 
 const beneficiaries = ['IMPACT_PLUS', 'YADRIEL', 'ANTHONY', 'DEALER'] as const;
 type Beneficiary = typeof beneficiaries[number];
@@ -40,7 +40,7 @@ const shares = [
   { beneficiary: 'DEALER', column: 'subdealer', owner: 'subdealerUserId' },
 ] as const;
 
-function personalShares(user: AuthUser) {
+function personalShares(user: { role?: { name: string } }) {
   return shares.filter(s => s.owner && (user.role?.name !== 'dealer' || s.beneficiary === 'DEALER'));
 }
 
@@ -128,15 +128,82 @@ function statementSummary(rows: Awaited<ReturnType<typeof balances>>) {
   };
 }
 
+type BalanceRows = Awaited<ReturnType<typeof balances>>;
+
+function earningsBalance(rows: BalanceRows) {
+  const { payable, carryforward } = statementSummary(rows);
+  return { payable, carryforward };
+}
+
 export async function personalEarningsBalance(db: Prisma.TransactionClient, user: AuthUser) {
   if (!await canViewMyEarnings(db, user)) return null;
   try {
-    const { payable, carryforward } = statementSummary(await balances(db, await hasExpenseTables(db), user));
-    return { payable, carryforward };
+    return earningsBalance(await balances(db, await hasExpenseTables(db), user));
   } catch (error) {
     if (awaitingMigration(error)) return null;
     throw error;
   }
+}
+
+// Read the ledger once for the admin list. Apply the same ownership checks as
+// the personal statement before combining a user's beneficiary accounts.
+export async function userEarningsBalances(db: Prisma.TransactionClient, users: readonly EarningsUser[]) {
+  const eligible = await eligibleEarningsUsers(db, users);
+  const result = new Map<number, ReturnType<typeof earningsBalance>>();
+  if (!eligible.length) return result;
+  const byUser = new Map<number, BalanceRows>();
+  try {
+    for (const row of await balances(db, await hasExpenseTables(db))) {
+      if (row.userId == null) continue;
+      const rows = byUser.get(row.userId) ?? [];
+      rows.push(row);
+      byUser.set(row.userId, rows);
+    }
+  } catch (error) {
+    if (awaitingMigration(error)) return result;
+    throw error;
+  }
+  for (const user of eligible) {
+    const allowed = personalShares(user);
+    const rows = (byUser.get(user.id) ?? []).filter(row => allowed.some(s => s.beneficiary === row.beneficiary));
+    result.set(user.id, earningsBalance(rows));
+  }
+  return result;
+}
+
+// The caller authorizes this identity in the same snapshot before requesting history.
+export async function personalEarningsHistory(
+  db: Prisma.TransactionClient, user: AuthUser, page: number, expensesAvailable?: boolean,
+) {
+  const skip = pageOffset(page);
+  const ownShares = personalShares(user);
+  const ownOrder = { OR: ownShares.map(s => ({ [s.owner]: user.id })) };
+  const includeExpenses = user.role?.name !== 'dealer' && (expensesAvailable ?? await hasExpenseTables(db));
+  const [entries, payouts, expenses] = await Promise.all([
+    db.companyProfitEntry.findMany({
+      where: { capture: { order: ownOrder } }, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
+      select: { id: true, kind: true, createdAt: true, evidence: true, yadriel: true, anthony: true, dealer: true, subdealer: true,
+        capture: { select: { estimateId: true, effectiveAt: true,
+          order: { select: { yadrielUserId: true, anthonyUserId: true, dealerUserId: true, subdealerUserId: true,
+            estimate: { select: { number: true, order: { select: { number: true } } } },
+          } } } } },
+    }),
+    db.companyProfitPayout.findMany({
+      where: { userId: user.id, ...(user.role?.name === 'dealer' ? { beneficiary: 'DEALER' as const } : {}) },
+      orderBy: { id: 'desc' }, skip, take: pageSize + 1,
+      select: { id: true, beneficiary: true, amount: true, createdAt: true, reference: true },
+    }),
+    includeExpenses ? accountExpenseHistory(db, { userId: user.id }, skip, pageSize + 1) : [],
+  ]);
+  return { payouts: pageOf(payouts), expenses: pageOf(expenses),
+    entries: pageOf(entries).flatMap(e => ownShares.filter(s => e.capture.order[s.owner] === user.id).map(s => ({
+      id: e.id, kind: e.kind, createdAt: e.createdAt, estimateId: e.capture.estimateId,
+      orderNumber: e.capture.order.estimate.order?.number, estimateNumber: e.capture.order.estimate.number,
+      effectiveAt: e.capture.effectiveAt, status: (e.evidence as Prisma.JsonObject)?.status,
+      servicesUnderReview: s.beneficiary === 'DEALER' &&
+        String((e.evidence as Prisma.JsonObject)?.reason ?? '').split(',').includes('DEALER_SERVICES_REVIEW'),
+      beneficiary: s.beneficiary, amount: e[s.column].toFixed(2),
+    }))), hasMore: entries.length > pageSize || payouts.length > pageSize || expenses.length > pageSize };
 }
 
 @Injectable()
@@ -238,36 +305,12 @@ export class CompanyProfitsService {
     return this.prisma.$transaction(async db => {
       authorized = await canViewMyEarnings(db, user);
       if (!authorized) throw new ForbiddenException('My earnings is unavailable for this account.');
-      const skip = pageOffset(page);
-      const ownShares = personalShares(user);
-      const ownOrder = { OR: ownShares.map(s => ({ [s.owner]: user.id })) };
       const expensesAvailable = await hasExpenseTables(db);
-      const [entries, payouts, accountBalances, expenses] = await Promise.all([
-        db.companyProfitEntry.findMany({
-          where: { capture: { order: ownOrder } }, orderBy: { id: 'desc' }, skip, take: pageSize + 1,
-          select: { id: true, kind: true, createdAt: true, evidence: true, yadriel: true, anthony: true, dealer: true, subdealer: true,
-            capture: { select: { estimateId: true, effectiveAt: true,
-              order: { select: { yadrielUserId: true, anthonyUserId: true, dealerUserId: true, subdealerUserId: true,
-                estimate: { select: { number: true, order: { select: { number: true } } } },
-              } } } } },
-        }),
-        db.companyProfitPayout.findMany({
-          where: { userId: user.id, ...(user.role?.name === 'dealer' ? { beneficiary: 'DEALER' as const } : {}) },
-          orderBy: { id: 'desc' }, skip, take: pageSize + 1,
-          select: { id: true, beneficiary: true, amount: true, createdAt: true, reference: true },
-        }),
+      const [history, accountBalances] = await Promise.all([
+        personalEarningsHistory(db, user, page, expensesAvailable),
         balances(db, expensesAvailable, user),
-        expensesAvailable && user.role?.name !== 'dealer' ? accountExpenseHistory(db, { userId: user.id }, skip, pageSize + 1) : [],
       ]);
-      return { balances: accountBalances, summary: statementSummary(accountBalances), payouts: pageOf(payouts), expenses: pageOf(expenses), expensesAvailable,
-        entries: pageOf(entries).flatMap(e => ownShares.filter(s => e.capture.order[s.owner] === user.id).map(s => ({
-          id: e.id, kind: e.kind, createdAt: e.createdAt, estimateId: e.capture.estimateId,
-          orderNumber: e.capture.order.estimate.order?.number, estimateNumber: e.capture.order.estimate.number,
-          effectiveAt: e.capture.effectiveAt, status: (e.evidence as Prisma.JsonObject)?.status,
-          servicesUnderReview: s.beneficiary === 'DEALER' &&
-            String((e.evidence as Prisma.JsonObject)?.reason ?? '').split(',').includes('DEALER_SERVICES_REVIEW'),
-          beneficiary: s.beneficiary, amount: e[s.column].toFixed(2),
-        }))), hasMore: entries.length > pageSize || payouts.length > pageSize || expenses.length > pageSize };
+      return { balances: accountBalances, summary: statementSummary(accountBalances), expensesAvailable, ...history };
     }).catch(error => {
       if (!authorized || !awaitingMigration(error)) throw error;
       return { schemaPending: true, summary: null, balances: [], entries: [], payouts: [], expenses: [], expensesAvailable: false, hasMore: false };

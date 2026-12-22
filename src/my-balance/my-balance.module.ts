@@ -8,6 +8,8 @@ import { PrismaModule } from '@/prisma/prisma.module';
 import { PrismaService } from '@/prisma/prisma.service';
 import { ReferralsModule } from '@/referrals/referrals.module';
 import { ReferralsService } from '@/referrals/referrals.service';
+import { balanceAmounts } from './balance-amounts';
+import { UserBalancesController, UserBalancesService } from './user-balances';
 
 @Injectable()
 export class MyBalanceService {
@@ -25,11 +27,7 @@ export class MyBalanceService {
       ]);
       if (!credit && !referrals && !earnings) return { visible: false } as const;
 
-      // A requested referral payout is still owed but already deducted from available.
-      // Reserved store credit is committed to a purchase or a refund.
-      const total = new Prisma.Decimal(credit?.available ?? 0)
-        .plus(referrals?.available ?? 0).plus(referrals?.reserved ?? 0)
-        .plus(earnings?.payable ?? 0).toFixed(2);
+      const { total } = balanceAmounts(credit, referrals, earnings);
       return { visible: true, total, credit, referrals, earnings } as const;
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 15000 });
   }
@@ -49,7 +47,7 @@ export class MyBalanceController {
 
 @Module({
   imports: [PrismaModule, ReferralsModule],
-  controllers: [MyBalanceController],
-  providers: [MyBalanceService],
+  controllers: [MyBalanceController, UserBalancesController],
+  providers: [MyBalanceService, UserBalancesService],
 })
 export class MyBalanceModule {}

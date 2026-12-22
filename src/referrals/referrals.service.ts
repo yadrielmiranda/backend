@@ -1,5 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
-import { Prisma, ReferralRole, ReferralRewardMode } from '@prisma/client';
+import { Prisma, type ReferralPayoutStatus, ReferralRole, ReferralRewardMode } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import Decimal from 'decimal.js';
 import { PrismaService } from '@/prisma/prisma.service';
@@ -11,12 +11,50 @@ import { RecoverReferralPayoutDto, RequestReferralPayoutDto, SaveReferralBankDto
 
 const MAX_AMOUNT = new Decimal('9999999999999999.99');
 const PAGE_SIZE = 100;
+const BALANCE_HISTORY_PAGE_SIZE = 40;
 const ADMIN_USERS_PAGE_SIZE = 25;
-const ACTIVE_PAYOUTS = ['REQUESTED', 'PROCESSING'];
-const userSelection = { id: true, firstName: true, lastName: true, username: true, parentDealerId: true, dealerMode: true,
-  isActive: true, deletedAt: true, networkSuspended: true, networkSuspendedByAdmin: true,
+const ACTIVE_PAYOUTS: ReferralPayoutStatus[] = ['REQUESTED', 'PROCESSING'];
+const MAX_OWNER_ANCESTORS = 3;
+const networkSelection = { id: true, parentDealerId: true, isActive: true, deletedAt: true,
+  networkSuspended: true, networkSuspendedByAdmin: true } as const;
+type NetworkMember = Prisma.UserGetPayload<{ select: typeof networkSelection }>;
+type BalanceOwner = NetworkMember & { role: { name: string } };
+type PersonalBalance = Omit<ReturnType<typeof referralBalances>, 'paid'>;
+const userSelection = { ...networkSelection, firstName: true, lastName: true, username: true, dealerMode: true,
   parentDealer: { select: { parentDealerId: true } },
   role: { select: { name: true } }, dealerEarningsPlan: { select: { id: true, isActive: true } } } as const;
+
+function blockedOwner(member: NetworkMember, seen: Set<number>) {
+  return seen.has(member.id) || seen.size > MAX_OWNER_ANCESTORS || !member.isActive ||
+    member.deletedAt != null || member.networkSuspended || member.networkSuspendedByAdmin;
+}
+
+// An administrator may be looking at just one account or a filtered subset of a network.
+async function activeOwners(db: Prisma.TransactionClient, users: readonly BalanceOwner[]) {
+  const candidates = users.filter(user => ['client', 'dealer'].includes(user.role.name));
+  const network = new Map<number, NetworkMember>(candidates.map(user => [user.id, user]));
+  let level: readonly NetworkMember[] = candidates;
+  for (let depth = 0; depth < MAX_OWNER_ANCESTORS; depth++) {
+    const parents = new Set<number>();
+    for (const user of level) {
+      if (user.parentDealerId && !network.has(user.parentDealerId)) parents.add(user.parentDealerId);
+    }
+    if (!parents.size) break;
+    level = await db.user.findMany({ where: { id: { in: [...parents] } }, select: networkSelection });
+    for (const user of level) network.set(user.id, user);
+  }
+  return candidates.filter(user => {
+    const seen = new Set<number>();
+    let current: NetworkMember | undefined = user;
+    while (current) {
+      if (blockedOwner(current, seen)) return false;
+      if (!current.parentDealerId) return true;
+      seen.add(current.id);
+      current = network.get(current.parentDealerId);
+    }
+    return false;
+  });
+}
 
 function validPage(page: number) {
   if (!Number.isSafeInteger(page) || page < 0 || page > 1000000) throw new BadRequestException('Choose a valid history page.');
@@ -67,7 +105,7 @@ export function referralSummary(
   }
   for (const row of payouts) {
     const current = account(row.profileId);
-    if (ACTIVE_PAYOUTS.includes(row.status)) current.reserved = current.reserved.add(row.amount);
+    if (ACTIVE_PAYOUTS.some(status => status === row.status)) current.reserved = current.reserved.add(row.amount);
     if (row.status === 'PAID') { current.paid = current.paid.add(row.amount); current.fees = current.fees.add(row.bankFee); }
   }
   const totals = { earned: new Decimal(0), pending: new Decimal(0), available: new Decimal(0), reserved: new Decimal(0), paid: new Decimal(0), adjustmentDebt: new Decimal(0), bankFees: new Decimal(0) };
@@ -119,7 +157,7 @@ export class ReferralsService {
     let current: any = user;
     const seen = new Set<number>();
     while (current) {
-      if (seen.has(current.id) || seen.size > 3 || !current.isActive || current.deletedAt || current.networkSuspended || current.networkSuspendedByAdmin)
+      if (blockedOwner(current, seen))
         throw new ForbiddenException('Referral withdrawals are unavailable for this account. Contact the administrator.');
       seen.add(current.id);
       if (!current.parentDealerId) break;
@@ -191,7 +229,7 @@ export class ReferralsService {
     current?: { earnedAmount: Decimal; availableAmount: Decimal }) {
     const [rewards, reserved, paid] = await Promise.all([
       current ? { _sum: current } : db.referralReward.aggregate({ where: { profileId }, _sum: { earnedAmount: true, availableAmount: true } }),
-      db.referralPayout.aggregate({ where: { profileId, status: { in: ACTIVE_PAYOUTS as any } }, _sum: { amount: true } }),
+      db.referralPayout.aggregate({ where: { profileId, status: { in: ACTIVE_PAYOUTS } }, _sum: { amount: true } }),
       db.referralPayout.aggregate({ where: { profileId, status: 'PAID' }, _sum: { amount: true } }),
     ]);
     return referralBalances(rewards._sum.earnedAmount?.toString() ?? '0', rewards._sum.availableAmount?.toString() ?? '0',
@@ -210,23 +248,91 @@ export class ReferralsService {
     const profile = await db.referralProfile.findUnique({ where: { userId }, select: { id: true } });
     if (!profile) return { available: '0.00', reserved: '0.00', pending: '0.00', adjustmentDebt: '0.00' };
 
-    let earnedAmount = new Decimal(0), availableAmount = new Decimal(0), after = 0;
+    const rewards = await this.currentRewards(db, profile.id);
+    const { available, reserved, pending, adjustmentDebt } = await this.balances(db, profile.id, rewards.get(profile.id)!);
+    return { available, reserved, pending, adjustmentDebt };
+  }
+
+  private async currentRewards(db: Prisma.TransactionClient, ids: number | number[]) {
+    const totals = new Map<number, { earnedAmount: Decimal; availableAmount: Decimal }>();
+    for (const id of typeof ids === 'number' ? [ids] : ids) {
+      totals.set(id, { earnedAmount: new Decimal(0), availableAmount: new Decimal(0) });
+    }
+    const profileId = typeof ids === 'number' ? ids : { in: ids };
+    let after = 0;
     for (;;) {
       const rewards = await db.referralReward.findMany({
-        where: { profileId: profile.id, id: { gt: after } }, orderBy: { id: 'asc' }, take: PAGE_SIZE,
-        select: { id: true, terms: true, order: { select: { estimate: referralBalanceEstimate } } },
+        where: { profileId, id: { gt: after } }, orderBy: { id: 'asc' }, take: PAGE_SIZE,
+        select: { id: true, profileId: true, terms: true, order: { select: { estimate: referralBalanceEstimate } } },
       });
       for (const reward of rewards) {
+        const totalsForOwner = totals.get(typeof ids === 'number' ? ids : reward.profileId)!;
         const result = calculateReferralReward(reward.order.estimate, reward.terms as ReferralRewardTerms);
-        earnedAmount = earnedAmount.plus(result.earnedAmount);
-        availableAmount = availableAmount.plus(result.availableAmount);
+        totalsForOwner.earnedAmount = totalsForOwner.earnedAmount.plus(result.earnedAmount);
+        totalsForOwner.availableAmount = totalsForOwner.availableAmount.plus(result.availableAmount);
         after = reward.id;
       }
       if (rewards.length < PAGE_SIZE) break;
     }
-    const { available, reserved, pending, adjustmentDebt } =
-      await this.balances(db, profile.id, { earnedAmount, availableAmount });
-    return { available, reserved, pending, adjustmentDebt };
+    return totals;
+  }
+
+  async personalBalances(db: Prisma.TransactionClient, users: readonly BalanceOwner[]) {
+    const owners = await activeOwners(db, users);
+    const results = new Map<number, PersonalBalance>();
+    for (const user of owners) results.set(user.id, { available: '0.00', reserved: '0.00', pending: '0.00', adjustmentDebt: '0.00' });
+    if (!owners.length) return results;
+    const profiles = await db.referralProfile.findMany({
+      where: { userId: { in: [...results.keys()] } }, select: { id: true, userId: true },
+    });
+    if (!profiles.length) return results;
+    const ids = profiles.map(profile => profile.id);
+    const [rewards, payouts] = await Promise.all([
+      this.currentRewards(db, ids),
+      db.referralPayout.groupBy({ by: ['profileId', 'status'], _sum: { amount: true },
+        where: { profileId: { in: ids }, status: { in: [...ACTIVE_PAYOUTS, 'PAID'] } } }),
+    ]);
+    const withdrawals = new Map<number, { reserved: Decimal; paid: Decimal }>();
+    for (const row of payouts) {
+      const account = withdrawals.get(row.profileId) ?? { reserved: new Decimal(0), paid: new Decimal(0) };
+      if (row.status !== 'PAID' && !ACTIVE_PAYOUTS.includes(row.status)) continue;
+      const category = row.status === 'PAID' ? 'paid' : 'reserved';
+      account[category] = account[category].plus(row._sum.amount?.toString() ?? '0');
+      withdrawals.set(row.profileId, account);
+    }
+    for (const profile of profiles) {
+      const totals = rewards.get(profile.id)!;
+      const withdrawalsForOwner = withdrawals.get(profile.id);
+      const { available, reserved, pending, adjustmentDebt } = referralBalances(totals.earnedAmount, totals.availableAmount,
+        withdrawalsForOwner?.reserved ?? 0, withdrawalsForOwner?.paid ?? 0);
+      results.set(profile.userId, { available, reserved, pending, adjustmentDebt });
+    }
+    return results;
+  }
+
+  async balanceHistory(db: Prisma.TransactionClient, userId: number, page = 1) {
+    if (validPage(page) < 1) throw new BadRequestException('Choose a valid history page.');
+    await this.activeOwner(db, userId);
+    const profile = await db.referralProfile.findUnique({ where: { userId }, select: { id: true } });
+    if (!profile) return { rewards: [], payouts: [], hasMore: false };
+    const limit = BALANCE_HISTORY_PAGE_SIZE;
+    const history = { where: { profileId: profile.id }, orderBy: { id: 'desc' as const }, skip: (page - 1) * limit, take: limit + 1 };
+    const [rewards, payouts] = await Promise.all([
+      db.referralReward.findMany({ ...history, select: { id: true, createdAt: true, terms: true,
+        order: { select: { number: true, estimate: referralBalanceEstimate } } } }),
+      db.referralPayout.findMany({ ...history, select: { id: true, createdAt: true, amount: true, status: true } }),
+    ]);
+    return {
+      rewards: rewards.slice(0, limit).map(({ id, createdAt, order, terms }) => {
+        const reward = calculateReferralReward(order.estimate, terms as ReferralRewardTerms);
+        return { id, createdAt, amount: reward.earnedAmount, available: reward.availableAmount,
+          reason: publicRewardReason(reward.reason), orderNumber: order.number };
+      }),
+      payouts: payouts.slice(0, limit).map(({ id, createdAt, amount, status }) => ({
+        id, requestedAt: createdAt, amount: amount.toFixed(2), status,
+      })),
+      hasMore: rewards.length > limit || payouts.length > limit,
+    };
   }
 
   async dashboard(userId: number, referralsPage = 0, rewardsPage = 0, payoutsPage = 0) {
