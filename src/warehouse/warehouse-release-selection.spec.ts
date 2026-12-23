@@ -3,6 +3,8 @@ import { ForbiddenException } from '@nestjs/common';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { ROLES_KEY } from '@/auth/roles.decorator';
+import { defaultPlan } from '@/payment-plans/payment-plan';
+import { getPaymentSchedule } from '@/payment-plans/payment-schedule';
 import { warehouseFixture } from '../../test/warehouse-fixture';
 import { WarehouseController } from './warehouse.controller';
 import { WarehouseReleaseDto } from './warehouse.dto';
@@ -10,6 +12,7 @@ import { WarehouseService } from './warehouse.service';
 
 const admin = { id: 1, role: { name: 'admin' as const } };
 const operator = { id: 2, role: { name: 'operator' as const } };
+const technician = { id: 3, role: { name: 'technician' as const } };
 const door = '1029975', fixed = '1096240';
 
 function fixture() {
@@ -29,6 +32,106 @@ function fixture() {
   };
   return { ...f, service, dto, both, snapshot, external };
 }
+
+describe('physical releases to an installation with an outstanding balance', () => {
+  function installationFixture() {
+    const f = fixture();
+    const { order } = f;
+    order.fulfillmentMethod = 'INSTALLATION_DELIVERY';
+    order.status.name = 'Preparing for pickup';
+    Object.assign(order.payment, { type: 'MATERIAL', baseAmount: '4000.00' });
+    const job = order.estimate.installationJob = {
+      id: 71, status: 'INSTALLATION_PAYMENT_PENDING', installationAddress: { street: '123 Test Street' },
+      quotes: [{ status: 'APPROVED', total: '1000.00', lines: [] }], _count: { quotes: 0 },
+      payments: [{ type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250.00' }],
+    };
+    f.db.estimate.findUnique = async () => ({
+      ...order.estimate, order, status: { name: 'Ordered' }, totalPayable: '4000.00',
+      payments: [order.payment, ...job.payments],
+    });
+    return { ...f, job };
+  }
+
+  it.each(['truck', 'selection', 'PO', 'scan', 'technician', 'technician scan'])(
+    'allows %s for a legacy order once, without changing payments or starting work', async route => {
+      const f = installationFixture();
+      const item = { barcode: fixed, quantity: 1, version: 0 };
+      const { requestKey } = f.dto();
+      const selection = { requestKey, storeId: 1, items: [item] };
+      const scan = { requestKey, action: 'RELEASE' as const, storeId: 1, barcode: fixed };
+      if (route === 'truck') {
+        Object.assign(f.stocks[3], { inTransit: 1, onHand: 0 });
+        f.balances.pop();
+      }
+      const before = structuredClone(f.order);
+      const release = () => {
+        switch (route) {
+          case 'truck': return f.service.deliverToInstallation({ requestKey, items: [item] }, technician);
+          case 'selection': return f.service.release(selection, admin);
+          case 'PO': return f.service.releaseWarehousePo({ requestKey, poKey: 'order:1', items: [{ ...item, storeId: 1 }] }, operator);
+          case 'scan': return f.service.scan(scan, admin);
+          case 'technician': return f.service.technicianRelease(selection, technician);
+          case 'technician scan': return f.service.technicianScan(scan, technician);
+        }
+      };
+      await expect(release()).resolves.toMatchObject({ replayed: false });
+      await expect(release()).resolves.toMatchObject({ replayed: true });
+      expect(f.stocks[3]).toMatchObject({ inTransit: 0, onHand: 0, released: 1 });
+      expect(f.movements).toMatchObject([{
+        type: route === 'truck' ? 'INSTALLATION_DELIVERY' : 'RELEASE',
+        installationJobId: 71, installationAddress: '123 Test Street', customerDeliveryId: null,
+      }]);
+      expect(f.customerDeliveries).toHaveLength(0);
+      expect(f.order).toEqual(before);
+    },
+  );
+
+  it('allows an approved installation with an exempt deposit and no installation payment yet', async () => {
+    const f = installationFixture();
+    f.order.status.name = 'Ready to pick up';
+    f.job.payments = [];
+    Object.assign(f.job, { dealerMeasurementsAcceptedAt: new Date() });
+    await expect(f.service.release(f.dto(), operator)).resolves.toMatchObject({ parts: 2 });
+  });
+
+  it.each([
+    ['unpaid material', f => { f.order.payment.status = 'PENDING'; }, 'Material payment'],
+    ['material refund', f => { Object.assign(f.order.payment, { refundReviewPending: true }); }, 'Material payment'],
+    ['in production', f => { f.order.status.name = 'In production'; }, 'must be ready'],
+    ['canceled', f => { f.job.status = 'CANCELED'; }, 'active installation'],
+    ['closed', f => { Object.assign(f.job, { completedAt: new Date() }); }, 'Installation payment'],
+    ['no approved quote', f => { f.job.quotes = []; }, 'Installation payment'],
+    ['new draft awaiting approval', f => { f.job._count.quotes = 1; }, 'Installation payment'],
+    ['deposit under review', f => { Object.assign(f.job.payments[0], { refundReviewPending: true }); }, 'Installation payment'],
+    ['installation refund', f => { f.job.payments.push({
+      type: 'INSTALLATION', status: 'PAID', baseAmount: '750', originalBaseAmount: '750',
+      netPaidBaseAmount: '700', refundedAmount: '50',
+    }); }, 'Installation payment'],
+    ['pickup', f => { f.order.status.name = 'Ready to pick up'; f.order.fulfillmentMethod = 'CUSTOMER_PICKUP'; }, 'Installation payment'],
+    ['separate delivery', f => {
+      f.order.fulfillmentMethod = 'COMPANY_DELIVERY';
+      f.order.deliveries.push({ status: 'SCHEDULED', payment: { status: 'PAID' } });
+    }, 'Installation payment'],
+    ['unrecognized plan', f => { f.order.estimate.paymentPlanSnapshot = { version: 2 }; }, 'Installation payment'],
+  ] as const)('keeps the existing restriction for %s', async (_name, change, message) => {
+    const f = installationFixture();
+    change(f);
+    const before = f.snapshot();
+    await expect(f.service.release(f.dto(), admin)).rejects.toThrow(message);
+    expect(f.snapshot()).toEqual(before);
+  });
+
+  it('still enforces the release milestone of a payment plan independently of the order receipt', async () => {
+    const f = installationFixture();
+    Object.assign(f.order.estimate, { paymentPlanSnapshot: { version: 1, definition: defaultPlan } });
+    Object.assign(f.order.payment, { type: 'INSTALLMENT', sequence: 1, baseAmount: '3749.99' });
+    await expect(f.service.release(f.dto(), admin)).rejects.toThrow('material release');
+    expect(f.movements).toHaveLength(0);
+    Object.assign(f.order.payment, { baseAmount: '3750.00' });
+    await expect(getPaymentSchedule(f.db, f.order.idEst)).resolves.toMatchObject({ canRelease: true, canInstall: false });
+    await expect(f.service.release(f.dto(), admin)).resolves.toMatchObject({ parts: 2 });
+  });
+});
 
 describe('manual warehouse release selection', () => {
   const poRelease = (items = [{ barcode: door, quantity: 2, version: 0, storeId: 1 }]) => ({

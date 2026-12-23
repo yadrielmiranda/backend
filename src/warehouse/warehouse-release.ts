@@ -1,21 +1,22 @@
 import { BadRequestException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import Decimal from 'decimal.js';
-import { assertScheduleMilestone } from '@/payment-plans/payment-schedule';
+import { assertScheduleMilestone, legacyMilestonePaymentStatus } from '@/payment-plans/payment-schedule';
 import {
   decimalAmount,
   paidPrincipal,
   paymentIsCovered,
 } from '@/payments/payment-accounting';
 import { discountedInstallationTotal } from '@/estimates/discounts/estimate-discount';
-import { isInstallationCanceled } from '@/installation/installation-flow-policy';
+import { isInstallationCanceled, isInstallationCompleted } from '@/installation/installation-flow-policy';
 import { assertWarehouseFulfillment } from './factory-fulfillment';
 import { installationDestination } from './warehouse-installation';
 
-// Una salida física conserva los requisitos comerciales de Pickup & Delivery.
+// The calling operation determines the destination, never a flag in the request.
 export async function assertWarehouseRelease(
   tx: Prisma.TransactionClient,
   estimateId: number,
+  purpose: 'INSTALLATION_RELEASE' | 'CUSTOMER_DELIVERY',
 ) {
   await tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${estimateId} FOR UPDATE`;
   const order = await tx.order.findUnique({
@@ -31,6 +32,10 @@ export async function assertWarehouseRelease(
           installationJob: {
             include: {
               permit: true,
+              // A draft or pending revision can coexist with the last approved quote.
+              _count: purpose === 'INSTALLATION_RELEASE' && {
+                select: { quotes: { where: { status: { in: ['DRAFT', 'PENDING_ADMIN_APPROVAL', 'PENDING_CUSTOMER_APPROVAL'] } } } },
+              },
               quotes: {
                 where: { status: 'APPROVED' },
                 orderBy: { version: 'desc' },
@@ -88,14 +93,24 @@ export async function assertWarehouseRelease(
       'Material payment must be covered before releasing parts.',
     );
   if (!schedule && installation && installation.status !== 'CANCELED') {
+    // Moving stock to an active job may precede payment for the work itself.
+    // Refunds that reopened a balance still need to be resolved.
+    const allowInstallationBalance =
+      purpose === 'INSTALLATION_RELEASE' &&
+      order.estimate.paymentPlanSnapshot == null &&
+      order.fulfillmentMethod === 'INSTALLATION_DELIVERY' &&
+      !isInstallationCanceled(installation) &&
+      !isInstallationCompleted({ ...installation, estimate: { order } }) &&
+      !installation._count?.quotes &&
+      legacyMilestonePaymentStatus(installation.payments, 'INSTALL') === null;
     const paid = installation.payments.reduce(
       (sum, p) =>
         sum.add(paidPrincipal(p)).add(decimalAmount(p.refundCreditAmount)),
       new Decimal(0),
     );
     if (
-      !installation.quotes[0] ||
-      paid.lt(discountedInstallationTotal(order.estimate, installation)) ||
+      installation.quotes[0]?.status !== 'APPROVED' ||
+      (!allowInstallationBalance && paid.lt(discountedInstallationTotal(order.estimate, installation))) ||
       installation.payments.some((p) => p.refundReviewPending)
     ) {
       throw new BadRequestException(

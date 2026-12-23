@@ -35,6 +35,19 @@ function fixture() {
   return { ...f, service, dto, snapshot, warehouse, external };
 }
 
+function legacyInstallationFixture() {
+  const f = fixture();
+  f.order.fulfillmentMethod = 'INSTALLATION_DELIVERY';
+  f.order.status.name = 'Preparing for pickup';
+  f.order.estimate.installationJob = {
+    id: 71, status: 'INSTALLATION_PAYMENT_PENDING',
+    quotes: [{ status: 'APPROVED', total: '1000.00', lines: [] }],
+    payments: [{ type: 'INSTALLATION_DEPOSIT', status: 'PAID', baseAmount: '250.00' }],
+  };
+  f.db.estimate.findUnique = async () => f.order.estimate;
+  return f;
+}
+
 describe('signed customer deliveries', () => {
   it('releases already scanned parts directly from transit, without warehouse receipt or a second scan', async () => {
     const f = fixture();
@@ -172,6 +185,40 @@ describe('signed customer deliveries', () => {
     const f = fixture(); f.external(); f.order.payment.status = 'PENDING';
     const before = f.snapshot();
     await expect(f.service.deliverToCustomer(f.dto({ items: [{ barcode: door, quantity: 2, version: 0 }, { barcode: fixed, quantity: 1, version: 0 }] }), admin)).rejects.toThrow('Material payment');
+    expect(f.snapshot()).toEqual(before);
+  });
+
+  it.each(['TRANSIT', 'WAREHOUSE'] as const)('still requires legacy installation payment for a signed %s handoff', async source => {
+    const f = legacyInstallationFixture();
+    if (source === 'WAREHOUSE') f.warehouse();
+    const dto = f.dto({ source, ...(source === 'WAREHOUSE' ? { storeId: 1 } : {}) });
+    const before = f.snapshot();
+    await expect(f.service.deliverToCustomer(dto, admin)).rejects.toThrow('Installation payment');
+    expect(f.snapshot()).toEqual(before);
+
+    f.order.estimate.installationJob.payments.push({ type: 'INSTALLATION', status: 'PAID', baseAmount: '750.00' });
+    await expect(f.service.deliverToCustomer(dto, admin)).resolves.toMatchObject({ source, totalParts: 2 });
+  });
+
+  it('keeps a signed delivery run open when a legacy installation still has a balance', async () => {
+    const f = legacyInstallationFixture();
+    Object.assign(f.stocks[3], { inTransit: 0, onHand: 1 });
+    f.balances.push({ lineNumber: fixed, storeId: 1, onHand: 1 });
+    const run = {
+      id: 1, status: 'ACTIVE', multiStore: true, version: 1, deliveryId: null,
+      orders: [{ key: 'order:1', source: 'ORDER', orderId: 1, externalPoId: null, poNumber: f.order.poNumber }],
+      items: [{ lineNumber: fixed, quantity: 1, parts: { WINDOW: 1 }, storeId: 1, storeName: 'Main' }],
+    };
+    f.db.warehouseCustomerDeliveryRun = { findUnique: async () => structuredClone(run), update: jest.fn() };
+    f.db.warehouseCustomerDeliveryRunEvent = { findUnique: async () => null };
+    const review = await f.service.customerDeliveryRun(run.id, admin);
+    if (!('revision' in review)) throw new Error('Expected an active delivery run.');
+    const before = f.snapshot();
+    await expect(f.service.closeCustomerDeliveryRun(run.id, {
+      requestKey: randomUUID(), firstName: 'Maria', lastName: 'Recipient', signatureStrokes: signature(),
+      revision: review.revision, acceptPartial: true,
+    }, admin)).rejects.toThrow('Installation payment');
+    expect(f.db.warehouseCustomerDeliveryRun.update).not.toHaveBeenCalled();
     expect(f.snapshot()).toEqual(before);
   });
 

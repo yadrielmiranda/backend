@@ -2336,7 +2336,7 @@ export class WarehouseService {
       if (typeof dto.revision !== 'string' || dto.revision !== view.revision) throw new ConflictException({ code: 'DELIVERY_REVIEW_CHANGED', message: 'This delivery or its pending parts changed. Review the updated summary and collect the signature again.' });
       if (view.hasPending && dto.acceptPartial !== true) throw new ConflictException({ code: 'DELIVERY_INCOMPLETE', message: 'Some POs still have pending pieces or parts. Review the pending summary and confirm this partial delivery.' });
       const estimates = [...new Set(selected.flatMap(stock => stock.unit.piece ? [stock.unit.piece.idEst] : []))].sort((a, b) => a - b);
-      for (const estimateId of estimates) await assertWarehouseRelease(tx, estimateId);
+      for (const estimateId of estimates) await assertWarehouseRelease(tx, estimateId, 'CUSTOMER_DELIVERY');
       if (await tx.warehouseCustomerDelivery.findUnique({ where: { requestKey: dto.requestKey } }) || await tx.warehouseMovement.findUnique({ where: { requestKey: dto.requestKey } })) throw new ConflictException('This request identifier was already used for another operation.');
       const recordedBy = await tx.user.findUniqueOrThrow({ where: { id: actor.id }, select: actorSelect });
       const origins = new Map(lines.map(line => [line.storeId, line.storeName]));
@@ -2491,7 +2491,7 @@ export class WarehouseService {
       }
       // Keep commercial release requirements for internal orders, regardless of the recipient.
       const estimateIds = [...new Set(selected.flatMap(({ stock }) => stock.unit.piece ? [stock.unit.piece.idEst] : []))].sort((a, b) => a - b);
-      for (const estimateId of estimateIds) await assertWarehouseRelease(tx, estimateId);
+      for (const estimateId of estimateIds) await assertWarehouseRelease(tx, estimateId, 'CUSTOMER_DELIVERY');
       const receiptItems = selected.map(({ stock, quantity, parts: selectedParts }) => {
         const unit = presentStock(stock);
         return {
@@ -2629,7 +2629,7 @@ export class WarehouseService {
       const estimateIds = [...new Set([...stocks.values()].flatMap(stock => stock.unit.piece ? [stock.unit.piece.idEst] : []))].sort((a, b) => a - b);
       const installations = new Map<number, ReturnType<typeof installationDestination>>();
       for (const estimateId of estimateIds)
-        installations.set(estimateId, (await assertWarehouseRelease(tx, estimateId))?.installation ?? null);
+        installations.set(estimateId, (await assertWarehouseRelease(tx, estimateId, 'INSTALLATION_RELEASE'))?.installation ?? null);
       for (const [index, item] of selected.entries()) {
         // Earlier origins of the same piece already advanced its version and balances.
         const stock = await this.load(tx, item.lineNumber);
@@ -2697,7 +2697,7 @@ export class WarehouseService {
       const estimateIds = [...new Set(selected.flatMap(({ stock }) => stock.unit.piece ? [stock.unit.piece.idEst] : []))].sort((a, b) => a - b);
       const installations = new Map<number, ReturnType<typeof installationDestination>>();
       for (const estimateId of estimateIds)
-        installations.set(estimateId, (await assertWarehouseRelease(tx, estimateId))?.installation ?? null);
+        installations.set(estimateId, (await assertWarehouseRelease(tx, estimateId, 'INSTALLATION_RELEASE'))?.installation ?? null);
       for (const [index, { stock, quantity, parts: selectedParts }] of selected.entries()) {
         const installation = stock.unit.piece ? installations.get(stock.unit.piece.idEst) : null;
         await this.move(tx, stock, {
@@ -2749,7 +2749,7 @@ export class WarehouseService {
       // and release requirements; supplied destination data is never trusted.
       if (estimateId !== undefined) {
         // Like a warehouse release, this moves parts without starting the installation.
-        await assertWarehouseRelease(tx, estimateId);
+        await assertWarehouseRelease(tx, estimateId, 'INSTALLATION_RELEASE');
         // Re-read after assertWarehouseRelease locks the estimate so the saved
         // destination comes from the same protected state as its release checks.
         const current = await this.load(tx, items[0].lineNumber);
@@ -3104,7 +3104,7 @@ export class WarehouseService {
             'There are no parts of this unit in the warehouse.',
           );
         if (stock.unit.piece)
-          installation = (await assertWarehouseRelease(tx, stock.unit.piece.idEst))?.installation ?? null;
+          installation = (await assertWarehouseRelease(tx, stock.unit.piece.idEst, 'INSTALLATION_RELEASE'))?.installation ?? null;
         deltas.onHandDelta = -1;
         deltas.releasedDelta = 1;
       } else throw new BadRequestException('Invalid warehouse action.');
