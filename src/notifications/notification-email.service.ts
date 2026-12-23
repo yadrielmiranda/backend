@@ -20,7 +20,14 @@ import { ESTIMATE_EMAIL_RECIPIENTS_ERROR, parseEstimateEmailRecipients } from '.
 import { AccountWelcomeEmailContent, renderWelcomeEmail } from '@/mail/welcome-email-template';
 import { renderRegistrationResultEmail } from '@/dealer-network/dealer-registration-result-template';
 import { isEmailDeliveryEnabled } from '@/mail/email-delivery-policy';
-import { allowsStaffNotificationDelivery, isOwnerProjectNotification, isStaffNotification, isSuppressedInstallationNotification, registrationReviewerRole } from './notification-delivery-policy';
+import {
+  allowsStaffNotificationDelivery,
+  isCreditOrderReviewNotification,
+  isOwnerProjectNotification,
+  isStaffNotification,
+  isSuppressedInstallationNotification,
+  registrationReviewerRole,
+} from './notification-delivery-policy';
 
 const recipientSelect = {
   email: true,
@@ -380,6 +387,8 @@ export class NotificationEmailService {
     let title = 'Project update';
     if (entity === 'account' && event === 'created' && subevent === 'admin') {
       title = 'New account created';
+    } else if (isCreditOrderReviewNotification(notification)) {
+      title = 'Pending order review';
     } else if (entity === 'payment') {
       title = event === 'received' ? 'Payment received'
         : event === 'partial' ? 'Partial payment received' : 'Payment confirmed';

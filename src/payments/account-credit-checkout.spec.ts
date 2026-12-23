@@ -3,6 +3,7 @@ import { PaymentType, Prisma } from '@prisma/client';
 import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
 import { defaultPlan } from '@/payment-plans/payment-plan';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
+import type { CreateCheckoutSessionDto } from './dto/create-checkout-session.dto';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
 import { attachLedgerStore } from './testing/ledger-store';
@@ -100,7 +101,10 @@ function fixture(available = '42.59') {
     },
     referralAttribution: { findUnique: async () => null },
     estimateAgreement: { findFirst: async () => null },
-    installationJob: { update: async ({ data }) => Object.assign(estimate.installationJob, data) },
+    installationJob: {
+      findUnique: async () => estimate.installationJob,
+      update: async ({ data }) => Object.assign(estimate.installationJob, data),
+    },
     globalParameter: { findUnique: async ({ where }) => ({ value: usd(where.key === 'CARD_SURCHARGE_PERCENT' ? 0.03 : 0) }) },
     orderSequence: { create: async () => ({ id: 22 }) },
     orderStatus: { findUnique: async () => ({ id: 1, name: 'Pending' }) },
@@ -118,8 +122,8 @@ function fixture(available = '42.59') {
   const ledger = attachLedgerStore(tx, () => payments);
   const workflow = new InstallationWorkflowService(tx, {} as never, {} as never, {} as never, {} as never, {} as never);
   jest.spyOn(workflow, 'refreshUnpaidDealerMeasurements').mockResolvedValue(undefined);
-  const service = new PaymentsService(tx, { get: () => 'test' } as never, workflow,
-    { createAndSend: jest.fn(), createAndSendToRoles: jest.fn() } as never);
+  const notifications = { createAndSend: jest.fn(), createAndSendToRoles: jest.fn() };
+  const service = new PaymentsService(tx, { get: () => 'test' } as never, workflow, notifications as never);
   const sessions = {
     create: jest.fn(async (_data: any) => ({ id: 'cs_fake', url: '/fake-session' })),
     retrieve: jest.fn(async (): Promise<any> => ({ id: 'cs_fake', url: '/fake-session', status: 'open', payment_status: 'unpaid' })),
@@ -143,7 +147,40 @@ function fixture(available = '42.59') {
   const checkout = (confirmation?: string) =>
     controller.createCheckoutSession({ ...selection, fulfillmentRevision, applyAccountCredit: true, confirmation }, request);
   const webhook = () => service.handleStripeWebhook(Buffer.from('{}'), 'test');
-  return { controller, service, user, request, tx, sessions, lot, estimate, uses, ledger, payments, preview, checkout, webhook };
+  return { controller, service, user, request, tx, notifications, sessions, lot, estimate, uses, ledger, payments, preview, checkout, webhook };
+}
+
+function installationFixture(available = '100') {
+  const f = fixture(available);
+  f.estimate.installationJob = { id: 3, estimateId: 1, status: 'MATERIAL_PAYMENT_PENDING',
+    quotes: [{ status: 'APPROVED', total: usd(50) }], permit: null, appointments: [] };
+  f.estimate.fulfillment = null;
+  const pay = async (dto: CreateCheckoutSessionDto) => {
+    const { confirmation } = await f.controller.previewPayment(dto, f.request);
+    return f.controller.createCheckoutSession({ ...dto, confirmation }, f.request);
+  };
+  return { ...f, pay };
+}
+
+function expectCreditReview(f: ReturnType<typeof installationFixture>) {
+  expect(f.estimate.status.name).toBe('Pending order review');
+  expect(f.estimate.order).toBeNull();
+  const { createAndSend, createAndSendToRoles } = f.notifications;
+  expect(createAndSend).toHaveBeenCalledTimes(1);
+  expect(createAndSend.mock.calls[0][0]).toMatchObject({
+    recipientId: f.estimate.idUser, notifyActor: true, dedupeKey: 'estimate:1:order-review:owner',
+    actionUrl: '/estimates/1/edit', actionLabel: 'View estimate',
+  });
+  expect(createAndSendToRoles).toHaveBeenCalledTimes(1);
+  const [roles, notice, options] = createAndSendToRoles.mock.calls[0];
+  expect(roles).toEqual(['admin']);
+  expect(notice).toEqual({
+    dedupeKey: 'estimate:1:order-review:credit:admin',
+    actionUrl: '/estimates/1/edit', actionLabel: 'Review order',
+    message: 'Estimate #TEST is pending order review. The required payment was completed using account credit.',
+  });
+  expect(options.db).toBe(createAndSend.mock.calls[0][1]);
+  expect(options.db).not.toBe(f.tx);
 }
 
 describe('Account credit in private checkout', () => {
@@ -244,8 +281,9 @@ describe('Account credit in private checkout', () => {
     expect(f.sessions.create).not.toHaveBeenCalled();
   });
 
-  it('creates the normal order once when credit covers the whole installment and retains any excess', async () => {
+  it.each([false, true])('creates the normal order once with excess credit (canceled installation: %s)', async canceled => {
     const f = fixture('120');
+    if (canceled) f.estimate.installationJob = { id: 3, status: 'CANCELED' };
     const quote = await f.preview();
     expect(quote).toMatchObject({ accountCreditApplied: '100.00', totalAmount: '0.00', surchargeAmount: '0.00' });
     await expect(f.checkout(quote.confirmation)).resolves.toMatchObject({ url: expect.stringContaining('/checkout/success?') });
@@ -257,6 +295,8 @@ describe('Account credit in private checkout', () => {
     expect(f.ledger.receipts).toHaveLength(0);
     await expect(f.checkout(quote.confirmation)).rejects.toThrow();
     expect(f.tx.order.create).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles.mock.calls[0][1].dedupeKey).toBe('order:22:created:admin');
     expect(f.lot.available.toFixed(2)).toBe('20.00');
     expect(f.sessions.create).not.toHaveBeenCalled();
   });
@@ -273,17 +313,89 @@ describe('Account credit in private checkout', () => {
     expect(f.sessions.create).not.toHaveBeenCalled();
   });
 
-  it('leaves an installation awaiting order review when the initial installment is fully covered', async () => {
-    const f = fixture('100');
-    f.estimate.installationJob = { id: 3, estimateId: 1, status: 'MATERIAL_PAYMENT_PENDING',
-      quotes: [{ status: 'APPROVED', total: usd(50) }], permit: null, appointments: [] };
-    f.estimate.fulfillment = null;
+  it('announces review once when credit covers the initial installment, even after retry and later payment', async () => {
+    const f = installationFixture('150');
     const { confirmation } = await f.preview();
-    await f.controller.createCheckoutSession({ ...selection, applyAccountCredit: true, confirmation }, f.request);
-    expect(f.estimate.status.name).toBe('Pending order review');
-    expect(f.estimate.order).toBeNull();
+    const submit = () => f.controller.createCheckoutSession({ ...selection, applyAccountCredit: true, confirmation }, f.request);
+    await submit();
+    expectCreditReview(f);
     expect(f.uses).toMatchObject([{ status: 'APPLIED' }]);
+    await expect(submit()).rejects.toThrow(ConflictException);
+    await f.pay({ estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true, expectedBalance: 50, applyAccountCredit: true });
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe('0.00');
+    expectCreditReview(f);
+    expect(f.ledger.receipts).toHaveLength(0);
     expect(f.sessions.create).not.toHaveBeenCalled();
+  });
+
+  it.each(['card', 'credit'])('waits for the last credit payment after a partial %s payment', async source => {
+    const f = installationFixture();
+    await f.pay({ estimateId: 1, type: PaymentType.INSTALLMENT, customAmount: 40, expectedBalance: 150,
+      applyAccountCredit: source === 'credit' });
+    if (source === 'card') {
+      await f.webhook();
+      expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+      expect(f.notifications.createAndSendToRoles.mock.calls[0][1].dedupeKey).toBe('payment:40:received:stripe:ch_fake:admin');
+      f.notifications.createAndSendToRoles.mockClear();
+    }
+    expect(f.estimate.status.name).toBe('Active');
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+    expect(f.notifications.createAndSend).not.toHaveBeenCalled();
+    await f.pay({ ...selection, applyAccountCredit: true });
+    expectCreditReview(f);
+    expect(f.ledger.receipts).toHaveLength(source === 'card' ? 1 : 0);
+    expect(buildPaymentSchedule(f.estimate)?.balance).toBe('50.00');
+  });
+
+  it('sends one review notice for a client covering multiple installments in one checkout', async () => {
+    const f = installationFixture('150');
+    f.estimate.dealerModeSnapshot = null;
+    f.user.role.name = 'client';
+    Object.assign(f.user, { phone: '+13055550111', street: '1 Example Ave', city: 'Miami', state: 'FL', postalCode: '33101' });
+    await f.pay({ estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true, expectedBalance: 150,
+      materialAccepted: true, applyAccountCredit: true });
+    expect(f.uses).toMatchObject([{ status: 'APPLIED' }, { status: 'APPLIED' }]);
+    expectCreditReview(f);
+    expect(f.sessions.create).not.toHaveBeenCalled();
+  });
+
+  it('preserves the subdealer owner notice when the parent pays with network account credit', async () => {
+    const f = installationFixture();
+    const owner = { ...f.user, id: 8, parentDealerId: f.user.id };
+    Object.assign(f.estimate, { idUser: owner.id, user: owner, networkBillingPriceT: usd(100),
+      dealerNetworkSnapshot: {
+        version: 1, payerType: 'ACCOUNT_OWNER', billingAccountId: f.user.id, billingIndex: 0, billingTaxRate: '0',
+        nodes: [{ id: f.user.id, mode: 'EXTERNAL' }, { id: owner.id, mode: 'EXTERNAL' }],
+        payer: { name: 'Parent', email: f.user.email, phone: null },
+      },
+    });
+    f.tx.user = { findUnique: async ({ where }) => where.id === owner.id ? owner : f.user };
+    await f.pay({ ...selection, applyAccountCredit: true });
+    expectCreditReview(f);
+    expect(f.payments[0].payerName).toBe('Parent');
+  });
+
+  it('keeps only the card receipt notice for mixed checkout, even when credit covers the first row', async () => {
+    const f = installationFixture();
+    await f.pay({ estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true, expectedBalance: 150, applyAccountCredit: true });
+    expect(f.notifications.createAndSendToRoles).not.toHaveBeenCalled();
+    await f.webhook();
+    await f.webhook();
+    expect(f.estimate.status.name).toBe('Pending order review');
+    expect(f.notifications.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    expect(f.notifications.createAndSendToRoles.mock.calls[0][1]).toMatchObject({
+      dedupeKey: 'payment:40:received:stripe:ch_fake:admin', actionLabel: 'Review order',
+      message: expect.stringContaining('$51.50'),
+    });
+    expect(f.notifications.createAndSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('announces review for legacy material paid with account credit on an installation', async () => {
+    const f = installationFixture();
+    f.estimate.paymentPlanSnapshot = null;
+    await f.pay({ estimateId: 1, type: PaymentType.MATERIAL, applyAccountCredit: true });
+    expectCreditReview(f);
+    expect(f.estimate.installationJob.status).toBe('MATERIAL_PAID');
   });
 
   it('keeps a credit-only partial installment open and creates the order when the remainder is covered', async () => {

@@ -1772,6 +1772,8 @@ export class PaymentsService {
       if (reservations.length && contexts.every(c => c.totalAmount.isZero())) {
         // A fully covered purchase still requires the confirmed quote, all
         // original acceptances, and the ordinary order/milestone workflow.
+        const { estimate, job } = context;
+        const wasActive = job && !estimate.order && estimate.status.name === 'Active';
         const before = await readInstallmentNoticeEligibility(tx, params.estimateId, [], { includePreOrder: true });
         const paidAt = new Date();
         for (const { id } of payments) {
@@ -1781,9 +1783,23 @@ export class PaymentsService {
             status: PaymentStatus.PAID, paidAt, paymentMethodLabel: 'Account credit',
           } });
         }
-        const collection = await this.applyCollectedPaymentEffects(tx, params.estimateId, payments.map(p => p.id), before);
+        await this.applyCollectedPaymentEffects(tx, params.estimateId, payments.map(p => p.id), before);
         await reconcileCompanyProfit(tx, params.estimateId);
-        await this.notifyPaymentCollection(tx, collection, `credit:${checkoutRef}`);
+        // Credit has no cash receipt. Notify once for the transition, after all allocations.
+        if (wasActive) {
+          const updated = await tx.estimate.findUniqueOrThrow({
+            where: { id: estimate.id },
+            select: { status: { select: { name: true } }, order: { select: { id: true } } },
+          });
+          if (!updated.order && updated.status.name === PENDING_ORDER_REVIEW) {
+            await this.notifications.createAndSendToRoles(['admin'], {
+              message: `Estimate #${estimate.number} is pending order review. The required payment was completed using account credit.`,
+              actionUrl: `/estimates/${estimate.id}/edit`,
+              actionLabel: 'Review order',
+              dedupeKey: `estimate:${estimate.id}:order-review:credit:admin`,
+            }, { db: tx });
+          }
+        }
         return { url: successUrl };
       }
       const session = await this.stripe.checkout.sessions.create({

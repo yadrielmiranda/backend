@@ -35,10 +35,14 @@ export function isOwnerProjectNotification({ dedupeKey }: NotificationEvent): bo
   return ownerProjectEvents.some(pattern => pattern.test(dedupeKey ?? ''));
 }
 
+export function isCreditOrderReviewNotification({ dedupeKey }: NotificationEvent): boolean {
+  return /^estimate:[1-9]\d*:order-review:credit:admin$/.test(dedupeKey ?? '');
+}
+
 // Only these operational events may reach staff outside the portal. Keep the
 // event keys aligned with their emitters; message text is never an access rule.
-function staffAudience({ dedupeKey }: NotificationEvent): StaffAudience | null {
-  const key = dedupeKey ?? '';
+function staffAudience(notification: NotificationEvent): StaffAudience | null {
+  const key = notification.dedupeKey ?? '';
   if (
     /^installation:\d+:appointment:\d+:response:(?:ACCEPT|REQUEST_RESCHEDULE)$/.test(key) ||
     /^order:\d+:extra:\d+:response:(?:PAYMENT_DUE|REJECTED):creator$/.test(key)
@@ -49,6 +53,7 @@ function staffAudience({ dedupeKey }: NotificationEvent): StaffAudience | null {
     /^payment:\d+:paid:admin$/.test(key) ||
     /^payment:\d+:partial:.+:admin$/.test(key) ||
     /^payment:\d+:received:(?:stripe|checkout|manual):[a-zA-Z0-9_-]+:admin$/.test(key) ||
+    isCreditOrderReviewNotification(notification) ||
     /^refund:[a-zA-Z0-9_-]+:review$/.test(key) ||
     /^referral-payout:\d+:requested:admin$/.test(key) ||
     /^order:\d+:created:admin$/.test(key) ||

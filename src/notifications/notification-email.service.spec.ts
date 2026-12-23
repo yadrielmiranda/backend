@@ -467,6 +467,7 @@ describe('NotificationEmailService', () => {
   });
 
   describe('selected staff notifications', () => {
+    const creditReviewKey = 'estimate:104:order-review:credit:admin';
     const adminEvents = [
       ['payment:31:paid:admin', 'Payment confirmed'],
       ['payment:31:partial:pi_example:admin', 'Partial payment received'],
@@ -532,7 +533,32 @@ describe('NotificationEmailService', () => {
       expect(f.row.status).toBe('SKIPPED');
     });
 
-    it.each(['payment:31:paid:admin', 'payment:31:received:stripe:ch_example:admin', 'order:21:created:admin'].flatMap(key =>
+    it('emails the administrator the credit review action once with the visible estimate number', async () => {
+      const f = fixture();
+      f.user.role.name = 'admin';
+      Object.assign(f.notification, {
+        dedupeKey: creditReviewKey,
+        message: 'Estimate #191013 is pending order review. The required payment was completed using account credit.',
+        actionUrl: '/estimates/104/edit',
+        actionLabel: 'Review order',
+      });
+      await f.service.enqueue(f.notification as never, f.db as never);
+      expect(f.db.notificationEmail.create).toHaveBeenCalledTimes(1);
+      expect(sendMail).not.toHaveBeenCalled();
+      await f.service.processPending();
+      await f.service.processPending();
+      expect(sendMail).toHaveBeenCalledTimes(1);
+      expect(sendMail).toHaveBeenCalledWith(expect.objectContaining({
+        to: email,
+        subject: 'Pending order review - Estimate #191013',
+        text: expect.stringContaining(f.notification.message),
+        html: expect.stringContaining('href="https://portal.example.test/estimates/104/edit"'),
+      }));
+      expect(sendMail.mock.calls[0][0].text).toContain('Review order: https://portal.example.test/estimates/104/edit');
+      expect(f.row.status).toBe('ACCEPTED');
+    });
+
+    it.each(['payment:31:paid:admin', 'payment:31:received:stripe:ch_example:admin', 'order:21:created:admin', creditReviewKey].flatMap(key =>
       ['client', 'dealer', 'operator', 'technician'].map(role => [key, role]),
     ))('rechecks staff-only event %s if the queued admin becomes %s', async (dedupeKey, role) => {
       const f = fixture(); f.user.role.name = 'admin'; f.notification.dedupeKey = dedupeKey;
@@ -544,7 +570,7 @@ describe('NotificationEmailService', () => {
       expect(f.row.status).toBe('SKIPPED');
     });
 
-    it.each(['order:21:created:admin', 'payment:31:received:stripe:ch_example:admin'])(
+    it.each(['order:21:created:admin', 'payment:31:received:stripe:ch_example:admin', creditReviewKey])(
       'keeps admin event %s disabled in development', async dedupeKey => {
         const f = fixture(); f.user.role.name = 'admin'; f.notification.dedupeKey = dedupeKey;
         f.values.NODE_ENV = 'development';

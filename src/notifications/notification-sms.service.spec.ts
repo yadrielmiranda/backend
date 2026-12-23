@@ -10,6 +10,7 @@ const messagingService = `MG${'3'.repeat(32)}`;
 const messageSid = `SM${'4'.repeat(32)}`;
 const phone = '+13055551234';
 const acceptedAt = new Date('2026-09-08T12:00:00Z');
+const creditReviewKey = 'estimate:104:order-review:credit:admin';
 
 function recipient() {
   return {
@@ -689,7 +690,27 @@ describe('NotificationSmsService', () => {
     expect(post).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['payment:42:paid:admin', 'payment:42:received:stripe:ch_example:admin', 'order:20:created:admin'].flatMap(key =>
+  it('texts the opted-in admin the credit review notice once without a private link', async () => {
+    const f = fixture();
+    f.user.role.name = 'admin';
+    Object.assign(f.notification, {
+      dedupeKey: creditReviewKey,
+      message: 'Estimate #191013 is pending order review. The required payment was completed using account credit.',
+      actionUrl: '/estimates/104/edit',
+      actionLabel: 'Review order',
+    });
+    await f.service.enqueue(f.notification as never, f.db as never);
+    expect(f.db.notificationSms.create).toHaveBeenCalledTimes(1);
+    expect(post).not.toHaveBeenCalled();
+    await f.service.processPending();
+    await f.service.processPending();
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(new URLSearchParams(post.mock.calls[0][1] as string).get('Body'))
+      .toBe(`Example Company: ${f.notification.message}\nReply STOP to unsubscribe.`);
+    expect(f.row.status).toBe('ACCEPTED');
+  });
+
+  it.each(['payment:42:paid:admin', 'payment:42:received:stripe:ch_example:admin', 'order:20:created:admin', creditReviewKey].flatMap(key =>
     ['no-consent', 'revoked', 'blocked', 'changed-phone', 'new-consent', 'inactive', 'operator'].map(reason => [key, reason]),
   ))(
     'retains SMS consent, account and role checks for admin event %s: %s',
@@ -717,7 +738,7 @@ describe('NotificationSmsService', () => {
     },
   );
 
-  it.each(['order:20:created:admin', 'payment:42:received:stripe:ch_example:admin'])(
+  it.each(['order:20:created:admin', 'payment:42:received:stripe:ch_example:admin', creditReviewKey])(
     'keeps admin event %s disabled in development', async dedupeKey => {
       const f = fixture(); f.user.role.name = 'admin'; f.notification.dedupeKey = dedupeKey;
       f.values.NODE_ENV = 'development';
