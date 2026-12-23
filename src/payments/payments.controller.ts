@@ -1,5 +1,5 @@
 import { ReviewRefundDto } from './dto/review-refund.dto';
-import { TransferCreditDto, RefundCreditDto } from './dto/order-credit.dto';
+import { TransferCreditDto, RefundCreditDto, ResolveCreditRefundDto } from './dto/order-credit.dto';
 // @/payments/payments.controller.ts
 import {
   Body,
@@ -8,6 +8,7 @@ import {
   Headers,
   Param,
   ParseIntPipe,
+  ParseUUIDPipe,
   Post,
   Req,
   Res,
@@ -49,6 +50,20 @@ export class PaymentsController {
   @Roles('admin')
   refundCredit(@Param('estimateId', ParseIntPipe) id: number, @Body() dto: RefundCreditDto, @Req() req: Request) {
     return this.payments.refundCredit(req.user as AuthUser, id, dto);
+  }
+
+  @Post('estimates/:estimateId/credit/refunds/:requestId/check')
+  @Roles('admin')
+  checkCreditRefund(@Param('estimateId', ParseIntPipe) id: number,
+    @Param('requestId', ParseUUIDPipe) requestId: string, @Req() req: Request) {
+    return this.payments.reviewCreditRefund(req.user as AuthUser, id, requestId);
+  }
+
+  @Post('estimates/:estimateId/credit/refunds/:requestId/resolve')
+  @Roles('admin')
+  resolveCreditRefund(@Param('estimateId', ParseIntPipe) id: number,
+    @Param('requestId', ParseUUIDPipe) requestId: string, @Body() dto: ResolveCreditRefundDto, @Req() req: Request) {
+    return this.payments.reviewCreditRefund(req.user as AuthUser, id, requestId, dto);
   }
 
   @Roles('admin', 'dealer')

@@ -35,7 +35,11 @@ function fixture() {
     },
     creditLot: {
       update: ({ data }) => update(lot, data),
-      updateMany: ({ data }) => update(lot, data),
+      updateMany: ({ where, data }) => {
+        if (where.available && lot.available.lt(where.available.gte)) return { count: 0 };
+        update(lot, data);
+        return { count: 1 };
+      },
     },
     creditRefundRequest: {
       findUniqueOrThrow: async ({ where }) => {
@@ -81,7 +85,12 @@ function fixture() {
     return reconcileChargeRefunds(db, charge, refunds.filter(r => r.charge === id));
   });
   const run = () => submitCreditRefunds(db, { refunds: { create } } as any, 'op', async id => { await sync(id); });
-  return { ...ledger, db, payments, request, requests, lot, remote: refunds, sync, create, run };
+  const late = (status: string) => {
+    request.status = 'RELEASED';
+    refunds.push({ id: 're_late', currency: 'usd', amount: 4259, charge: 'ch_1', status, created: 1700000000,
+      metadata: { creditRefundRequestId: request.id, creditRefundOperationId: request.operationId } } as unknown as Stripe.Refund);
+  };
+  return { ...ledger, db, payments, request, requests, lot, remote: refunds, sync, create, run, late };
 }
 
 describe('return an already approved project reduction', () => {
@@ -163,6 +172,77 @@ describe('return an already approved project reduction', () => {
     expect(f.request.status).toBe('FAILED');
     expect(f.lot.available.toNumber()).toBe(42.59);
     expect(f.refunds).toHaveLength(0);
+  });
+
+  it('notifies once and keeps the expired reservation during a sustained Stripe outage', async () => {
+    const f = fixture();
+    f.request.status = 'PENDING';
+    f.request.lotId = 'lot';
+    f.request.createdAt = f.request.updatedAt = new Date(0);
+    f.db.estimate = { findUniqueOrThrow: async () => ({ number: 'TEST', order: { id: 33 } }) };
+    const notices = { createAndSendToRoles: jest.fn() };
+    const offline = async () => { throw new Error('Stripe unavailable'); };
+    const retry = () => submitCreditRefunds(f.db, { refunds: { create: f.create } } as any, 'op', offline, notices);
+    await retry(); await retry();
+    expect(f.request.status).toBe('REVIEW');
+    expect(f.lot.available.toNumber()).toBe(0);
+    expect(notices.createAndSendToRoles).toHaveBeenCalledTimes(1);
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
+  it('keeps a late failed then successful refund tied to its unused lot without restoring it twice', async () => {
+    const f = fixture();
+    f.request.lotId = 'lot';
+    f.lot.available = f.payments[0].creditTransferred = money(42.59);
+    f.late('failed');
+    await f.sync('ch_1'); await f.sync('ch_1');
+    expect(f.request.stripeRefundId).toBe('re_late');
+    expect(f.lot.available.toNumber()).toBe(42.59);
+    f.remote[0].status = 'pending';
+    await f.sync('ch_1'); await f.sync('ch_1');
+    expect(f.lot.available.toNumber()).toBe(0);
+    f.remote[0].status = 'succeeded';
+    await f.sync('ch_1'); await f.sync('ch_1');
+    expect(f.request.status).toBe('SUCCEEDED');
+    expect(f.lot.returned.toNumber()).toBe(42.59);
+    expect(f.payments[0].creditTransferred.toNumber()).toBe(0);
+    f.remote[0].status = 'failed';
+    await f.sync('ch_1'); await f.sync('ch_1');
+    expect(f.lot.available.toNumber()).toBe(42.59);
+    expect(f.payments[0].creditTransferred.toNumber()).toBe(42.59);
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
+  it('routes late success after a second direct refund to balance review on the exact receipt', async () => {
+    const f = fixture();
+    f.late('succeeded');
+    f.requests.push({ ...f.request, id: 'replacement', status: 'PENDING', stripeRefundId: 're_other' });
+    f.remote.push({ ...f.remote[0], id: 're_other', metadata: { creditRefundRequestId: 'replacement', creditRefundOperationId: 'op' } });
+    const result = await f.sync('ch_1');
+    expect(result.newRefundIds).toEqual(['re_late']);
+    expect((await f.sync('ch_1')).newRefundIds).toEqual([]);
+    expect(f.allocations.map(a => a.receiptId)).toEqual([1, 1]);
+    expect(f.payments[0].refundReviewPending).toBe(true);
+    expect(f.payments[0].refundCreditAmount.toNumber()).toBe(0);
+    expect(f.requests[1].status).toBe('SUCCEEDED');
+    expect(f.create).not.toHaveBeenCalled();
+  });
+
+  it('never overdraws spent credit after a released refund settles late', async () => {
+    const f = fixture();
+    f.request.lotId = 'lot';
+    f.lot.available = money(5);
+    f.payments[0].creditTransferred = money(42.59);
+    f.late('succeeded');
+    expect((await f.sync('ch_1')).newRefundIds).toEqual(['re_late']);
+    expect((await f.sync('ch_1')).newRefundIds).toEqual([]);
+    expect(f.request.status).toBe('RELEASED');
+    expect(f.payments[0].refundReviewPending).toBe(true);
+    expect(f.lot.frozen).toBe(true);
+    expect(f.lot.available.toNumber()).toBe(5);
+    expect(f.lot.returned.toNumber()).toBe(0);
+    expect(f.allocations).toHaveLength(1);
+    expect(f.allocations[0].baseAmount.toNumber()).toBe(42.59);
   });
 
   it('does not send after another installment was refunded outside the system', async () => {

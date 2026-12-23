@@ -1,9 +1,10 @@
-import { ConflictException, ForbiddenException } from '@nestjs/common';
+import { ConflictException, ForbiddenException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { defaultPlan } from '@/payment-plans/payment-plan';
 import { buildPaymentSchedule } from '@/payment-plans/payment-schedule';
 import { presentApiResponse } from '@/common/response-privacy.interceptor';
 import { creditAccountId } from './account-credit';
+import { reviewCreditRefund } from './credit-refund-review';
 import { PaymentsService } from './payments.service';
 import { projectDecision, readOrderCredit, reserveOrderRefund, transferOrderCredit } from './project-credit';
 
@@ -65,6 +66,127 @@ function transferFixture() {
     {} as never, notifications as never);
   return { ...f, service, notifications };
 }
+
+function heldFixture() {
+  const f = fixture();
+  const request = { id: 'review', operationId: 'op', receiptId: 1, amount: usd(21.30), status: 'REVIEW',
+    estimateId: 2, lotId: null, createdAt: new Date(0), updatedAt: new Date(1), stripeRefundId: null };
+  const other = { ...request, id: 'other', receiptId: 2, amount: usd(21.29) };
+  f.project.creditRefundRequests.push(request, other);
+  f.tx.creditRefundRequest.updateMany = jest.fn(async ({ data }) => {
+    Object.assign(request, data);
+    return { count: 1 };
+  });
+  f.tx.creditLot.findFirst = jest.fn();
+  f.tx.eventLog = { create: jest.fn() };
+  const stripe: any = {
+    charges: { retrieve: jest.fn(async id => ({ id, paid: true, captured: true, disputed: false, currency: 'usd',
+      amount_captured: 200000, amount_refunded: 0, payment_intent: id.replace('ch', 'pi') })) },
+    refunds: { list: jest.fn(async () => ({ data: [], has_more: false })), create: jest.fn() },
+  };
+  const reconcile = jest.fn();
+  const check = (verification?: string) => reviewCreditRefund(f.tx, stripe, admin, 2, 'review', 'fixture', reconcile,
+    verification ? { verification, reason: 'Verified with support', confirmed: true } : undefined);
+  return { ...f, stripe, request, other, check, reconcile };
+}
+
+describe('Administrative refund review', () => {
+  it('releases a single card only after both charges are checked again and keeps the second hold', async () => {
+    const f = heldFixture();
+    f.project.dealerModeSnapshot = 'INTERNAL';
+    const { verification } = await f.check() as { verification: string };
+    expect(verification).toBeTruthy();
+    expect(f.tx.creditRefundRequest.updateMany).not.toHaveBeenCalled();
+    expect(await f.check(verification)).toEqual({ outcome: 'RELEASED' });
+    expect(f.stripe.charges.retrieve.mock.calls.map(args => args[0])).toEqual(['ch1', 'ch2', 'ch1', 'ch2']);
+    expect(f.review()).toMatchObject({ pending: 2129, canTransfer: false, review: true, reviews: [{ id: 'other' }] });
+    expect(f.stripe.refunds.create).not.toHaveBeenCalled();
+    expect(f.tx.eventLog.create).toHaveBeenCalledTimes(1);
+    await expect(f.check(verification)).rejects.toThrow(ConflictException);
+  });
+
+  it('keeps the hold on stale, altered or expired checks and after a different card settles', async () => {
+    const f = heldFixture();
+    const { verification } = await f.check() as { verification: string };
+    await expect(f.check(verification + 'a')).rejects.toThrow(ConflictException);
+    const now = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 11 * 60 * 1000);
+    try { await expect(f.check(verification)).rejects.toThrow(ConflictException); } finally { now.mockRestore(); }
+    f.other.status = 'FAILED';
+    await expect(f.check(verification)).rejects.toThrow(ConflictException);
+    expect(f.tx.creditRefundRequest.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('does not query Stripe for a missing, manual or still in-flight request', async () => {
+    const f = heldFixture();
+    f.request.status = 'PENDING';
+    await expect(f.check()).rejects.toThrow(ConflictException);
+    Object.assign(f.request, { status: 'REVIEW', manualReference: 'cash' });
+    await expect(f.check()).rejects.toThrow(NotFoundException);
+    f.project.creditRefundRequests = [];
+    await expect(f.check()).rejects.toThrow(NotFoundException);
+    expect(f.stripe.charges.retrieve).not.toHaveBeenCalled();
+  });
+
+  it('fails closed if evidence is missing, contradictory or incomplete, including another card', async () => {
+    const f = heldFixture();
+    const refund = { id: 're_1', amount: 2130, currency: 'usd', charge: 'ch1', created: 100, status: 'pending' };
+    f.stripe.refunds.list.mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce({ data: [], has_more: true });
+    await expect(f.check()).rejects.toThrow(ServiceUnavailableException);
+    await expect(f.check()).rejects.toThrow(ServiceUnavailableException);
+    f.stripe.refunds.list.mockResolvedValueOnce({ data: [refund], has_more: true })
+      .mockResolvedValueOnce({ data: [refund], has_more: false });
+    await expect(f.check()).rejects.toThrow(ServiceUnavailableException);
+    for (const data of [[refund], [{ ...refund, metadata: { creditRefundOperationId: 'op' } }],
+      [{ ...refund, metadata: { creditRefundRequestId: 'review', creditRefundOperationId: 'other' } }]]) {
+      f.stripe.refunds.list.mockResolvedValueOnce({ data, has_more: false });
+      expect(await f.check()).toEqual({ outcome: 'CONFLICT' });
+    }
+    f.stripe.refunds.list.mockResolvedValueOnce({ data: [], has_more: false })
+      .mockResolvedValueOnce({ data: [{ ...refund, charge: 'ch2' }], has_more: false });
+    expect(await f.check()).toEqual({ outcome: 'CONFLICT' });
+    Object.assign(f.request, { stripeRefundId: 're_unknown' });
+    expect(await f.check()).toEqual({ outcome: 'CONFLICT' });
+    Object.assign(f.request, { stripeRefundId: null, createdAt: new Date() });
+    expect(await f.check()).toEqual({ outcome: 'CONFLICT' });
+    expect(f.reconcile).not.toHaveBeenCalled();
+    expect(f.tx.creditRefundRequest.updateMany).not.toHaveBeenCalled();
+  });
+
+  it('distinguishes two unacknowledged installment refunds sharing a single Stripe charge and operation', async () => {
+    const f = heldFixture();
+    Object.assign(f.project.payments[1].receipts[0], { stripeChargeId: 'ch1', stripePaymentIntentId: 'pi1' });
+    f.stripe.charges.retrieve.mockResolvedValueOnce({
+      ...await f.stripe.charges.retrieve('ch1'), amount_captured: 400000, amount_refunded: 4259,
+    });
+    const data = [f.request, f.other].map(r => ({
+      id: 're_' + r.id, charge: 'ch1', currency: 'usd', amount: r.amount.mul(100).toNumber(), status: 'succeeded',
+      metadata: { creditRefundRequestId: r.id, creditRefundOperationId: r.operationId },
+    }));
+    f.stripe.refunds.list.mockResolvedValueOnce({ data, has_more: false });
+    f.tx.creditRefundRequest.findUniqueOrThrow = async () => ({ status: 'SUCCEEDED' });
+    expect(await f.check()).toEqual({ outcome: 'SUCCEEDED' });
+    expect(f.reconcile).toHaveBeenCalledWith(expect.objectContaining({ id: 'ch1' }), data);
+    expect(f.stripe.refunds.create).not.toHaveBeenCalled();
+  });
+
+  it.each(['pending', 'requires_action', 'canceled', 'failed', 'succeeded'])('uses the ledger for exact %s matches on later pages', async status => {
+    const f = heldFixture();
+    const item = { id: 're_target', charge: 'ch1', currency: 'usd', amount: 2130, status,
+      metadata: { creditRefundRequestId: 'review', creditRefundOperationId: 'op' } };
+    if (status === 'succeeded') f.stripe.charges.retrieve.mockResolvedValueOnce({
+      ...await f.stripe.charges.retrieve('ch1'), amount_refunded: 2130,
+    });
+    f.stripe.refunds.list.mockResolvedValueOnce({ data: [{ ...item, id: 're_first', status: 'failed', metadata: {} }], has_more: true })
+      .mockResolvedValueOnce({ data: [item], has_more: false });
+    const outcome = status === 'succeeded' ? 'SUCCEEDED' : ['pending', 'requires_action'].includes(status) ? 'PENDING' : 'FAILED';
+    f.tx.creditRefundRequest.findUniqueOrThrow = async () => ({ status: outcome });
+    expect(await f.check()).toEqual({ outcome });
+    expect(f.reconcile).toHaveBeenCalledTimes(1);
+    expect(f.stripe.refunds.list.mock.calls[1][0].starting_after).toBe('re_first');
+    expect(f.tx.eventLog.create).not.toHaveBeenCalled();
+  });
+});
 
 describe('Disposition of a paid material reduction', () => {
   it('records one private bell notice for the billing account in the transfer transaction, even across receipts', async () => {

@@ -2,7 +2,7 @@ import { ConflictException, Logger } from '@nestjs/common';
 import { CreditRefundRequest, Prisma } from '@prisma/client';
 import type Stripe from 'stripe';
 import type { PrismaService } from '@/prisma/prisma.service';
-import { transitionCreditRefund } from './credit-refund-state';
+import { transitionCreditRefund, type ReviewNotices } from './credit-refund-state';
 import { cents } from './payment-accounting';
 import { creditRefundReview, matchesCreditRefund, refreshPaymentAccounting } from './payment-ledger';
 
@@ -52,12 +52,12 @@ export async function recordManualCreditRefund(
 // A worker can crash after Stripe receives the request and before we record
 // the refund ID. Keep the same key and parameters on every retry. Stop before
 // Stripe may prune the key (24h) and allow reconciliation only thereafter.
-const maxRetryAge = 20 * 60 * 60 * 1000;
+export const maxRetryAge = 20 * 60 * 60 * 1000;
 const dispatchLease = 60 * 1000;
 const lockEstimate = (tx: Prisma.TransactionClient, id: number) =>
   tx.$queryRaw`SELECT id FROM Estimate WHERE id = ${id} FOR UPDATE`;
 
-async function claim(prisma: PrismaService, item: CreditRefundRequest, chargeId: string) {
+async function claim(prisma: PrismaService, item: CreditRefundRequest, chargeId: string, notices?: ReviewNotices) {
   return prisma.$transaction(async tx => {
     await lockEstimate(tx, item.estimateId);
     const request = await tx.creditRefundRequest.findUniqueOrThrow({
@@ -70,7 +70,7 @@ async function claim(prisma: PrismaService, item: CreditRefundRequest, chargeId:
     if (request.lot?.frozen || receipt.stripeChargeId !== chargeId || !receipt.stripePaymentIntentId ||
         request.manualReference || !hasPrincipal(request, receipt) ||
         Date.now() - request.createdAt.getTime() >= maxRetryAge) {
-      await transitionCreditRefund(tx, request, retry ? 'REVIEW' : 'FAILED');
+      await transitionCreditRefund(tx, request, retry ? 'REVIEW' : 'FAILED', undefined, notices);
       return;
     }
     if (retry) {
@@ -82,8 +82,8 @@ async function claim(prisma: PrismaService, item: CreditRefundRequest, chargeId:
   });
 }
 
-async function dispatch(prisma: PrismaService, stripe: Stripe, item: CreditRefundRequest, chargeId: string) {
-  const request = await claim(prisma, item, chargeId);
+async function dispatch(prisma: PrismaService, stripe: Stripe, item: CreditRefundRequest, chargeId: string, notices?: ReviewNotices) {
+  const request = await claim(prisma, item, chargeId, notices);
   if (!request) return false;
   let refund: Stripe.Refund | undefined;
   try {
@@ -111,7 +111,7 @@ async function dispatch(prisma: PrismaService, stripe: Stripe, item: CreditRefun
       // Only ledger reconciliation may reduce the receipt or consume the
       // reservation, even when Stripe's immediate response says succeeded.
       await transitionCreditRefund(tx, current, 'PENDING', refund.id);
-    } else await transitionCreditRefund(tx, current, 'REVIEW');
+    } else await transitionCreditRefund(tx, current, 'REVIEW', undefined, notices);
   });
   return true;
 }
@@ -120,6 +120,7 @@ async function dispatch(prisma: PrismaService, stripe: Stripe, item: CreditRefun
 // No remote mutation inside a retryable database transaction.
 export async function submitCreditRefunds(
   prisma: PrismaService, stripe: Stripe, operationId: string, syncCharge: (id: string) => Promise<void>,
+  notices?: ReviewNotices,
 ): Promise<void> {
   const requests = await prisma.creditRefundRequest.findMany({
     where: { operationId, status: { in: ['RESERVED', 'PENDING', 'REVIEW'] }, receipt: { stripeChargeId: { not: null } } },
@@ -143,11 +144,25 @@ export async function submitCreditRefunds(
     }
     for (const item of requests) {
       if (item.stripeRefundId || item.status === 'REVIEW') continue;
-      if (await dispatch(prisma, stripe, item, item.receipt.stripeChargeId)) {
+      if (await dispatch(prisma, stripe, item, item.receipt.stripeChargeId, notices)) {
         await syncCharge(item.receipt.stripeChargeId);
       }
     }
   } catch {
+    // A persistent failure reading Stripe can also prevent claim() from
+    // retiring an expired attempt. Move it to review without releasing it.
+    for (const item of requests) {
+      if (item.status !== 'PENDING' || item.stripeRefundId ||
+          Date.now() - item.createdAt.getTime() < maxRetryAge) continue;
+      await prisma.$transaction(async tx => {
+        await lockEstimate(tx, item.estimateId);
+        const current = await tx.creditRefundRequest.findUniqueOrThrow({ where: { id: item.id } });
+        if (current.status === 'PENDING' && !current.stripeRefundId &&
+            Date.now() - current.updatedAt.getTime() >= dispatchLease) {
+          await transitionCreditRefund(tx, current, 'REVIEW', undefined, notices);
+        }
+      });
+    }
     // Keep the durable decision. The scheduled worker will resume with fresh
     // receipt state and the identical idempotency keys.
     logger.warn(`Credit refund operation ${operationId} awaiting reconciliation.`);

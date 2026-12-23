@@ -1,12 +1,20 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize, ArrayMinSize, IsArray, IsBoolean, IsInt, IsNumber, IsOptional,
-  IsString, IsUUID, Matches, MaxLength, Min, ValidateNested,
+  Equals, IsString, IsUUID, Length, Matches, MaxLength, Min, ValidateNested,
 } from 'class-validator';
 
 export class TransferCreditDto {
   @Matches(/^[0-9a-f]{64}$/) version: string;
   @IsString() @Matches(/\S/) @MaxLength(500) reason: string;
+}
+
+export class ResolveCreditRefundDto {
+  @Matches(/^\d{13}\.[0-9a-f]{64}$/) verification: string;
+  @Transform(({ value }) => typeof value === 'string' ? value.trim() : value)
+  @IsString() @Length(3, 120) reason: unknown;
+  // Do not let implicit Boolean conversion turn "false" into approval.
+  @Equals(true) confirmed: unknown;
 }
 
 class CreditAllocation {

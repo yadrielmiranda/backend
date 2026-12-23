@@ -20,8 +20,9 @@ import { assertManualPaymentConfirmed, manualPaymentChanged } from './manual-pay
 import { assertPaymentQuote, buildPaymentQuote, grossBase, paymentCheckoutGroups, type PaymentQuote } from './payment-quote';
 import { consumeAccountCredit, creditChanged, priceAccountCredit, releaseAccountCredit, reserveAccountCredit, type CreditPrice } from './account-credit';
 import { submitCreditRefunds } from './credit-refunds';
+import { listChargeRefunds, reviewCreditRefund } from './credit-refund-review';
 import { readOrderCredit, reserveOrderRefund, transferOrderCredit, unlockReviewedCredit } from './project-credit';
-import type { TransferCreditDto, RefundCreditDto } from './dto/order-credit.dto';
+import type { TransferCreditDto, RefundCreditDto, ResolveCreditRefundDto } from './dto/order-credit.dto';
 import { ReviewRefundDto } from './dto/review-refund.dto';
 import Decimal from 'decimal.js';
 import { randomUUID } from 'node:crypto';
@@ -918,7 +919,7 @@ export class PaymentsService {
     );
     for (const operationId of new Set(requests.map(r => r.operationId))) {
       await this.tryReconcile(`credit refund operation ${operationId}`, () =>
-        submitCreditRefunds(this.prisma, this.stripe, operationId, id => this.synchronizeStripeCharge(id)),
+        submitCreditRefunds(this.prisma, this.stripe, operationId, id => this.synchronizeStripeCharge(id), this.notifications),
       );
     }
   }
@@ -2301,16 +2302,9 @@ export class PaymentsService {
     return charge;
   }
 
-  private async applyStripeRefunds(tx: Prisma.TransactionClient, charge: Stripe.Charge) {
-    const refunds: Stripe.Refund[] = [];
-    let after: string | undefined;
-    do {
-      const page = await this.stripe.refunds.list({ charge: charge.id, limit: 100, ...(after ? { starting_after: after } : {}) });
-      refunds.push(...page.data);
-      after = page.has_more ? page.data.at(-1)?.id : undefined;
-      if (page.has_more && !after) throw new Error('Incomplete Stripe refund page.');
-    } while (after);
-    const result = await reconcileChargeRefunds(tx, charge, refunds);
+  private async applyStripeRefunds(tx: Prisma.TransactionClient, charge: Stripe.Charge, verified?: Stripe.Refund[]) {
+    const refunds = verified ?? await listChargeRefunds(this.stripe, charge.id);
+    const result = await reconcileChargeRefunds(tx, charge, refunds, this.notifications);
     if (refunds.length && result.paymentIds.length && tx.creditLot) {
       const payment = await tx.payment.findUniqueOrThrow({ where: { id: result.paymentIds[0] }, select: { idEst: true } });
       await unlockReviewedCredit(tx, payment.idEst);
@@ -2373,6 +2367,18 @@ export class PaymentsService {
     return this.prisma.$transaction(tx => readOrderCredit(tx, actor, estimateId));
   }
 
+  async reviewCreditRefund(actor: AuthUser, estimateId: number, requestId: string, dto?: ResolveCreditRefundDto) {
+    const result = await this.prisma.$transaction(tx => reviewCreditRefund(
+      tx, this.stripe, actor, estimateId, requestId, this.config.get<string>('JWT_SECRET_KEY'),
+      async (charge, refunds) => {
+        await this.applyStripeRefunds(tx, charge, refunds);
+        await reconcileCompanyProfit(tx, estimateId);
+        await refreshScheduledInstallation(tx, estimateId);
+      }, dto,
+    ), { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 30000 });
+    return { ...result, summary: await this.readCredit(actor, estimateId) };
+  }
+
   private async verifyCreditSources(actor: AuthUser, estimateId: number, dto: TransferCreditDto) {
     if (actor.role?.name !== 'admin') throw new ForbiddenException();
     const { project } = await this.readCredit(actor, estimateId);
@@ -2407,7 +2413,7 @@ export class PaymentsService {
   async refundCredit(actor: AuthUser, estimateId: number, dto: RefundCreditDto) {
     if (dto.fundsReturned || dto.manualReference) await this.verifyCreditSources(actor, estimateId, dto);
     const operation = await this.prisma.$transaction(tx => reserveOrderRefund(tx, actor, estimateId, dto));
-    if (operation) await submitCreditRefunds(this.prisma, this.stripe, operation, id => this.synchronizeStripeCharge(id));
+    if (operation) await submitCreditRefunds(this.prisma, this.stripe, operation, id => this.synchronizeStripeCharge(id), this.notifications);
     return this.readCredit(actor, estimateId);
   }
 

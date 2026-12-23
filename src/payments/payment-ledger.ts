@@ -1,7 +1,7 @@
 import { ConflictException } from '@nestjs/common';
 import { CreditRefundRequest, PaymentStatus, Prisma } from '@prisma/client';
 import type Stripe from 'stripe';
-import { transitionCreditRefund } from './credit-refund-state';
+import { transitionCreditRefund, type ReviewNotices } from './credit-refund-state';
 import { cents, distributeCents } from './payment-accounting';
 import { stripePaymentMethod } from './stripe-payment-method';
 
@@ -158,9 +158,11 @@ export function matchesCreditRefund(
   const refundCharge = typeof refund.charge === 'string' ? refund.charge : refund.charge?.id;
   return !request.manualReference && refundCharge === chargeId &&
     refund.currency === currency && refund.amount > 0 && refund.amount === cents(request.amount) &&
+    (!refund.metadata?.creditRefundRequestId || refund.metadata.creditRefundRequestId === request.id) &&
+    (!refund.metadata?.creditRefundOperationId || refund.metadata.creditRefundOperationId === request.operationId) &&
     (request.stripeRefundId
       ? request.stripeRefundId === refund.id
-      : ['PENDING', 'REVIEW'].includes(request.status) &&
+      : ['PENDING', 'REVIEW', 'RELEASED'].includes(request.status) &&
         refund.metadata?.creditRefundRequestId === request.id &&
         refund.metadata?.creditRefundOperationId === request.operationId);
 }
@@ -177,13 +179,13 @@ export function creditRefundReview(request: CreditRefundRequest) {
   };
 }
 
-async function holdExternalRefund(tx: Prisma.TransactionClient, estimateId: number) {
+async function holdExternalRefund(tx: Prisma.TransactionClient, estimateId: number, notices?: ReviewNotices) {
   const outstanding = await tx.creditRefundRequest.findMany({
     where: { estimateId, stripeRefundId: null, status: { in: ['RESERVED', 'PENDING'] } },
   });
   for (const request of outstanding) {
     // A dispatch in progress may still settle. An unsent request is safe to release.
-    await transitionCreditRefund(tx, request, request.status === 'RESERVED' ? 'FAILED' : 'REVIEW');
+    await transitionCreditRefund(tx, request, request.status === 'RESERVED' ? 'FAILED' : 'REVIEW', undefined, notices);
   }
   await tx.creditLot.updateMany({
     where: { estimateId, frozen: false },
@@ -196,6 +198,7 @@ export async function reconcileChargeRefunds(
   tx: Prisma.TransactionClient,
   charge: Stripe.Charge,
   refunds: Stripe.Refund[],
+  notices?: ReviewNotices,
 ) {
   const receipts = await tx.paymentReceipt.findMany({
     where: { stripeChargeId: charge.id },
@@ -259,7 +262,7 @@ export async function reconcileChargeRefunds(
       if (candidates.length === 1) matches.set(candidates[0].id, request);
       else if (request.stripeRefundId && request.status === 'PENDING' &&
           refunds.some(refund => refund.id === request.stripeRefundId)) {
-        await transitionCreditRefund(tx, request, 'REVIEW');
+        await transitionCreditRefund(tx, request, 'REVIEW', undefined, notices);
       }
     }
   }
@@ -284,12 +287,40 @@ export async function reconcileChargeRefunds(
     const matched = matches.get(refund.id);
     const target = matched && receipts.findIndex(receipt => receipt.id === matched.receiptId);
     const live = activeRefund(status);
+    const late = matched?.status === 'RELEASED' || matched?.status === 'FAILED';
+    const automaticReview = late && prior?.reviewedAt && prior.reviewedById === matched.actorId &&
+      prior.reviewNote === creditRefundReview(matched).reviewNote;
     // Never retroactively turn an external review into an approved refund.
-    const verified = matched && (prior?.allocations.length
-      ? prior.reviewedAt && matched.stripeRefundId === refund.id &&
+    const exact = matched && (prior?.allocations.length
+      ? prior.reviewedAt && (!late || automaticReview) && matched.stripeRefundId === refund.id &&
         prior.allocations.length === 1 && prior.allocations[0].receiptId === matched.receiptId &&
         cents(prior.allocations[0].baseAmount) === refund.amount && cents(prior.allocations[0].creditAmount) === 0
       : refund.amount <= cents(receipts[target].baseAmount) - (live ? used[target].base : 0));
+    // A very late bank response can follow a manual release. Reclaim only
+    // unspent funds from that exact lot. Otherwise retain the external
+    // refund for balance review and freeze the credit, never overdraft it.
+    let verified = exact;
+    if (exact && late && live) {
+      externalPrincipal = true;
+      if (matched.lotId) {
+        const reclaimed = await tx.creditLot.updateMany({
+          where: { id: matched.lotId, estimateId: matched.estimateId, receiptId: matched.receiptId, available: { gte: matched.amount } },
+          data: { available: { decrement: matched.amount } },
+        });
+        if (!reclaimed.count) verified = false;
+      } else if (matched.status === 'RELEASED') {
+        // A direct surplus may already have been returned or transferred.
+        // Keep the exact principal allocation but require a balance review.
+        verified = false;
+      }
+    }
+    const reopen = exact && !verified && live && automaticReview && !activeRefund(prior.status);
+    if (reopen) {
+      await tx.eventLog.create({ data: {
+        action: 'CREDIT_REFUND_REOPENED', entityType: 'PaymentReceipt', entityId: matched.receiptId,
+        message: `${matched.id} prior automatic review ${prior.reviewedAt.toISOString()} by ${prior.reviewedById}`,
+      } });
+    }
     await tx.paymentRefund.upsert({
       where: { id: refund.id },
       create: {
@@ -306,6 +337,7 @@ export async function reconcileChargeRefunds(
       },
       update: {
         status,
+        ...(reopen ? { reviewedAt: null, reviewedById: null, reviewNote: null } : {}),
         failureReason: refund.failure_reason ?? null,
         reason: refund.reason ?? null,
       },
@@ -315,7 +347,7 @@ export async function reconcileChargeRefunds(
         cents(receipt.baseAmount) - (live ? used[index].base : 0),
         cents(receipt.surchargeAmount) - (live ? used[index].fee : 0),
       ]);
-      const parts = verified
+      const parts = exact
         ? capacities.map((_, part) => part === target * 2 ? refund.amount : 0)
         : distributeCents(refund.amount, capacities);
       for (let index = 0; index < receipts.length; index++) {
@@ -343,17 +375,14 @@ export async function reconcileChargeRefunds(
       // A previously rejected bank refund can become effective later.
       externalPrincipal ||= prior.allocations.some(row => cents(row.baseAmount) > 0 &&
         receipts.some(r => r.id === row.receiptId && ['INSTALLMENT', 'MATERIAL'].includes(r.payment.type)));
-      if (!prior.reviewedAt) newRefundIds.push(refund.id);
+      if (!prior.reviewedAt || reopen) newRefundIds.push(refund.id);
     }
     if (verified) {
       const next = status === 'succeeded' ? 'SUCCEEDED'
         : ['failed', 'canceled'].includes(status) ? 'FAILED' : 'PENDING';
-      // A bank correction after a definitive failure can overlap a new
-      // decision made on the previously released principal.
-      if (matched.status === 'FAILED' && live) externalPrincipal = true;
-      await transitionCreditRefund(tx, matched, next, refund.id);
+      await transitionCreditRefund(tx, matched, matched.status === 'RELEASED' && !live ? 'RELEASED' : next, refund.id);
     } else if (matched?.status === 'PENDING') {
-      await transitionCreditRefund(tx, matched, 'REVIEW');
+      await transitionCreditRefund(tx, matched, 'REVIEW', undefined, notices);
     }
   }
   if (
@@ -366,7 +395,7 @@ export async function reconcileChargeRefunds(
     throw new ConflictException('Refund allocations require reconciliation.');
   }
   if (externalPrincipal && tx.creditRefundRequest) {
-    await holdExternalRefund(tx, receipts[0].payment.idEst);
+    await holdExternalRefund(tx, receipts[0].payment.idEst, notices);
   }
   const paymentIds = [...new Set(receipts.map((receipt) => receipt.paymentId))];
   for (const id of paymentIds) await refreshPaymentAccounting(tx, id);

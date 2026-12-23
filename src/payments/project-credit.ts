@@ -59,7 +59,7 @@ export async function accountHistory(tx: Prisma.TransactionClient, accountId: nu
     for (const refund of lot.refunds) {
       if (active.includes(refund.status)) reserved += cents(refund.amount);
       const kind = refund.status === 'SUCCEEDED' ? 'REFUND' : refund.status === 'FAILED' ? 'REFUND_FAILED'
-        : refund.status === 'REVIEW' ? 'REVIEW' : 'REFUND_PENDING';
+        : refund.status === 'RELEASED' ? 'REFUND_RELEASED' : refund.status === 'REVIEW' ? 'REVIEW' : 'REFUND_PENDING';
       add(kind, refund, lot.estimate);
     }
   }
@@ -154,10 +154,12 @@ export function projectDecision(project: Project) {
   })).digest('hex');
   const results = requests.filter(r => r.operationId === requests[0]?.operationId)
     .map(r => ({ receiptId: r.receiptId, amount: r.amount.toFixed(2), status: r.status }));
-  return { accountId, restores, sources, version, review, canTransfer, excess, transferred: transferred + restored, pending, results };
+  const reviews = requests.filter(r => r.status === 'REVIEW' && !r.manualReference)
+    .map(r => ({ id: r.id, receiptId: r.receiptId, amount: r.amount.toFixed(2), createdAt: r.createdAt, fromCredit: !!r.lotId }));
+  return { accountId, restores, sources, version, review, canTransfer, excess, transferred: transferred + restored, pending, results, reviews };
 }
 
-async function loadProject(tx: Prisma.TransactionClient, estimateId: number) {
+export async function loadProject(tx: Prisma.TransactionClient, estimateId: number) {
   const estimate = await tx.estimate.findUnique({ where: { id: estimateId }, include: projectInclude });
   if (!estimate) throw new NotFoundException('Estimate not found.');
   return estimate;
