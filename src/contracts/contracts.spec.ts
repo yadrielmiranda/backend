@@ -1761,6 +1761,72 @@ describe('Agreement acceptance, access and history', () => {
     },
   );
 
+  async function prepareTrimRemoval(mode: 'detailed' | 'total') {
+    const estimate = f.state().estimate[0];
+    estimate.customerCharges = ['100.00', '200.00'].map((pricingValue, index) => ({
+      id: index + 1, origin: 'DEALER', source: 'CUSTOM', description: 'Trim',
+      pricingMode: 'FINAL', pricingValue, sortOrder: index + 1,
+    }));
+    const publicToken = mode === 'total' ? estimate.publicTotalToken : token;
+    const first = await ready(mode);
+    await service.sign(publicToken, first.id, input(first), {});
+    const signedPdf = await service.publicDocument(publicToken, first.id, 'signed');
+    estimate.customerCharges.shift();
+    const pending = await ready(mode);
+    return { publicToken, first, signedPdf, pending };
+  }
+
+  it.each(['detailed', 'total'] as const)(
+    'shows only the removed Trim charge in the %s Change Order and preserves the signed agreement',
+    async (mode) => {
+      const { publicToken, first, signedPdf, pending } = await prepareTrimRemoval(mode);
+      expect(pending).toMatchObject({ kind: 'CHANGE_ORDER', baseAgreementId: first.id });
+      const { changeOrder } = await service.publicInfo(publicToken, pending.id);
+      expect(changeOrder).toMatchObject({
+        changedCharges: ['Trim'],
+        previousTotal: '1370.00', newTotal: '1270.00', difference: '-100.00',
+      });
+      const snapshot = await service.publicSnapshot(publicToken, pending.id);
+      expect(pdf.changeOrder).toHaveBeenCalledWith(snapshot);
+      const html = changeOrderHtml(snapshot);
+      expect(html).toContain('$1,370.00');
+      expect(html).toContain('$1,270.00');
+      expect(html).toContain('-$100.00');
+      expect(html).not.toContain('$200.00');
+      if (mode === 'detailed') {
+        expect(changeOrder.items).toMatchObject([
+          { description: 'Trim', before: { amount: '100.00' }, after: null },
+        ]);
+        expect(html).toContain('<td>Trim</td><td>$100.00</td><td>Not included</td>');
+      } else {
+        expect(changeOrder.items).toEqual([]);
+        expect(html).toContain('<p>Trim</p>');
+        expect(html).not.toContain('<table>');
+      }
+      expect((await ready(mode)).id).toBe(pending.id);
+      expect(pdf.changeOrder).toHaveBeenCalledTimes(1);
+      expect(await service.publicDocument(publicToken, first.id, 'signed')).toEqual(signedPdf);
+    },
+  );
+
+  it('keeps the saved comparison and PDF of a previously issued pending Change Order', async () => {
+    const { pending } = await prepareTrimRemoval('detailed');
+    const [original, issued] = f.state().estimateAgreement;
+    const [removed, retained] = original.chargesSnapshot.lines;
+    // Older documents paired equal names by position, even after removing a line.
+    issued.snapshot.changeOrder.items = [
+      { description: 'Trim', before: removed, after: issued.chargesSnapshot.lines[0] },
+      { description: 'Trim', before: retained, after: null },
+    ];
+    const saved = structuredClone(issued);
+    const savedPdf = await service.publicDocument(token, pending.id, 'quote');
+    expect((await ready()).id).toBe(pending.id);
+    expect((await service.publicInfo(token, pending.id)).changeOrder).toEqual(saved.snapshot.changeOrder);
+    expect(issued).toEqual(saved);
+    expect(pdf.changeOrder).toHaveBeenCalledTimes(1);
+    expect(await service.publicDocument(token, pending.id, 'quote')).toEqual(savedPdf);
+  });
+
   it.each(['ignored', 'fixed'] as const)(
     'ignores %s external-dealer City Fee cost changes and keeps payments private',
     async (kind) => {

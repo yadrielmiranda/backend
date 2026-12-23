@@ -387,6 +387,46 @@ export function agreementMatches(
     : agreement.contentHash === current.legacyContentHash;
 }
 
+// Dentro de una misma descripción, cada importe coincide una sola vez.
+// Un cargo pendiente (null) es distinto de uno confirmado en cero.
+function unmatchedCharges(lines: AgreementCharge[], other: AgreementCharge[]) {
+  const remaining = new Map<string | null, number>();
+  for (const { amount } of other)
+    remaining.set(amount, (remaining.get(amount) ?? 0) + 1);
+  return lines.filter(({ amount }) => {
+    const count = remaining.get(amount);
+    if (!count) return true;
+    remaining.set(amount, count - 1);
+    return false;
+  });
+}
+
+function changeOrderItems(previous: AgreementCharge[], current: AgreementCharge[]) {
+  // La clave ordinal del contrato puede cambiar al insertar o quitar un cargo.
+  const groups = new Map<string, { before: AgreementCharge[]; after: AgreementCharge[] }>();
+  const add = (line: AgreementCharge, side: 'before' | 'after') => {
+    const group = groups.get(line.description) ?? { before: [], after: [] };
+    group[side].push(line);
+    groups.set(line.description, group);
+  };
+  previous.forEach(line => add(line, 'before'));
+  current.forEach(line => add(line, 'after'));
+
+  const items: ChangeOrderSummary['items'] = [];
+  for (const [description, group] of groups) {
+    const removed = unmatchedCharges(group.before, group.after);
+    const added = unmatchedCharges(group.after, group.before);
+    if (removed.length === 1 && added.length === 1) {
+      items.push({ description, before: removed[0], after: added[0] });
+    } else {
+      // Sin una correspondencia única, mostrar bajas y altas por separado.
+      for (const before of removed) items.push({ description, before, after: null });
+      for (const after of added) items.push({ description, before: null, after });
+    }
+  }
+  return items;
+}
+
 export function buildChangeOrder(
   base: { id: string; revision: number },
   previous: AgreementCharges,
@@ -394,17 +434,7 @@ export function buildChangeOrder(
   number: number,
   mode: AgreementPricingMode,
 ): ChangeOrderSummary {
-  const before = new Map(previous.lines.map((line) => [line.key, line]));
-  const after = new Map(current.lines.map((line) => [line.key, line]));
-  const items = [...new Set([...before.keys(), ...after.keys()])]
-    .filter(
-      (key) => canonicalJson(before.get(key)) !== canonicalJson(after.get(key)),
-    )
-    .map((key) => ({
-      description: (after.get(key) ?? before.get(key))!.description,
-      before: before.get(key) ?? null,
-      after: after.get(key) ?? null,
-    }));
+  const items = changeOrderItems(previous.lines, current.lines);
   return {
     number,
     baseAgreementId: base.id,
