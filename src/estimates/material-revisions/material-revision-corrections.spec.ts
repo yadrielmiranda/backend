@@ -2,10 +2,13 @@ import 'reflect-metadata';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { Prisma } from '@prisma/client';
+import Decimal from 'decimal.js';
 import { MaterialRevisionsService } from './material-revisions.service';
 import { MaterialRevisionCustomerDto, MaterialRevisionDecisionDto, RemoveMaterialRevisionPieceDto, SubmitMaterialRevisionDto } from './material-revision.dto';
 import { materialRevisionBaseHash, revisionCustomer, revisionJson } from './material-revision-snapshot';
 import { EstimatePieceCalculatorService } from '@/estimates/calculation/estimate-piece-calculator.service';
+import { InstallationWorkflowService } from '@/installation/installation-workflow.service';
+import { applyPromotion } from '@/promotions/promotion-pricing';
 import { refreshScheduledInstallation, synchronizeScheduleChanges } from '@/payment-plans/payment-schedule';
 import type { AuthUser } from '@/auth/types/auth-user.type';
 
@@ -311,6 +314,57 @@ describe('Material revision acceptance is bound to the reviewed proposal', () =>
 });
 
 describe('Protected pre-order corrections use the existing revision', () => {
+  // $100 agreed + $180 replacement - the old model at today's price with its locked 20% off.
+  it.each([[125, 180], [150, 160], [100, 200]])('removes only the ineligible promotion when editing a replacement (current catalog $%i)', async (catalog, price) => {
+    const f = fixture();
+    const promotion = { id: 8, version: 1, systemId: 1, percent: '20', endsAt: '2020-01-01T00:00:00Z' };
+    for (const piece of f.estimate.pieces) Object.assign(piece, {
+      regularPrice: '125', regularCustomerPrice: '156.25', promotionSnapshot: promotion,
+    });
+    // Exercise the same price snapshot and persistence as the real revision, with a synthetic catalog.
+    const workflow: InstallationWorkflowService = Object.create(InstallationWorkflowService.prototype);
+    f.installation.materialRevisionPieceInput = workflow.materialRevisionPieceInput.bind(workflow);
+    f.installation.materialRevisionPricing = workflow.materialRevisionPricing.bind(workflow);
+    f.installation.persistMaterialRevisionPiece = workflow.persistMaterialRevisionPiece.bind(workflow);
+    for (const model of ['product', 'brand', 'system', 'config']) f.db[model] = { findUnique: async () => null };
+    f.db.piece.findUniqueOrThrow = async ({ where }) => {
+      const row = f.estimate.pieces.find(p => p.id === where.id);
+      if (row.promotionSnapshot === Prisma.DbNull) row.promotionSnapshot = null;
+      return row;
+    };
+    f.calculator.calculatePieceMetrics.mockImplementation((input, markup, _db, cache) => {
+      const price = new Decimal(input.idConf === 1 ? catalog : 180);
+      const customerPrice = price.mul(1.25);
+      return applyPromotion({ ...input, markup, price, customerPrice, dealerMarkupDecimal: new Decimal('.25'),
+        rate: price.div(2), dpPosPsf: new Decimal(0), dpNegPsf: new Decimal(0) }, cache.promotions);
+    });
+
+    const before = revisionJson(f.estimate);
+    await f.begin();
+    const piece = { ...workflow.materialRevisionPieceInput(before.pieces[0]), idConf: 2 };
+    const first = await f.service.savePiece(35, 1, { originalPieceId: 1, piece }, admin);
+    expect(f.rows[0].items[0].pricing.promotionSnapshot).toEqual(promotion);
+    const edit = { itemKey: first.current!.items[0].key, piece: { ...piece, idSyst: 2 } };
+    const customerPrice = price * 1.25;
+    expect(await f.service.previewPiece(35, 1, edit, admin)).toMatchObject({
+      price, regularPrice: price, customerPrice, regularCustomerPrice: customerPrice, promotionSnapshot: null,
+    });
+    await f.service.savePiece(35, 1, edit, admin);
+    expect(f.rows[0].items).toHaveLength(1);
+    const totals = { priceT: String(2 * price + 100), customerPriceT: String(2 * customerPrice + 125),
+      discountAmount: '25', customerDiscountAmount: '31.25', promotionContext: [promotion] };
+    expect(f.rows[0].proposal.totals).toMatchObject(totals);
+    expect(revisionJson(f.estimate)).toEqual(before);
+    f.calculator.calculatePieceMetrics.mockClear();
+    await f.approve();
+    expect(f.calculator.calculatePieceMetrics).not.toHaveBeenCalled();
+    expect(f.estimate).toMatchObject(totals);
+    expect(revisionJson(f.estimate.pieces[0])).toMatchObject({ idSyst: 2, regularPrice: String(price),
+      regularCustomerPrice: String(customerPrice), promotionSnapshot: null });
+    expect(f.estimate.pieces[1]).toEqual(before.pieces[1]);
+    expect(f.estimate.payments).toEqual(before.payments);
+  });
+
   it('applies an approved admin correction without reopening or losing the partially paid installment', async () => {
     const f = fixture();
     f.estimate.status.name = 'Active';
@@ -350,11 +404,15 @@ describe('Protected pre-order corrections use the existing revision', () => {
     expect(f.installation.persistMaterialRevisionPiece).not.toHaveBeenCalled();
   });
 
-  it('allows a mark-only correction without rejecting it as unchanged', async () => {
-    const f = fixture(); await f.begin();
+  it('allows a mark-only correction without repricing an agreed promotion', async () => {
+    const f = fixture();
+    Object.assign(f.estimate.pieces[0], { regularPrice: '125', regularCustomerPrice: '156.25' });
+    await f.begin();
     const result = await f.service.savePiece(35, 1, { originalPieceId: 1, piece: { ...f.estimate.pieces[0], mark: 'Bedroom' } }, admin);
     expect(result.current!.items[0].changeDescription).toContain('Mark: W1 → Bedroom');
     expect(f.estimate.pieces[0].mark).toBe('W1');
+    expect(f.rows[0].proposal.totals).toMatchObject({ discountAmount: '50', customerDiscountAmount: '62.5' });
+    expect(f.calculator.calculatePieceMetrics).not.toHaveBeenCalled();
   });
 
   it('proposes/removes/restores an original piece while preserving its complete audit snapshot and payments', async () => {

@@ -92,31 +92,40 @@ export function materialRevisionBaseHash(estimate: any): string {
 // Un cambio sin diferencia de tarifa conserva exactamente el precio histórico,
 // aunque el catálogo se haya actualizado desde que se acordó la pieza.
 export function preserveAgreedPiecePrices(original: any, before: CalculatedPieceCombined, after: CalculatedPieceCombined): CalculatedPieceCombined {
-  const delta = (key: 'rate' | 'price' | 'customerPrice' | 'regularPrice' | 'regularCustomerPrice') => {
-    const fallback = key === 'regularPrice' ? 'price' : key === 'regularCustomerPrice' ? 'customerPrice' : key;
-    const saved = original[key] == null || (key.startsWith('regular') && Number(original[key]) === 0)
-      ? original[fallback] : original[key];
-    const value = new Decimal(String(saved)).add(after[key] ?? after[fallback]).sub(before[key] ?? before[fallback]).toDecimalPlaces(2);
+  const delta = (saved: Decimal.Value, previous: Decimal.Value, next: Decimal.Value) =>
+    new Decimal(String(saved)).add(next).sub(previous).toDecimalPlaces(2);
+  const agreed = (key: 'rate' | 'price' | 'customerPrice') => {
+    const value = delta(original[key], before[key], after[key]);
     if (value.lt(0)) throw new BadRequestException('The revision would produce a negative unit price. Review the original pricing.');
     return value;
   };
-  const rate = delta('rate'), price = delta('price'), customerPrice = delta('customerPrice');
+  // Sin oferta, la diferencia entre el catálogo y el precio acordado no es un descuento.
+  // Si la oferta sigue aplicando, conservamos la referencia histórica de cada nivel.
+  const regular = (final: Decimal, savedRegular: Decimal.Value | null | undefined, savedPrice: Decimal.Value,
+    previous: Decimal.Value, next: Decimal.Value) => {
+    if (!after.promotionSnapshot) return final;
+    const saved = savedRegular == null || Number(savedRegular) === 0 ? savedPrice : savedRegular;
+    return Decimal.max(final, delta(saved, previous, next));
+  };
+  const rate = agreed('rate'), price = agreed('price'), customerPrice = agreed('customerPrice');
   let networkPricing = after.networkPricing;
   if (original.networkPricing && before.networkPricing && after.networkPricing) {
-    const saved = original.networkPricing;
-    networkPricing = { ...after.networkPricing };
-    for (const field of ['prices', 'regularPrices'] as const) {
-      networkPricing[field] = after.networkPricing[field].map((value, index) => {
-        const adjusted = new Decimal(saved[field][index]).add(value).sub(before.networkPricing![field][index]).toDecimalPlaces(2);
-        if (adjusted.lt(0)) throw new BadRequestException('The revision would produce a negative network price.');
-        return adjusted.toFixed(2);
-      });
-    }
+    const saved = original.networkPricing, previous = before.networkPricing, next = after.networkPricing;
+    const prices = next.prices.map((value, i) => {
+      const adjusted = delta(saved.prices[i], previous.prices[i], value);
+      if (adjusted.lt(0)) throw new BadRequestException('The revision would produce a negative network price.');
+      return adjusted.toFixed(2);
+    });
+    const regularPrices = prices.map((value, i) => regular(new Decimal(value), saved.regularPrices?.[i], saved.prices[i],
+      previous.regularPrices[i], next.regularPrices[i]).toFixed(2));
+    networkPricing = { ...next, prices, regularPrices };
   }
 
   return {
     ...after, networkPricing, rate, price, customerPrice,
-    regularPrice: delta('regularPrice'), regularCustomerPrice: delta('regularCustomerPrice'),
+    regularPrice: regular(price, original.regularPrice, original.price, before.regularPrice ?? before.price, after.regularPrice ?? after.price),
+    regularCustomerPrice: regular(customerPrice, original.regularCustomerPrice, original.customerPrice,
+      before.regularCustomerPrice ?? before.customerPrice, after.regularCustomerPrice ?? after.customerPrice),
     subtotal: price.mul(after.qty).toDecimalPlaces(2),
     customerSubtotal: customerPrice.mul(after.qty).toDecimalPlaces(2),
     netProfit: price.sub(rate).toDecimalPlaces(2),
