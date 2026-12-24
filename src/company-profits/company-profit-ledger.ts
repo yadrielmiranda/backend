@@ -5,6 +5,8 @@ import { networkSnapshot } from '@/dealer-network/dealer-network';
 import { buildMaterialEarningsReport, directMaterialProfits, referralReportOrderInclude } from '@/referrals/referral-report';
 import { referralMaterialSettlement, referralRewardEstimateInclude } from '@/referrals/referral-rewards';
 import { cents } from '@/payments/payment-accounting';
+import { buildInstallationProcessingShare } from '@/payments/installation-processing-cost';
+import { calculateEstimateDiscount } from '@/estimates/discounts/estimate-discount';
 import { retainedDepositCharges } from '@/payments/processing-costs';
 import { internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
 import { inspectLoadedProfitReceiptGroup, inspectProfitReceiptGroup } from './company-profit-receipt-identity';
@@ -17,7 +19,7 @@ const estimateInclude = {
 } satisfies Prisma.EstimateInclude;
 type Estimate = Prisma.EstimateGetPayload<{ include: typeof estimateInclude }>;
 const receiptInclude = {
-  payment: { select: { idEst: true } },
+  payment: { select: { idEst: true, type: true } },
   allocations: { include: { refund: { select: { status: true } } } },
 } satisfies Prisma.PaymentReceiptInclude;
 type Receipt = Prisma.PaymentReceiptGetPayload<{ include: typeof receiptInclude }>;
@@ -234,6 +236,12 @@ function captureFacts(receipts: Receipt[], cost: StripeProcessingCost | undefine
     // Keep refund and verification history, without treating a retained remeasurement
     // deposit as earnings from either the materials or the canceled installation.
     if (deposit === 'DEPOSIT') return facts;
+    if (receipts.every(row => row.payment.type === 'INSTALLATION_DEPOSIT' &&
+      asRecord(row.processingCostSnapshot).allocationPolicy === 'MATERIAL_FIRST')) {
+      facts.evidence.installationDeposit = true;
+      const share = asRecord(asRecord(receipts[0].processingCostSnapshot).installationShare);
+      facts.evidence.depositQuoteVersion = asRecord(share.basis).quoteVersion ?? 0;
+    }
     const refundedMaterial = saved.refunds.reduce((total: number, row: any) => total + cents(row.components.material), 0);
     // The revised sale already sets the profit pool. Align collected principal
     // before allocating it, keeping the actual processing fee on the charge.
@@ -274,8 +282,36 @@ function splitMaterial(material: number, terms: OrderShares) {
 }
 
 type Progress = { principal: number; fee: number; unknownFee: boolean; company: number };
+// A revised quote may have removed a margin that existed at deposit time.
+// Use the same limits as the subsequent checkout, keeping the receipt intact.
+function depositFitsQuote(estimate: Estimate, facts: CaptureFacts) {
+  const quote = estimate.installationJob?.quotes[0];
+  if (!quote || quote.version === facts.evidence.depositQuoteVersion) return true;
+  try {
+    const additions = internalCustomerChargeAdditionsForEstimate(estimate);
+    const limits = buildInstallationProcessingShare({
+      quote, discountedTotal: calculateEstimateDiscount(estimate)?.installation.total,
+      dealerAdditions: new Decimal(additions.installation).add(additions.custom),
+    });
+    return !!limits && !limits.allocationPending &&
+      cents(asRecord(facts.evidence.installationProvider).collected) <= cents(limits.provider) &&
+      cents(asRecord(facts.evidence.installationCompany).collected) <= cents(limits.company) &&
+      cents(asRecord(facts.evidence.installationDealer).collected) <= cents(limits.dealer);
+  } catch { return false; }
+}
+
 function amountsForCapture(estimate: Estimate, terms: OrderShares, facts: CaptureFacts, progress: Progress, eligiblePrincipal: number | null) {
   const balances = empty();
+  // A preliminary installation quote is not an approved sale. The deposit
+  // remains visible in collections while the order is awaiting approval.
+  if (facts.evidence.installationDeposit && !estimate.order) {
+    facts.reasons.push('ORDER_PENDING');
+    return balances;
+  }
+  if (facts.evidence.installationDeposit && !depositFitsQuote(estimate, facts)) {
+    facts.reasons.push('INSTALLATION_REVIEW');
+    return balances;
+  }
   balances.installation = facts.installation;
   balances.impactPlus = facts.installation;
   // Dealer installation additions belong only to the internal selling account in the frozen chain.

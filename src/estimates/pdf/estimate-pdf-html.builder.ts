@@ -1178,7 +1178,9 @@ export class EstimatePdfHtmlBuilder {
           ${schedule.provisional ? `<p class="notice warning">${escapeHtml(paymentScheduleNotice(locale, schedule.provisionalMessage ?? 'Amounts are preliminary until the included charges are finalized.'))}</p>` : ''}
           ${schedule.rows.map((row: any) => `<div style="padding:7px 0;border-bottom:1px solid #e2e8f0">${summaryRow(paymentRowTitle(locale, row), formatMoney(row.amount))}<small>${escapeHtml(paymentRowDescription(locale, row))}</small></div>`).join('')}
           ${includesDelivery && schedule.total != null ? summaryRow(t('Payment Plan Total'), formatMoney(numberValue(schedule.total)), { strong: true }) : ''}
-          ${schedule.installationCanceled ? '' : `<p style="font-size:10px;margin-top:10px">${t('The installation deposit and any permit fee paid in advance are credited toward the first order installment. Remaining credit carries forward and is counted once. Delivery and separate extra charges are excluded.')}</p>`}
+          ${schedule.installationCanceled ? '' : `<p style="font-size:10px;margin-top:10px">${schedule.depositAppliesToInstallation
+            ? t('The installation deposit is credited toward the first installation installment. Any remaining deposit credit applies only to later installation installments. Any permit fee paid in advance is credited toward the first order installment. Each credit is counted once. Delivery and separate extra charges are excluded.')
+            : t('The installation deposit and any permit fee paid in advance are credited toward the first order installment. Remaining credit carries forward and is counted once. Delivery and separate extra charges are excluded.')}</p>`}
         </div></section>` : '';
     const projectSummaryHtml = projectTotalOnly
       ? `<div class="summary-start"><h2 class="section-heading">${t('Project Summary')}</h2></div>${projectScopeHtml}${projectTotalHtml}${scheduleHtml}<p class="illustration-footer">${t('Product illustrations are visual references and are not to scale; written specifications govern.')}</p>`

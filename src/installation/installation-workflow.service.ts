@@ -26,6 +26,8 @@ import { decimalAmount, paidPrincipal, paymentIsCovered, withReviewedBalance } f
 
 import { aggregateInstallationProcessingCosts } from '@/payments/installation-processing-cost';
 import { assertScheduleMilestone, discardUnpaidInstallmentCalculation, getPaymentSchedule, legacyMilestonePaymentStatus, refreshScheduledInstallation } from '@/payment-plans/payment-schedule';
+import { hasSeparateInstallation, planSnapshot } from '@/payment-plans/payment-plan';
+import { INSTALLATION_DEPOSIT_TERMS, SCHEDULE_DEPOSIT_TERMS } from './installation-deposit-terms';
 import { refreshMaterialProcessingCost } from '@/payments/processing-costs';
 import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger';
 import { withAgreementTransaction, type AgreementInstallmentNotices } from '@/contracts/agreement-content';
@@ -127,11 +129,7 @@ import {
   additionalServicePricingDimensions,
 } from './installation-additional-service';
 
-export const SCHEDULE_DEPOSIT_TERMS =
-  'Once paid, this installation deposit is non-refundable. It is credited toward the first order installment. Any remaining credit is applied to subsequent installments. If the installation is canceled, the deposit is not refunded.';
-
-export const INSTALLATION_DEPOSIT_TERMS =
-  'Once paid, this installation deposit is non-refundable. If the installation proceeds, the full deposit is credited toward the installation balance. If the installation is canceled, the deposit is not refunded.';
+export { INSTALLATION_DEPOSIT_TERMS, SCHEDULE_DEPOSIT_TERMS };
 
 // Large estimates still keep one measurement and calculation per physical unit.
 // Bound their writes without changing the transaction defaults of other features.
@@ -657,6 +655,8 @@ export class InstallationWorkflowService {
     const credits = !paymentSchedule && !isInstallationCanceled(job) ? installationPaymentCredits(job.payments) : null;
     return {
       ...job,
+      ...(paymentSchedule?.depositAppliesToInstallation && !job.depositTermsAcceptedAt &&
+        job.status === 'DEPOSIT_PAYMENT_PENDING' && { depositTermsSnapshot: INSTALLATION_DEPOSIT_TERMS }),
       ...(isPrivileged(user) && appointmentStages.INSTALLATION.includes(job.status) &&
         !isInstallationCanceled(job) && !isInstallationCompleted(job) && job.estimate.status?.name !== CANCELED_ESTIMATE
         ? { installationPaymentReadiness: installationPaymentReadiness(job, paymentSchedule) } : {}),
@@ -2453,7 +2453,8 @@ export class InstallationWorkflowService {
         requestedById: user.id,
         status: InstallationJobStatus.DEPOSIT_PAYMENT_PENDING,
         depositAmountSnapshot: new Prisma.Decimal(depositAmount.toFixed(2)),
-        depositTermsSnapshot: estimate.paymentPlanSnapshot ? SCHEDULE_DEPOSIT_TERMS : INSTALLATION_DEPOSIT_TERMS,
+        depositTermsSnapshot: estimate.paymentPlanSnapshot && !hasSeparateInstallation(planSnapshot(estimate.paymentPlanSnapshot))
+          ? SCHEDULE_DEPOSIT_TERMS : INSTALLATION_DEPOSIT_TERMS,
         measurements: {
           createMany: {
             data: estimate.pieces.flatMap((piece) =>

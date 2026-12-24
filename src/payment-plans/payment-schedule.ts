@@ -2,6 +2,8 @@ import { billingEstimate } from '@/dealer-network/dealer-network';
 import { changeOrderInstallments } from './change-order-installments';
 import { CANCELED_ESTIMATE, assertEstimateNotCanceled, hasEstimatePaymentHistory } from '@/estimates/estimate-lifecycle-policy';
 import { type AccountedPayment, hasRefundHistory, isZeroConfirmation, paymentIsCovered } from '@/payments/payment-accounting';
+import { priorityPolicy } from '@/payments/priority-allocation';
+import { SCHEDULE_DEPOSIT_TERMS } from '@/installation/installation-deposit-terms';
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import { GlobalParameterKey, type PaymentType, Prisma } from '@prisma/client';
 import { calculateEstimateDiscount } from '@/estimates/discounts/estimate-discount';
@@ -12,6 +14,8 @@ import {
   defaultPlan,
   effectivePlanDefinition,
   hasRetainedInstallationDeposit,
+  hasSeparateInstallation,
+  installmentComponentAmounts,
   materialOnlyUpfrontStatus,
   Milestone,
   money,
@@ -188,6 +192,12 @@ function blocksMaterialRelease(row: ReturnType<typeof allocateSchedule>['rows'][
     (row.status === 'REVIEW' || Number(row.balance) !== 0);
 }
 
+// A checkout opened before the new rule can already have accepted terms,
+// even when its card session later expired without a successful payment.
+export function honorsFirstOrderDeposit(job: { depositTermsAcceptedAt?: Date | null; depositTermsSnapshot?: string | null } | null | undefined) {
+  return Boolean(job?.depositTermsAcceptedAt && job.depositTermsSnapshot === SCHEDULE_DEPOSIT_TERMS);
+}
+
 export function buildPaymentSchedule(estimate: any) {
   const stored = paymentPlanForEstimate(estimate);
   if (!stored) return null;
@@ -255,12 +265,15 @@ export function buildPaymentSchedule(estimate: any) {
     )
       available.push('COMPLETE');
   }
+  const depositAppliesToInstallation = hasSeparateInstallation(snapshot) && !honorsFirstOrderDeposit(job) &&
+    Boolean(priorityPolicy(snapshot, job?.id, estimate.payments ?? [], estimate.order));
   const allocation = allocateSchedule(
     rows,
     paymentsForSchedule(snapshot, estimate.payments ?? []),
     available,
     Boolean(estimate.order),
     snapshot.installationCanceled,
+    depositAppliesToInstallation ? installmentComponentAmounts(snapshot, amounts, 'installation') : undefined,
   );
   // Una devolución pendiente sigue bloqueando el pago completo, aun fuera del plan.
   if (snapshot.installationCanceled && estimate.payments?.some((p: any) => p.refundReviewPending))
@@ -314,6 +327,7 @@ export function buildPaymentSchedule(estimate: any) {
   const estimateCanceled = estimate.status?.name === CANCELED_ESTIMATE;
   return {
     ...allocation,
+    ...(depositAppliesToInstallation && { depositAppliesToInstallation: true }),
     ...(snapshot.installationCanceled && { installationCanceled: true }),
     ...((materialRevisionPending || estimateCanceled) ? { next: null } : {}),
     estimateCanceled,

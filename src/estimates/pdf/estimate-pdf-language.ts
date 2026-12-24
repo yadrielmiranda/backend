@@ -162,6 +162,7 @@ const spanishLabels = {
   'Payment Schedule': 'Plan de pagos',
   'Payment Plan Total': 'Total del plan de pagos',
   'The installation deposit and any permit fee paid in advance are credited toward the first order installment. Remaining credit carries forward and is counted once. Delivery and separate extra charges are excluded.': 'El depósito de instalación y cualquier cargo por permiso pagado por adelantado se acreditan a la primera cuota de la orden. El crédito restante se aplica una sola vez a las cuotas siguientes. La entrega y los cargos adicionales se cobran por separado.',
+  'The installation deposit is credited toward the first installation installment. Any remaining deposit credit applies only to later installation installments. Any permit fee paid in advance is credited toward the first order installment. Each credit is counted once. Delivery and separate extra charges are excluded.': 'El depósito de instalación se abona a la primera cuota de instalación. El crédito restante del depósito se aplica solo a las siguientes cuotas de instalación. Cualquier cargo por permiso pagado por adelantado se abona a la primera cuota de la orden. Cada crédito se cuenta una sola vez. La entrega y los cargos adicionales se cobran por separado.',
   'Project Summary': 'Resumen del proyecto',
   'Product illustrations are visual references and are not to scale; written specifications govern.': 'Las ilustraciones son referencias visuales y no están a escala. Prevalecen las especificaciones escritas.',
   'Internal': 'Interno',

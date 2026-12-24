@@ -416,6 +416,28 @@ describe('Account credit in private checkout', () => {
     expect(f.sessions.create).not.toHaveBeenCalled();
   });
 
+  it('applies account credit before splitting a mixed project charge, without adding cash or card fees for credit', async () => {
+    const f = installationFixture('70');
+    f.estimate.paymentPlanSnapshot.definition = { ...defaultPlan, withInstallation: [
+      { milestone: 'ORDER', basis: 'PROJECT', percent: 50 },
+      { milestone: 'INSTALL', basis: 'PROJECT', percent: 50 },
+    ] };
+    await f.pay({ estimateId: 1, type: PaymentType.INSTALLMENT, applyAccountCredit: true,
+      payFullBalance: true, expectedBalance: 150 });
+    expect(f.sessions.create.mock.calls[0][0].line_items).toMatchObject([
+      { price_data: { unit_amount: 515 } }, { price_data: { unit_amount: 7725 } },
+    ]);
+    // An older advance attempt may have created the second payment first.
+    f.payments.reverse();
+    await f.webhook();
+    await f.webhook();
+    expect(f.uses).toMatchObject([{ status: 'APPLIED' }]);
+    expect(f.ledger.receipts.map(row => row.processingCostSnapshot.principalComponents).reverse()).toMatchObject([
+      { material: '5.00', installation: '0.00' }, { material: '25.00', installation: '50.00' },
+    ]);
+    expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '150.00', balance: '0.00' });
+  });
+
   it('preserves full-balance installment allocations when the first installment is fully covered by credit', async () => {
     const f = fixture('70');
     f.estimate.paymentPlanSnapshot.definition = { ...defaultPlan, withoutInstallation: [

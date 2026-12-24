@@ -7,7 +7,10 @@ import { assertEstimateNotCanceled } from '@/estimates/estimate-lifecycle-policy
 import { assertNewPaymentAllowed, hasPendingCheckout } from '@/estimates/estimate-payment-expiry';
 import { decimalAmount, hasRefundHistory, paidPrincipal, remainingRefundBalance, type AccountedPayment } from '@/payments/payment-accounting';
 import { advanceProcessingComponents, buildInstallationProcessingShare, withInstallationProcessingShare, installmentProcessingComponents, refundedProcessingComponents, singleProcessingComponent, type ProcessingComponents } from '@/payments/processing-cost-snapshot';
-import { installmentContext, scheduleAmounts, type InstallmentPreviewReads } from '@/payment-plans/payment-schedule';
+import { honorsFirstOrderDeposit, installmentContext, scheduleAmounts, type InstallmentPreviewReads } from '@/payment-plans/payment-schedule';
+import { hasSeparateInstallation, planSnapshot } from '@/payment-plans/payment-plan';
+import { INSTALLATION_DEPOSIT_TERMS } from './installation-deposit-terms';
+import { allocateProjectPrincipal, installmentBasis, priorityPolicy } from '@/payments/priority-allocation';
 import { assertCompleteEstimateCustomer } from '@/estimates/estimate-customer-details';
 import { calculateEstimateDiscount, discountedInstallationTotal, discountAllocations, estimateDiscountConfig } from '@/estimates/discounts/estimate-discount';
 import { internalCustomerChargeAdditionsForEstimate } from '@/estimates/estimate-customer-charges.summary';
@@ -147,6 +150,12 @@ export async function getCheckoutPaymentContext(
   }
   let baseAmount: Decimal;
   let processingComponents: ProcessingComponents | undefined;
+  const plan = planSnapshot(estimate.paymentPlanSnapshot);
+  const separate = hasSeparateInstallation(plan);
+  const priority = (type === PaymentType.INSTALLATION_DEPOSIT || type === PaymentType.INSTALLMENT) &&
+    !(separate && honorsFirstOrderDeposit(job))
+    ? priorityPolicy(plan, job?.id, estimate.payments, estimate.order) : null;
+  const useInstallationTerms = type === PaymentType.INSTALLATION_DEPOSIT && priority && separate && !job?.depositTermsAcceptedAt;
   let description: string;
   let requiresCityFeeAcceptance = false;
   let cityFeeAmount: string | undefined;
@@ -205,7 +214,8 @@ export async function getCheckoutPaymentContext(
     if (!options.preview && !job.depositTermsAcceptedAt) {
       await tx.installationJob.update({
         where: { id: job.id },
-        data: { depositTermsAcceptedAt: new Date() },
+        data: { depositTermsAcceptedAt: new Date(),
+          ...(useInstallationTerms && { depositTermsSnapshot: INSTALLATION_DEPOSIT_TERMS }) },
       });
     }
     baseAmount = installationDepositPrincipal(job.depositAmountSnapshot, manualDiscount);
@@ -238,11 +248,22 @@ export async function getCheckoutPaymentContext(
     requiresCityFeeAcceptance = installment.row.kind === 'CITY_FEE';
     if (requiresCityFeeAcceptance) cityFeeAmount = installment.row.amount;
     baseAmount = new Decimal(installment.row.balance);
-    processingComponents = installmentProcessingComponents({
-      snapshot: installment.snapshot, amounts: scheduleAmounts(estimate),
-      customMaterialAmount: job ? '0.00' : additions.custom,
-      withInstallation: Boolean(job), row: installment.row,
-    });
+    if (priority && requiresCityFeeAcceptance) {
+      processingComponents = { ...singleProcessingComponent('city', baseAmount), ...priority };
+    } else if (priority) {
+      try {
+        const priorityBasis = installmentBasis(installment.snapshot, scheduleAmounts(estimate), estimate.payments, installment.row.sequence);
+        processingComponents = { ...allocateProjectPrincipal(baseAmount.toFixed(2), priorityBasis.pool), ...priority, priorityBasis };
+      } catch {
+        processingComponents = { ...singleProcessingComponent('other', baseAmount), ...priority, allocationPending: true };
+      }
+    } else {
+      processingComponents = installmentProcessingComponents({
+        snapshot: installment.snapshot, amounts: scheduleAmounts(estimate),
+        customMaterialAmount: job ? '0.00' : additions.custom,
+        withInstallation: Boolean(job), row: installment.row,
+      });
+    }
     paymentSequence = installment.row.sequence;
     description = `${installment.row.title} — Estimate #${estimate.number}`;
   } else if (type === PaymentType.MATERIAL) {
@@ -424,7 +445,9 @@ export async function getCheckoutPaymentContext(
     .mul(surchargeFraction)
     .toDecimalPlaces(2, Decimal.ROUND_HALF_UP);
 
-  if (!processingComponents && type === PaymentType.INSTALLATION_DEPOSIT && estimate.paymentPlanSnapshot) {
+  if (!processingComponents && type === PaymentType.INSTALLATION_DEPOSIT && priority) {
+    processingComponents = { ...singleProcessingComponent('installation', baseAmount), ...priority };
+  } else if (!processingComponents && type === PaymentType.INSTALLATION_DEPOSIT && estimate.paymentPlanSnapshot) {
     processingComponents = advanceProcessingComponents({
       snapshot: estimate.paymentPlanSnapshot, amounts: scheduleAmounts(estimate),
       withInstallation: Boolean(job), amount: baseAmount,
@@ -437,13 +460,13 @@ export async function getCheckoutPaymentContext(
   );
 
   const installationShare = buildInstallationProcessingShare({
-    quote: job?.quotes[0],
-    discountedTotal: manualDiscount?.installation.total,
+    quote: job?.quotes[0], discountedTotal: manualDiscount?.installation.total,
     dealerAdditions: new Decimal(additions.installation).add(additions.custom),
   });
+  if (processingComponents.priorityBasis) processingComponents.priorityBasis.share = installationShare;
   // No atribuir el saldo de una revisión con capturas previas usando solamente
   // las proporciones de la versión nueva. Los reemplazos conservan su snapshot.
-  const revisedAfterCapture = (job?.quotes[0]?.version ?? 1) > 1 && estimate.payments.some(payment => {
+  const revisedAfterCapture = !priority && (job?.quotes[0]?.version ?? 1) > 1 && estimate.payments.some(payment => {
     if (paidPrincipal(payment).lte(0)) return false;
     const saved = payment.processingCostSnapshot as { version?: number; allocationPending?: boolean; components?: { installation?: string } } | null;
     if (saved?.version === 1 && !saved.allocationPending && saved.components?.installation != null) {
@@ -461,7 +484,7 @@ export async function getCheckoutPaymentContext(
 
   return {
     estimate,
-    job,
+    job: useInstallationTerms && job ? { ...job, depositTermsSnapshot: INSTALLATION_DEPOSIT_TERMS } : job,
     extraCharge,
     delivery,
     type,

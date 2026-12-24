@@ -6,7 +6,7 @@ import Stripe from 'stripe';
 import { PaymentsService } from '@/payments/payments.service';
 import { readInstallmentNoticeEligibility } from '@/payments/installment-notice-eligibility';
 import { reconcileRevisedOrder } from '@/payments/estimate-order';
-import { InstallationWorkflowService, SCHEDULE_DEPOSIT_TERMS } from '@/installation/installation-workflow.service';
+import { InstallationWorkflowService, INSTALLATION_DEPOSIT_TERMS, SCHEDULE_DEPOSIT_TERMS } from '@/installation/installation-workflow.service';
 import {
   assertScheduleMilestone,
   buildPaymentSchedule,
@@ -2922,6 +2922,267 @@ describe('Custom installment amounts with real schedule and receipt ledger', () 
     };
     return { ...f, sessions, retrieve, expire, checkout, confirm };
   }
+
+  describe('Installation receipt allocation through payment collection', () => {
+    const components = (material: string, installation: string, permit = '0.00', city = '0.00') =>
+      ({ material, installation, permit, city, other: '0.00' });
+
+    function awaitingDeposit(mode = 'EXTERNAL') {
+      const f = fixture({ deposit: 0, mode });
+      const job = f.estimate.installationJob;
+      Object.assign(job, { status: 'DEPOSIT_PAYMENT_PENDING', depositAmountSnapshot: decimal(250),
+        installationAddressConfirmedAt: new Date(), depositTermsSnapshot: SCHEDULE_DEPOSIT_TERMS });
+      const quote = Object.assign(job.quotes[0], { id: 7, version: 1, status: 'DRAFT', lines: [],
+        providerCostSnapshot: { schema: 1, total: '2000.00' } });
+      f.tx.installationJob.findUnique = jest.fn(async () => job);
+      f.tx.installationQuote = {
+        findFirst: jest.fn(async () => quote),
+        update: jest.fn(async ({ data }) => Object.assign(quote, data)),
+      };
+      const approveUnchangedQuote = () => {
+        expect(job.status).toBe('MEASUREMENT_SCHEDULING');
+        quote.status = 'APPROVED';
+        job.status = 'MATERIAL_PAYMENT_PENDING';
+      };
+      const manualDeposit = () => f.service.recordManualPayment({
+        estimateId: 1, type: PaymentType.INSTALLATION_DEPOSIT, installationDepositTermsAccepted: true,
+        ...confirmedPayment([1, 25000]), method: PaymentMethod.CASH, fundsVerified: true, reference: 'deposit', actor: admin,
+      });
+      return { ...f, approveUnchangedQuote, manualDeposit };
+    }
+
+    it('records a new deposit entirely against installation and keeps the 50/40/10 dues across card and manual receipts', async () => {
+      const f = awaitingDeposit();
+      await f.manualDeposit();
+      f.approveUnchangedQuote();
+      expect(buildPaymentSchedule(f.estimate)?.rows.map(row => row.balance)).toEqual(['4750.00', '4000.00', '1000.00']);
+      await f.service.createCheckoutSessionForEstimate({
+        estimateId: 1, type: PaymentType.INSTALLMENT, sequence: 1, user: f.actor,
+      });
+      const session = { id: 'cs_simulated', payment_status: 'paid', payment_intent: 'pi_cs_simulated',
+        amount_total: 489250, currency: 'usd' };
+      await (f.service as any).processPaidCheckoutSession(f.tx, session);
+      await (f.service as any).processPaidCheckoutSession(f.tx, session);
+      expect(f.ledger.receipts).toHaveLength(2);
+      expect(buildPaymentSchedule(f.estimate)?.paid).toBe('5000.00');
+      await f.approve();
+      f.estimate.order.status.name = 'Ready to pick up';
+      await f.manual(2);
+      f.estimate.order.status.name = 'Installed';
+      f.estimate.installationJob.status = 'COMPLETED';
+      await f.manual(3);
+      expect(f.ledger.receipts[0].processingCostSnapshot).toMatchObject({
+        allocationPolicy: 'MATERIAL_FIRST', components: components('0.00', '250.00'),
+        installationShare: { components: { provider: '250.00' } },
+      });
+      expect(f.ledger.receipts[1].processingCostSnapshot).toMatchObject({
+        allocationPolicy: 'MATERIAL_FIRST', materialSurcharge: '142.50', components: components('4892.50', '0.00'),
+      });
+      expect(f.ledger.receipts.slice(2).map(r => r.processingCostSnapshot.components)).toEqual([
+        components('3250.00', '750.00'), components('0.00', '1000.00'),
+      ]);
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '10000.00', balance: '0.00' });
+    });
+
+    it('uses actual partial payments across 40/35/25 dues with a waived deposit, permit and included City Fee', async () => {
+      const f = fixture({ deposit: 0, material: 3000, installation: 5500 });
+      f.estimate.installationJob.dealerMeasurementsAcceptedAt = new Date();
+      f.estimate.installationJob.permit = { status: 'APPROVED', permitFeeSnapshot: decimal(1200), cityFee: decimal(300) };
+      f.estimate.paymentPlanSnapshot.definition = {
+        ...plan, withInstallation: plan.withInstallation.map((row, i) => ({ ...row, percent: [40, 35, 25][i] })),
+      };
+      expect(buildPaymentSchedule(f.estimate)?.rows.map(row => row.amount)).toEqual(['4000.00', '3500.00', '2500.00']);
+      await manualCustom(f, 3600, 10000);
+      expect(f.estimate.status.name).toBe('Active');
+      await manualCustom(f, 700, 6400, [[1, 40000], [2, 30000]]);
+      expect(f.estimate.status.name).toBe('Pending order review');
+      await f.service.recordManualPayment({
+        estimateId: 1, type: PaymentType.INSTALLMENT, payFullBalance: true, expectedBalance: 5700,
+        ...confirmedPayment([2, 320000], [3, 250000]),
+        method: PaymentMethod.CHECK, fundsVerified: true, reference: 'remaining-balance', actor: admin,
+      });
+      expect(f.ledger.receipts.map(r => r.processingCostSnapshot.components)).toEqual([
+        components('3000.00', '0.00', '600.00'), components('0.00', '0.00', '400.00'),
+        components('0.00', '0.00', '200.00', '100.00'), components('0.00', '3000.00', '0.00', '200.00'),
+        components('0.00', '2500.00'),
+      ]);
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '10000.00', balance: '0.00' });
+    });
+
+    it('keeps a public deposit on installation when the first installment bills separate percentages together', async () => {
+      const f = awaitingDeposit('INTERNAL');
+      f.tx.globalParameter.findUnique.mockResolvedValue({ value: decimal(0) });
+      f.estimate.paymentPlanSnapshot.definition = { ...plan, withInstallation: [
+        { milestone: 'ORDER', basis: 'MATERIAL', percent: 20 },
+        { milestone: 'ORDER', basis: 'INSTALLATION', percent: 50 },
+        { milestone: 'RELEASE', basis: 'MATERIAL', percent: 80 },
+        { milestone: 'COMPLETE', basis: 'INSTALLATION', percent: 50 },
+      ] };
+      const controller = new PaymentsController(f.service);
+      await controller.createPublicCheckoutSession('customer-link', {
+        type: PaymentType.INSTALLATION_DEPOSIT, installationDepositTermsAccepted: true,
+      });
+      jest.spyOn(f.stripe.webhooks, 'constructEvent').mockReturnValueOnce({
+        type: 'checkout.session.completed', data: { object: {
+          id: 'cs_simulated', status: 'complete', payment_status: 'paid', amount_total: 25000,
+          currency: 'usd', payment_intent: 'pi_cs_simulated',
+        } },
+      } as Stripe.Event);
+      await f.service.handleStripeWebhook(Buffer.from('simulated'), 'signed-test');
+      f.approveUnchangedQuote();
+      expect(buildPaymentSchedule(f.estimate)?.next?.balance).toBe('2350.00');
+      await f.manual(1);
+      expect(f.ledger.receipts.map(r => r.processingCostSnapshot.components)).toEqual([
+        components('0.00', '250.00'), components('1600.00', '750.00'),
+      ]);
+      expect(f.ledger.processingCosts[0].allocationSnapshot.installationProcessing.provider.collected).toBe('250.00');
+      expect(buildPaymentSchedule(f.estimate)?.balance).toBe('7400.00');
+    });
+
+    it('pays 100% of materials before crediting the installation installment on the default plan', async () => {
+      const f = awaitingDeposit();
+      f.estimate.paymentPlanSnapshot.definition = defaultPlan;
+      await f.manualDeposit();
+      f.approveUnchangedQuote();
+      expect(buildPaymentSchedule(f.estimate)?.rows.map(row => row.balance)).toEqual(['8000.00', '1750.00']);
+      await manualCustom(f, 3000, 9750);
+      expect(f.estimate.status.name).toBe('Active');
+      await f.manual(1);
+      await f.approve();
+      f.estimate.order.status.name = 'Ready to pick up';
+      await f.manual(2);
+      expect(f.ledger.receipts.map(r => r.processingCostSnapshot.components)).toEqual([
+        components('0.00', '250.00'), components('3000.00', '0.00'),
+        components('5000.00', '0.00'), components('0.00', '1750.00'),
+      ]);
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '10000.00', balance: '0.00' });
+    });
+
+    const separateHalves: PlanDefinition = { ...plan, withInstallation: [
+      ...plan.withoutInstallation,
+      { milestone: 'INSTALL', basis: 'INSTALLATION', percent: 50 },
+      { milestone: 'COMPLETE', basis: 'INSTALLATION', percent: 50 },
+    ] };
+
+    it('keeps both 50% material payments intact on a public 50/50 + 50/50 plan, including tax', async () => {
+      const f = awaitingDeposit('INTERNAL');
+      f.estimate.paymentPlanSnapshot.definition = separateHalves;
+      Object.assign(f.estimate, { customerPriceT: decimal(10000), customerTotalPayable: decimal(10700), taxAmount: decimal(700) });
+      f.estimate.installationJob.quotes[0].total = decimal(10000);
+      f.tx.globalParameter.findUnique.mockResolvedValue({ value: decimal(0) });
+      const controller = new PaymentsController(f.service);
+      const preview = await controller.getPublicPaymentContext('customer-link');
+      expect(preview.payment?.terms).toBe(INSTALLATION_DEPOSIT_TERMS);
+      expect(f.estimate.installationJob.depositTermsAcceptedAt).toBeFalsy();
+      await controller.createPublicCheckoutSession('customer-link', {
+        type: PaymentType.INSTALLATION_DEPOSIT, installationDepositTermsAccepted: true,
+      });
+      expect(f.estimate.installationJob.depositTermsSnapshot).toBe(INSTALLATION_DEPOSIT_TERMS);
+      await (f.service as any).processPaidCheckoutSession(f.tx, {
+        id: 'cs_simulated', payment_status: 'paid', payment_intent: 'pi_cs_simulated', amount_total: 25000, currency: 'usd',
+      });
+      f.approveUnchangedQuote();
+      const after = await controller.getPublicPaymentContext('customer-link');
+      expect(after.payment?.baseAmount).toBe('5350.00');
+      expect(after.schedule?.rows.map(row => row.balance)).toEqual(['5350.00', '5350.00', '4750.00', '5000.00']);
+      await f.manual(1);
+      await f.approve();
+      f.estimate.order.status.name = 'Ready to pick up';
+      expect(buildPaymentSchedule(f.estimate)?.canRelease).toBe(false);
+      await f.manual(2);
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({ canRelease: true, canInstall: false,
+        next: { sequence: 3, credit: '250.00', balance: '4750.00' } });
+      await f.manual(3);
+      expect(buildPaymentSchedule(f.estimate)?.canInstall).toBe(true);
+      f.estimate.order.status.name = 'Installed';
+      f.estimate.installationJob.status = 'COMPLETED';
+      await f.manual(4);
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '20700.00', balance: '0.00' });
+      expect(f.ledger.receipts.map(r => r.processingCostSnapshot.components)).toEqual([
+        components('0.00', '250.00'), components('5350.00', '0.00'), components('5350.00', '0.00'),
+        components('0.00', '4750.00'), components('0.00', '5000.00'),
+      ]);
+    });
+
+    it('retains the accepted order credit when retrying an older deposit checkout', async () => {
+      const f = awaitingDeposit();
+      f.estimate.paymentPlanSnapshot.definition = separateHalves;
+      f.estimate.installationJob.depositTermsAcceptedAt = new Date(0);
+      await f.manualDeposit();
+      f.approveUnchangedQuote();
+      expect(f.estimate.installationJob.depositTermsSnapshot).toBe(SCHEDULE_DEPOSIT_TERMS);
+      expect(buildPaymentSchedule(f.estimate)?.rows.map(row => row.balance)).toEqual(['3750.00', '4000.00', '1000.00', '1000.00']);
+    });
+
+    it('covers material including tax before applying the remaining cash to installation', async () => {
+      const f = awaitingDeposit();
+      Object.assign(f.estimate, { priceT: decimal(10000), taxAmount: decimal(700), taxRate: decimal(7), totalPayable: decimal(10700) });
+      f.estimate.installationJob.quotes[0].total = decimal(10000);
+      await f.manualDeposit();
+      f.approveUnchangedQuote();
+      expect(buildPaymentSchedule(f.estimate)?.rows.map(row => row.balance)).toEqual(['10100.00', '8280.00', '2070.00']);
+      await f.manual(1);
+      await f.approve();
+      f.estimate.order.status.name = 'Ready to pick up';
+      await f.manual(2);
+      expect(f.ledger.receipts.map(r => r.processingCostSnapshot.components)).toEqual([
+        components('0.00', '250.00'), components('10100.00', '0.00'), components('600.00', '7680.00'),
+      ]);
+    });
+
+    it('applies a later material reduction once alongside the separate deposit credit', async () => {
+      const f = awaitingDeposit();
+      f.estimate.paymentPlanSnapshot.definition = defaultPlan;
+      await f.manualDeposit();
+      f.approveUnchangedQuote();
+      await f.manual(1);
+      await f.approve();
+      Object.assign(f.estimate, { priceT: decimal(7000), totalPayable: decimal(7000) });
+      await synchronizeScheduleChanges(f.tx, f.estimate.id, { approvedMaterialRevision: true, materialRevisionId: 7 });
+      f.estimate.order.status.name = 'Ready to pick up';
+      expect(buildPaymentSchedule(f.estimate)?.balance).toBe('750.00');
+      await f.manual(2);
+      expect(f.ledger.receipts.at(-1).processingCostSnapshot.components).toEqual(components('0.00', '750.00'));
+    });
+
+    it('uses capture order when two public installments are opened and confirmed in reverse order', async () => {
+      const f = fixture({ deposit: 0, material: 6000, installation: 4000, mode: 'INTERNAL' });
+      const quote = Object.assign(f.estimate.installationJob.quotes[0], { id: 10, version: 1,
+        providerCostSnapshot: { schema: 1, total: '4000.00' } });
+      f.tx.globalParameter.findUnique.mockResolvedValue({ value: decimal(0) });
+      const controller = new PaymentsController(f.service);
+      const open = async (sequence: number, expectedBalance: number) => {
+        const id = 'cs_payment_' + sequence;
+        f.createSession.mockResolvedValueOnce({ id, url: '/test/' + id } as Stripe.Response<Stripe.Checkout.Session>);
+        await controller.createPublicCheckoutSession('customer-link', {
+          items: [{ type: PaymentType.INSTALLMENT, sequence }], expectedBalance,
+        });
+        return () => (f.service as any).processPaidCheckoutSession(f.tx, {
+          id, payment_intent: 'pi_' + id, payment_status: 'paid', currency: 'usd', amount_total: expectedBalance * 100,
+        });
+      };
+      const first = await open(1, 5000);
+      const second = await open(2, 4000);
+      quote.providerCostSnapshot.total = '2000.00';
+      await second();
+      await first();
+      await second();
+      expect(f.ledger.receipts.map(row => row.processingCostSnapshot.components)).toEqual([
+        components('4000.00', '0.00'), components('2000.00', '3000.00'),
+      ]);
+      expect(f.ledger.receipts[1].processingCostSnapshot.installationShare.components.provider).toBe('3000.00');
+      expect(f.ledger.receipts[0].processingCostSnapshot).not.toHaveProperty('checkoutInstallationBasis');
+      expect(buildPaymentSchedule(f.estimate)).toMatchObject({ paid: '9000.00', balance: '1000.00' });
+    });
+
+    it('retains the proportional 50/40/10 allocation after a historical unmarked deposit', async () => {
+      const f = fixture();
+      await f.manual(1);
+      expect(f.ledger.receipts[0].processingCostSnapshot.components).toEqual(components('3800.00', '950.00'));
+      expect(f.ledger.receipts[0].processingCostSnapshot).not.toHaveProperty('allocationPolicy', 'MATERIAL_FIRST');
+      expect(buildPaymentSchedule(f.estimate)?.paid).toBe('5000.00');
+    });
+  });
 
   describe('Material revisions before order creation', () => {
     async function reviseMaterial(f: ReturnType<typeof fixture>, total: number) {

@@ -12,8 +12,9 @@ import { reconcileChargeRefunds, recordManualReceipt, recordStripeReceipt, refre
 import { stripePaymentMethod } from './stripe-payment-method';
 import { reconcileStripeProcessingCost } from './processing-costs';
 import { reconcileCompanyProfit } from '@/company-profits/company-profit-ledger';
-import { freezeProcessingCostSnapshot } from './processing-cost-snapshot';
-import { allocateInstallationCheckoutShares } from './installation-processing-cost';
+import { freezeProcessingCostSnapshot, pendingProcessingComponents, type ProcessingComponents } from './processing-cost-snapshot';
+import { allocateInstallationCheckoutShares, checkoutInstallationShare } from './installation-processing-cost';
+import { allocateSelectedPrincipal, installmentBasis, priorityPolicy } from './priority-allocation';
 import { allocateCustomPayment, installmentObligation, partialProcessingComponents } from './custom-payment-allocation';
 import type { RecordManualPaymentDto } from './dto/record-manual-payment.dto';
 import { assertManualPaymentConfirmed, manualPaymentChanged } from './manual-payment-confirmation';
@@ -26,7 +27,7 @@ import type { TransferCreditDto, RefundCreditDto, ResolveCreditRefundDto } from 
 import { ReviewRefundDto } from './dto/review-refund.dto';
 import Decimal from 'decimal.js';
 import { randomUUID } from 'node:crypto';
-import { hasRetainedInstallationDeposit, PENDING_ORDER_REVIEW } from '@/payment-plans/payment-plan';
+import { hasRetainedInstallationDeposit, PENDING_ORDER_REVIEW, planSnapshot } from '@/payment-plans/payment-plan';
 import { getPaymentSchedule, refreshScheduledInstallation, scheduleInclude } from '@/payment-plans/payment-schedule';
 import { estimateDiscountConfig } from '@/estimates/discounts/estimate-discount';
 import { checkoutPromotionExpiry, promotionExpired, promotionTerms } from '@/promotions/promotion-pricing';
@@ -96,6 +97,9 @@ type PreviewSelection = {
   payFullBalance?: boolean; expectedBalance?: number; customAmount?: number; manual?: boolean; resumeSequence?: number;
 };
 type SelectedPaymentContext = Awaited<ReturnType<InstallationWorkflowService['getPaymentContext']>> & CreditPrice & { installmentBalance?: Decimal };
+type AllocationContext = Pick<SelectedPaymentContext, 'processingComponents' | 'paymentSequence'> &
+  { estimate: Pick<SelectedPaymentContext['estimate'], 'id' | 'payments'> } &
+  { baseAmount: { toString(): string }; accountCreditApplied?: { toString(): string } };
 const paymentSelectionKey = (item: { type: PaymentType; sequence?: number }) => `${item.type}:${item.sequence}`;
 
 // Refund retries use updatedAt as a lease. Read the position without touching the row.
@@ -588,6 +592,7 @@ export class PaymentsService {
     // Ignore only this checkout's temporary pending flag in the baseline. A
     // partial capture alone must not reannounce a currently due installment.
     const before = newlyConfirmed ? await readInstallmentNoticeEligibility(tx, payments[0].idEst, payments, { includePreOrder: true }) : undefined;
+    const finalSplits = newlyConfirmed ? await this.confirmInstallmentAllocation(tx, payments) : undefined;
     let newDepositId: number | undefined;
     for (const payment of payments) {
       if ([PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(payment.status as any)) continue;
@@ -595,6 +600,7 @@ export class PaymentsService {
       await consumeAccountCredit(tx, payment, session.id);
       await tx.payment.update({ where: { id: payment.id }, data: {
         status: PaymentStatus.PAID,
+        ...(finalSplits?.has(payment.id) && { processingCostSnapshot: finalSplits.get(payment.id) }),
         ...method,
         paidAt,
         payerName: session.customer_details?.name ?? payment.payerName,
@@ -1482,6 +1488,74 @@ export class PaymentsService {
     } });
   }
 
+  // Sessions for different installments can finish in either order. Allocate
+  // against confirmed receipts under the same lock as the first capture, never
+  // treating an unpaid reservation as collected or rewriting a replayed receipt.
+  private async confirmInstallmentAllocation(tx: Prisma.TransactionClient, payments: PaymentWithEstimate[]) {
+    const selected = payments.filter(p => p.type === PaymentType.INSTALLMENT && p.status === PaymentStatus.PENDING &&
+      (p.processingCostSnapshot as { allocationPolicy?: string } | null)?.allocationPolicy === 'MATERIAL_FIRST');
+    if (!selected.length) return;
+    const { estimate: project } = selected[0];
+    const estimate = { id: project.id, payments: await tx.payment.findMany({
+      where: { idEst: project.id }, include: { receipts: { select: { id: true }, take: 1 } },
+    }) };
+    const plan = planSnapshot(project.paymentPlanSnapshot);
+    const policy = priorityPolicy(plan, project.installationJob?.id, estimate.payments, project.order);
+    const results = new Map<number, Prisma.InputJsonValue>();
+    const targets = selected.filter(p => !plan?.adjustments?.some(row => row.sequence === p.sequence && row.kind === 'CITY_FEE'));
+    if (!targets.length) return;
+    const contexts = targets.map(payment => {
+      let processingComponents: ProcessingComponents;
+      try {
+        if (!policy || !plan?.locked || project.installationJob?.status === 'CANCELED' ||
+          payment.installationJobId !== policy.allocationJobId) throw new Error('Missing confirmed allocation basis.');
+        const priorityBasis = installmentBasis(plan, plan.locked.amounts, estimate.payments, payment.sequence);
+        priorityBasis.share = checkoutInstallationShare(payment.processingCostSnapshot);
+        processingComponents = { ...pendingProcessingComponents(payment.baseAmount), ...policy, priorityBasis };
+      } catch {
+        processingComponents = { ...pendingProcessingComponents(payment.baseAmount), ...policy };
+      }
+      return { estimate, payment, paymentSequence: payment.sequence, baseAmount: payment.baseAmount,
+        accountCreditApplied: payment.creditReserved, processingComponents };
+    });
+    await this.allocateCheckoutPrincipal(tx, contexts, targets);
+    for (const { payment, processingComponents } of contexts) {
+      results.set(payment.id, freezeProcessingCostSnapshot({ baseAmount: payment.baseAmount,
+        surchargeAmount: payment.surchargeAmount, totalAmount: payment.amount, processingComponents }));
+    }
+    return results;
+  }
+
+  private async allocateCheckoutPrincipal(tx: Prisma.TransactionClient, contexts: AllocationContext[],
+    existing: Array<{ id: number } | null>) {
+    const priority = contexts.some(item => item.processingComponents?.priorityBasis);
+    if (!priority && !contexts.some(item => item.processingComponents?.installationShare?.basis)) return;
+    const { estimate } = contexts[0];
+    const receipts = await tx.paymentReceipt.findMany({
+      where: priority ? { paymentId: { in: estimate.payments.map(p => p.id) } } : { payment: { idEst: estimate.id } },
+      orderBy: { id: 'asc' },
+      include: { payment: { select: { type: true, sequence: true } }, allocations: { include: { refund: { select: { status: true } } } } },
+    });
+    const refundedCharges = [...new Set(receipts.filter(receipt => receipt.stripeChargeId &&
+      receipt.allocations.some(row => row.refund.status === 'succeeded')).map(receipt => receipt.stripeChargeId!))];
+    const costs = refundedCharges.length ? await tx.stripeProcessingCost.findMany({
+      where: { stripeChargeId: { in: refundedCharges } }, select: { stripeChargeId: true, status: true, allocationSnapshot: true },
+    }) : [];
+    // Earlier plans reserve open attempts. Material-first installments are
+    // finalized in collection order, independent of checkout creation order.
+    const reserved = priority ? [] : await tx.payment.findMany({
+      where: { idEst: estimate.id, status: PaymentStatus.PENDING, stripeSessionId: { not: null },
+        id: { notIn: existing.flatMap(p => p ? [p.id] : []) } },
+      select: { id: true, amount: true, surchargeAmount: true, processingCostSnapshot: true, type: true },
+      orderBy: { id: 'asc' },
+    });
+    const ordered = priority ? [...contexts].sort((a, b) => a.paymentSequence - b.paymentSequence) : contexts;
+    if (priority) allocateSelectedPrincipal(ordered, estimate.payments, receipts, costs);
+    allocateInstallationCheckoutShares(ordered, receipts, costs, reserved.map(payment => ({
+      ...payment, id: -payment.id, payment: { type: payment.type }, allocations: [],
+    })));
+  }
+
   async createCheckoutSessionForEstimate(params: {
     applyAccountCredit?: boolean;
     estimateId: number;
@@ -1663,31 +1737,11 @@ export class PaymentsService {
       assertNewPaymentAllowed(context.estimate);
       await this.requireDeliveryReviewBeforeCheckout(tx, contexts, params);
       await this.retainInstallationChoice(tx, context);
-      if (contexts.some(selected => selected.processingComponents?.installationShare?.basis)) {
-        const receipts = await tx.paymentReceipt.findMany({
-          where: { payment: { idEst: params.estimateId } }, orderBy: { id: 'asc' },
-          include: { payment: { select: { type: true } }, allocations: { include: { refund: { select: { status: true } } } } },
-        });
-        const refundedCharges = [...new Set(receipts.filter(receipt => receipt.stripeChargeId &&
-          receipt.allocations.some(row => row.refund.status === 'succeeded')).map(receipt => receipt.stripeChargeId!))];
-        const costs = refundedCharges.length ? await tx.stripeProcessingCost.findMany({
-          where: { stripeChargeId: { in: refundedCharges } }, select: { stripeChargeId: true, status: true, allocationSnapshot: true },
-        }) : [];
-        // Other open sessions reserve only their frozen attempt, never the whole
-        // installment obligation. The current selection is replaced below.
-        const reserved = await tx.payment.findMany({
-          where: { idEst: params.estimateId, status: PaymentStatus.PENDING, stripeSessionId: { not: null },
-            id: { notIn: existingPayments.filter((payment): payment is NonNullable<typeof payment> => payment != null).map(payment => payment.id) } },
-          select: { id: true, amount: true, surchargeAmount: true, processingCostSnapshot: true, type: true },
-          orderBy: { id: 'asc' },
-        });
-        allocateInstallationCheckoutShares(contexts, receipts, costs, reserved.map(payment => ({
-          ...payment, id: -payment.id, payment: { type: payment.type }, allocations: [],
-        })));
-      }
+      const checkoutShares = contexts.map(item => item.processingComponents?.priorityBasis?.share);
+      await this.allocateCheckoutPrincipal(tx, contexts, existingPayments);
       const payments = [] as Array<{ id: number }>;
-      for (const context of contexts) {
-        const processingCostSnapshot = freezeProcessingCostSnapshot(context);
+      for (const [index, context] of contexts.entries()) {
+        const processingCostSnapshot = freezeProcessingCostSnapshot(context, checkoutShares[index]);
         const previous = existingPayments.find(payment => payment?.type === context.type && payment.sequence === context.paymentSequence);
         const obligation = context.installmentBalance === undefined ? {} : {
           originalBaseAmount: new Prisma.Decimal(installmentObligation(context.installmentBalance, previous).toFixed(2)),
@@ -2188,6 +2242,9 @@ export class PaymentsService {
         if (current?.refundReviewPending || (current && [PaymentStatus.PAID, PaymentStatus.REFUNDED].includes(current.status as any) && !hasRefundHistory(current) && !confirmedInstallment)) throw new ConflictException('This charge is already paid or requires refund review.');
         if (current?.stripeSessionId && !confirmedInstallment) throw new ConflictException('A new checkout was opened. Close it before recording a manual payment.');
         priorPayments.set(context.paymentSequence, current);
+      }
+      if (contexts.some(item => item.processingComponents?.allocationPolicy)) {
+        await this.allocateCheckoutPrincipal(tx, contexts, [...priorPayments.values()]);
       }
       const before = await readInstallmentNoticeEligibility(tx, params.estimateId, [], { includePreOrder: true });
       assertNewPaymentAllowed(contexts[0].estimate);

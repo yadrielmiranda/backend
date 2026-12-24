@@ -5,6 +5,7 @@ import { EstimateCustomerChargesService } from '../estimate-customer-charges.ser
 import type { AuthUser } from '@/auth/types/auth-user.type';
 import { presentApiResponse } from '@/common/response-privacy.interceptor';
 import { defaultPlan } from '@/payment-plans/payment-plan';
+import { SCHEDULE_DEPOSIT_TERMS } from '@/installation/installation-deposit-terms';
 
 function sharedEstimateFixture() {
   return {
@@ -306,6 +307,27 @@ describe('EstimatePublicShareService customer pricing modes', () => {
     }));
     expect(result).not.toHaveProperty('order');
     expect(result).not.toHaveProperty('payments');
+  });
+
+  it.each([true, false])('respects earlier deposit terms on a shared split plan (accepted: %s)', async accepted => {
+    const estimate = sharedEstimateFixture();
+    estimate.user.dealerMode = estimate.dealerModeSnapshot = 'INTERNAL';
+    Object.assign(estimate, {
+      paymentPlanSnapshot: { version: 1, planId: 1, name: 'Default', definition: defaultPlan },
+      payments: [],
+      installationJob: { id: 4, status: 'DEPOSIT_PAYMENT_PENDING', permit: null,
+        depositTermsAcceptedAt: accepted ? new Date(0) : null, depositTermsSnapshot: SCHEDULE_DEPOSIT_TERMS,
+        quotes: [{ status: 'DRAFT', total: '500.00', lines: [] }] },
+    });
+    const { service, prisma } = buildService(estimate);
+    const detailed: any = await service.findPublicEstimateByToken('detailed-token');
+    expect(prisma.estimate.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      include: expect.objectContaining({ installationJob: { select: expect.objectContaining({
+        depositTermsAcceptedAt: true, depositTermsSnapshot: true,
+      }) } }),
+    }));
+    expect(Boolean(detailed.paymentSchedule.depositAppliesToInstallation)).toBe(!accepted);
+    expect(JSON.stringify(detailed)).not.toContain('depositTerms');
   });
 
   it('uses the discounted taxable subtotal in both detailed and total-only public quotes', async () => {

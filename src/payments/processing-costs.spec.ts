@@ -4,6 +4,7 @@ import { reconcileStripeProcessingCost, refreshMaterialProcessingCost } from './
 import { defaultPlan } from '@/payment-plans/payment-plan';
 import { buildInstallationProcessingShare, withInstallationProcessingShare } from './installation-processing-cost';
 import { freezeProcessingCostSnapshot, singleProcessingComponent } from './processing-cost-snapshot';
+import { allocateSelectedPrincipal } from './priority-allocation';
 
 const decimal = (value: string | number) => new Prisma.Decimal(value);
 const keys = ['material', 'installation', 'permit', 'city', 'other'] as const;
@@ -56,6 +57,32 @@ function fixture(receipts = [receipt(1, { material: '100.00' })]) {
 }
 
 describe('Stripe processing costs from immutable payment allocations', () => {
+  it.each([['25.00', '24.27', '10.79'], ['27.30', '26.50', '11.77']])(
+    'replaces the exact refunded material principal on a mixed receipt with a %s refund', async (amount, base, material) => {
+      const principal = { ...singleProcessingComponent('material', '1000'), permit: '500.00', installation: '750.01' };
+      const policy = { allocationPolicy: 'MATERIAL_FIRST' as const, allocationJobId: 3 };
+      const share = buildInstallationProcessingShare({ quote: { id: 1, version: 1, total: '750.01',
+        providerCostSnapshot: { schema: 1, total: '500' } } });
+      const item = { ...receipt(1, { material: '1030.00', installation: '772.51', permit: '515.00' }, '67.50', '30.00'),
+        payment: { idEst: 7, type: 'INSTALLMENT', sequence: 1 }, baseAmount: decimal('2250.01') };
+      item.processingCostSnapshot = freezeProcessingCostSnapshot({ baseAmount: item.baseAmount,
+        surchargeAmount: item.surchargeAmount, totalAmount: item.amount,
+        processingComponents: withInstallationProcessingShare({ ...principal, ...policy }, share) });
+      item.allocations.push({ refundId: 're_mixed', amount, baseAmount: base, refund: { status: 'succeeded' } });
+      const f = fixture([item]);
+      await f.run([refund('re_mixed', decimal(amount).mul(100).toNumber(), balance('txn_return', 0))]);
+      expect(f.cost().status).toBe('CONFIRMED');
+      const context = { paymentSequence: 1, baseAmount: base, processingComponents: {
+        ...policy, ...principal, priorityBasis: { pool: principal, sequences: null, citySequences: [], share },
+      } };
+      allocateSelectedPrincipal([context], [{ ...item.payment, netPaidBaseAmount: item.baseAmount.minus(base) }], [item], [f.cost()]);
+      expect(context.processingComponents.material).toEqual(material);
+      const allocation = f.cost().allocationSnapshot;
+      expect(decimal(allocation.components.material).minus(f.cost().materialSurcharge)
+        .minus(allocation.refunds[0].components.material).add(material).toFixed(2)).toBe('1000.00');
+      expect(decimal(allocation.installationProcessing.provider.collected).add(allocation.installationProcessing.company.collected)
+        .add(context.processingComponents.installation).toFixed(2)).toBe('750.01');
+    });
   it('returns only material principal on a mixed installment, preserving the surcharge and installation split', async () => {
     const item = receipt(1, { material: '103.00', installation: '185.40' }, '8.40', '3.00');
     item.processingCostSnapshot = freezeProcessingCostSnapshot({ baseAmount: '280', surchargeAmount: '8.40', totalAmount: '288.40',

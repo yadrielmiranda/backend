@@ -1,6 +1,7 @@
 import type { Prisma } from '@prisma/client';
 import { effectivePlanDefinition, planRows, planSnapshot, type PlanSnapshot, type ScheduleAmounts } from '@/payment-plans/payment-plan';
 import { cents, distributeCents } from './payment-accounting';
+import type { PriorityBasis } from './priority-allocation';
 import { freezeInstallationProcessingShare, restoreInstallationProcessingShare, type InstallationProcessingShare } from './installation-processing-cost';
 export { buildInstallationProcessingShare, withInstallationProcessingShare } from './installation-processing-cost';
 
@@ -8,6 +9,9 @@ const keys = ['material', 'installation', 'permit', 'city', 'other'] as const;
 type Component = typeof keys[number];
 export type ProcessingComponents = Record<Component, string> & {
   allocationPending?: true;
+  allocationPolicy?: 'MATERIAL_FIRST';
+  allocationJobId?: number;
+  priorityBasis?: PriorityBasis;
   installationShare?: InstallationProcessingShare;
   installationSharePending?: true;
 };
@@ -30,7 +34,7 @@ export function pendingProcessingComponents(amount: { toString(): string } | str
 
 export function refundedProcessingComponents(saved: unknown, amount: { toString(): string } | string): ProcessingComponents {
   try {
-    const snapshot = saved as { version?: number; allocationPending?: boolean; components?: ProcessingComponents; total?: string; materialSurcharge?: string; installationShare?: unknown; installationSharePending?: boolean } | null;
+    const snapshot = saved as { version?: number; allocationPending?: boolean; components?: ProcessingComponents; total?: string; materialSurcharge?: string; installationShare?: unknown; installationSharePending?: boolean; allocationPolicy?: string; allocationJobId?: number } | null;
     if (snapshot?.version !== 1 || snapshot.allocationPending || !snapshot.components ||
         keys.some(key => typeof snapshot.components![key] !== 'string') ||
         typeof snapshot.total !== 'string' || typeof snapshot.materialSurcharge !== 'string') return pendingProcessingComponents(amount);
@@ -40,6 +44,10 @@ export function refundedProcessingComponents(saved: unknown, amount: { toString(
     // El saldo nuevo se imputa con las proporciones del cobro original. Los
     // componentes resultantes son BASE; el builder añade solamente su recargo nuevo.
     const result = fromCents(distributeCents(cents(amount), weights));
+    if (snapshot.allocationPolicy === 'MATERIAL_FIRST' && snapshot.allocationJobId) {
+      result.allocationPolicy = snapshot.allocationPolicy;
+      result.allocationJobId = snapshot.allocationJobId;
+    }
     if (snapshot.installationSharePending) result.installationSharePending = true;
     else if (snapshot.installationShare && cents(result.installation) > 0) {
       try { result.installationShare = restoreInstallationProcessingShare(snapshot.installationShare, result.installation); }
@@ -196,13 +204,15 @@ export function freezeProcessingCostSnapshot(context: {
   surchargeAmount: { toString(): string } | string;
   totalAmount: { toString(): string } | string;
   processingComponents?: ProcessingComponents;
-}): Prisma.InputJsonValue {
+}, checkoutShare?: InstallationProcessingShare | null): Prisma.InputJsonValue {
   const base = cents(context.baseAmount), surcharge = cents(context.surchargeAmount), total = cents(context.totalAmount);
-  const pending = () => ({ version: 1, components: singleProcessingComponent('other', money(total)),
+  const components = context.processingComponents;
+  const policy = components?.allocationPolicy === 'MATERIAL_FIRST' && components.allocationJobId
+    ? { allocationPolicy: components.allocationPolicy, allocationJobId: components.allocationJobId } : {};
+  const pending = () => ({ version: 1, ...policy, components: singleProcessingComponent('other', money(total)),
     total: money(total), materialSurcharge: '0.00', allocationPending: true });
   try {
-    const components = context.processingComponents;
-    if (!components || components.allocationPending || base + surcharge !== total) return pending();
+    if (!components || components.priorityBasis || components.allocationPending || base + surcharge !== total) return pending();
     const amounts = componentCents(components);
     if (amounts.reduce((sum, value) => sum + value, 0) !== base) return pending();
     const fees = distributeCents(surcharge, amounts);
@@ -214,7 +224,11 @@ export function freezeProcessingCostSnapshot(context: {
         catch { installation = { installationSharePending: true }; }
       }
     }
-    return { version: 1, components: fromCents(amounts.map((amount, index) => amount + fees[index])),
+    // Only the pending session needs fallback terms. The receipt freezes the
+    // final split once the actual order of confirmations is known.
+    if (checkoutShare?.basis && !installation.installationShare?.basis) installation.checkoutInstallationBasis = checkoutShare.basis;
+    return { version: 1, ...policy, components: fromCents(amounts.map((amount, index) => amount + fees[index])),
+      ...(components.allocationPolicy && surcharge ? { principalComponents: fromCents(amounts) } : {}),
       total: money(total), materialSurcharge: money(fees[0]), ...installation };
   } catch {
     return pending();

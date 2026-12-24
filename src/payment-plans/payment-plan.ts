@@ -168,6 +168,13 @@ export function planSnapshot(value: unknown): PlanSnapshot | null {
   return snapshot?.version === 1 && snapshot.definition ? snapshot : null;
 }
 
+export function hasSeparateInstallation(snapshot: PlanSnapshot | null): boolean {
+  if (!snapshot || snapshot.installationCanceled || snapshot.legacyPaymentCredits?.length) return false;
+  const steps = (snapshot.locked?.effectiveDefinition ?? snapshot.definition).withInstallation;
+  return steps?.some(step => step.basis === 'INSTALLATION') &&
+    steps.some(step => step.basis === 'MATERIAL') && !steps.some(step => step.basis === 'PROJECT');
+}
+
 export function hasRetainedInstallationDeposit(estimate: {
   installationJob?: { status: string } | null;
   status?: { name: string } | null;
@@ -280,6 +287,29 @@ export function planRows(
     .map((row, index) => ({ ...row, sequence: index + 1 }));
 }
 
+// Separate plans can bill several bases at the same milestone. Reuse the
+// contracted rounding for each change's delta, once per revision, even
+// when the change created several rows with the same cumulative amounts.
+export function installmentComponentAmounts(
+  snapshot: PlanSnapshot, amounts: ScheduleAmounts, key: keyof ScheduleAmounts,
+) {
+  const original = snapshot.locked?.amounts ?? amounts;
+  const portions = new Map<Milestone, Decimal>();
+  let previous = new Decimal(0);
+  for (const current of [original, ...(snapshot.adjustments ?? []).filter(row => row.kind !== 'CITY_FEE').map(row => row.amounts)]) {
+    const value = new Decimal(key === 'city' ? original.city : current[key]);
+    const delta = value.minus(previous);
+    previous = value;
+    if (delta.isZero()) continue;
+    const isolated = { material: '0.00', installation: '0.00', permit: '0.00', city: '0.00', [key]: money(delta.abs()) };
+    for (const row of planRows(snapshot, isolated, true)) {
+      const allocated = portions.get(row.milestone) ?? new Decimal(0);
+      portions.set(row.milestone, delta.isNegative() ? allocated.minus(row.amount) : allocated.add(row.amount));
+    }
+  }
+  return portions;
+}
+
 export type SchedulePayment = AccountedPayment & {
   id?: number;
   carriedFromSequence?: number;
@@ -321,6 +351,7 @@ export function allocateSchedule(
   available: Milestone[],
   hasOrder: boolean,
   installationCanceled = false,
+  installationPortions?: ReadonlyMap<Milestone, Decimal>,
 ) {
   // Los pagos históricos vinculados ya llegan como cuotas. Delivery y extras
   // mantienen sus propios saldos y reembolsos incluso en un pago combinado.
@@ -335,11 +366,19 @@ export function allocateSchedule(
     .filter((p) => p.type === 'PERMIT')
     .reduce((sum, p) => sum.add(paidPrincipal(p)), new Decimal(0));
   const approvedCredits = payments.reduce((sum, p) => sum.add(decimalAmount(p.refundCreditAmount)), new Decimal(0));
-  const advanceCredits = payments.filter(p => ['INSTALLATION_DEPOSIT', 'PERMIT'].includes(p.type))
-    .reduce((sum, p) => sum.add(decimalAmount(p.refundCreditAmount)), new Decimal(0));
-  let advanceReview = payments.filter(p => ['INSTALLATION_DEPOSIT', 'PERMIT'].includes(p.type) && p.refundReviewPending)
-    .reduce((sum, p) => sum.add(decimalAmount(p.refundReviewBaseAmount)), new Decimal(0));
-  let credit = deposit.add(permit).add(advanceCredits);
+  const advance = (type: 'INSTALLATION_DEPOSIT' | 'PERMIT', principal: Decimal) => {
+    const entries = payments.filter(p => p.type === type);
+    return {
+      credit: entries.reduce((sum, p) => sum.add(decimalAmount(p.refundCreditAmount)), principal),
+      review: entries.filter(p => p.refundReviewPending)
+        .reduce((sum, p) => sum.add(decimalAmount(p.refundReviewBaseAmount)), new Decimal(0)),
+    };
+  };
+  const installationAdvance = advance('INSTALLATION_DEPOSIT', deposit);
+  const permitAdvance = advance('PERMIT', permit);
+  let credit = installationPortions ? permitAdvance.credit : permitAdvance.credit.add(installationAdvance.credit);
+  let advanceReview = installationPortions ? permitAdvance.review : permitAdvance.review.add(installationAdvance.review);
+  const remainingInstallation = new Map(installationPortions);
   const ordered = [...rows].sort(
     (a, b) =>
       milestones.indexOf(a.milestone) - milestones.indexOf(b.milestone) ||
@@ -389,15 +428,25 @@ export function allocateSchedule(
         status: 'CREDIT' as const,
       };
     if (!installationCanceled) credit = credit.add(Decimal.max(0, approvedCredit.minus(Decimal.max(0, originalAmount))));
-    const advance = Decimal.min(credit, Decimal.max(0, amount.minus(direct).minus(reserved)));
-    credit = credit.minus(advance);
-    const applied = reserved.add(advance);
+    const due = Decimal.max(0, amount.minus(direct).minus(reserved));
+    // Only the installation part of this milestone can absorb the deposit.
+    // A smaller first part leaves the excess for the next installation part.
+    const capacity = row.kind === 'CITY_FEE' ? new Decimal(0) :
+      Decimal.max(0, remainingInstallation.get(row.milestone) ?? 0);
+    const installationCredit = Decimal.min(installationAdvance.credit, capacity, due);
+    installationAdvance.credit = installationAdvance.credit.minus(installationCredit);
+    const appliedAdvance = Decimal.min(credit, due.minus(installationCredit));
+    credit = credit.minus(appliedAdvance);
+    const applied = reserved.add(installationCredit).add(appliedAdvance);
     if (!installationCanceled) credit = credit.add(Decimal.max(0, direct.minus(amount)));
     const balance = Decimal.max(0, amount.minus(direct).minus(applied));
     const directReview = matching.some(p => p.refundReviewPending && decimalAmount(p.refundReviewBaseAmount).gt(0));
     const affectedByAdvanceRefund = advanceReview.gt(0) && balance.gt(0);
     if (affectedByAdvanceRefund) advanceReview = Decimal.max(0, advanceReview.minus(balance));
-    const review = directReview || affectedByAdvanceRefund;
+    const depositReview = Decimal.min(installationAdvance.review, capacity.minus(installationCredit), balance);
+    installationAdvance.review = installationAdvance.review.minus(depositReview);
+    if (capacity.gt(0)) remainingInstallation.set(row.milestone, capacity.minus(installationCredit).minus(depositReview));
+    const review = directReview || affectedByAdvanceRefund || depositReview.gt(0);
     const cityFeeUnconfirmed = row.kind === 'CITY_FEE' && amount.gt(0) &&
       !matching.some(p => p.paidAt || p.status === 'PAID' || p.netPaidBaseAmount != null);
     return {

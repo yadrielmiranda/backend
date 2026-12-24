@@ -310,6 +310,20 @@ describe('Estimate PDF fulfillment totals', () => {
 });
 
 describe('EstimatePdfHtmlBuilder', () => {
+  it.each(['en', 'es'] as const)('separates the deposit from advance permit credits on installation plans (%s)', locale => {
+    const schedule = { installationCanceled: false, depositAppliesToInstallation: true, rows: [] };
+    const estimate = Object.assign(estimateFixture(false), { paymentSchedule: schedule });
+    const render = () => EstimatePdfHtmlBuilder.build(estimate, 'client', {}, undefined, undefined, false, locale);
+    const html = render();
+    expect(html).toContain(locale === 'es' ? 'primera cuota de instalación' : 'first installation installment');
+    expect(html).toContain(locale === 'es' ? 'solo a las siguientes cuotas de instalación' : 'only to later installation installments');
+    expect(html).toContain(locale === 'es' ? 'permiso pagado por adelantado se abona a la primera cuota de la orden'
+      : 'permit fee paid in advance is credited toward the first order installment');
+    expect(html).not.toContain(locale === 'es' ? 'El depósito de instalación y cualquier cargo' : 'The installation deposit and any permit fee');
+    schedule.installationCanceled = true;
+    expect(render()).not.toContain(locale === 'es' ? 'El depósito de instalación' : 'The installation deposit');
+  });
+
   it.each(['en', 'es'] as const)('omits the deposit credit note only for a canceled installation (%s)', locale => {
     const schedule = { installationCanceled: false, rows: [{
       title: 'Place order · 100% material', description: 'Required to place the order with the manufacturer.', amount: '800.00',

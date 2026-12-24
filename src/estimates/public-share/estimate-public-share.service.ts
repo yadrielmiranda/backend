@@ -169,7 +169,7 @@ export class EstimatePublicShareService {
         },
         status: true,
         installationJob: {
-          select: estimateInstallationSummarySelect,
+          select: { ...estimateInstallationSummarySelect, depositTermsAcceptedAt: true, depositTermsSnapshot: true },
         },
         customerCharges: {
           orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],

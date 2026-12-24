@@ -1,5 +1,5 @@
 import Decimal from 'decimal.js';
-import { cents, distributeCents } from './payment-accounting';
+import { cents, distributeCents, refundedComponentSurcharge } from './payment-accounting';
 import type { ProcessingComponents } from './processing-cost-snapshot';
 
 const parties = ['provider', 'company', 'dealer'] as const;
@@ -33,6 +33,18 @@ const readBasis = (value: unknown): InstallationShareBasis => {
   return { version: 1, quoteId: source.quoteId, quoteVersion: source.quoteVersion, ...strings(readParts(source)) };
 };
 const basisKey = (value: InstallationShareBasis) => JSON.stringify([value.quoteId, value.quoteVersion, ...parties.map(key => value[key])]);
+
+// Two open sessions can settle out of order. Even a payment originally
+// covering only materials may then need the supplier terms agreed at checkout.
+export function checkoutInstallationShare(saved: unknown): InstallationProcessingShare | null {
+  const snapshot = record(saved);
+  const source = record(snapshot?.installationShare)?.basis ?? snapshot?.checkoutInstallationBasis;
+  if (!source) return snapshot?.installationSharePending ? pendingShare() : null;
+  try {
+    const basis = readBasis(source);
+    return { provider: basis.provider, company: basis.company, dealer: basis.dealer, basis };
+  } catch { return pendingShare(); }
+}
 
 /** Uses the quote's frozen supplier cost. Discounts reduce the company margin,
  * while dealer-created increases remain a separate layer. */
@@ -167,6 +179,10 @@ export function allocateInstallationCheckoutShares(
     const key = basisKey(basis);
     if (targets.some(context => basisKey(readBasis(context.processingComponents!.installationShare!.basis)) !== key))
       throw new Error('Multiple installation obligations in one checkout.');
+    const jobId = targets[0].processingComponents!.allocationJobId;
+    const canCarryPriorReceipts = typeof jobId === 'number' && Number.isSafeInteger(jobId) && jobId > 0 &&
+      targets.every(({ processingComponents }) => processingComponents?.allocationPolicy === 'MATERIAL_FIRST' &&
+        processingComponents.allocationJobId === jobId);
     const remaining = readParts(basis);
     const grouped = new Map<string, CheckoutReceipt[]>();
     const seen = new Set<number>();
@@ -194,12 +210,23 @@ export function allocateInstallationCheckoutShares(
       for (const item of installed) {
         const snapshot = record(item.processingCostSnapshot)!;
         const frozen = record(snapshot.installationShare);
-        if (snapshot.installationSharePending || frozen?.version !== 1 || basisKey(readBasis(frozen.basis)) !== key)
-          throw new Error('Previous installation basis is unavailable or changed.');
+        if (snapshot.installationSharePending || frozen?.version !== 1)
+          throw new Error('Previous installation basis is unavailable.');
+        const prior = readBasis(frozen.basis);
+        // An approved revision can change each party's total. Carry only the
+        // actual net principal of this job's receipts, never reprice them.
+        const earlierReceipt = canCarryPriorReceipts && snapshot.allocationPolicy === 'MATERIAL_FIRST' &&
+          snapshot.allocationJobId === jobId && prior.quoteVersion < basis.quoteVersion && !reservations.includes(item);
+        if (basisKey(prior) !== key && !earlierReceipt)
+          throw new Error('Previous installation basis changed.');
         const captured = readParts(frozen.components), surcharge = readParts(frozen.surcharge);
         if (sum(captured) !== cents(snapshot.components.installation) || sum(surcharge) > cents(item.surchargeAmount) ||
             parties.some(party => surcharge[party] > captured[party])) throw new Error('Invalid previous installation split.');
-        for (const party of parties) principal[party] += captured[party] - surcharge[party];
+        for (const party of parties) {
+          const amount = captured[party] - surcharge[party];
+          if (earlierReceipt && amount > cents(prior[party])) throw new Error('Invalid prior installation capacity.');
+          principal[party] += amount;
+        }
       }
       // Manual returns of surplus material principal have no Stripe fee
       // snapshot and never consume any part of the installation allocation.
@@ -316,7 +343,17 @@ export function buildInstallationProcessingAllocation(
           parties.forEach((key, i) => { weights[key] += allocated[i]; item.remainingParts[key] -= allocated[i]; });
           // Retain only surcharge not returned to the customer. The remainder
           // belongs to other service buckets and is never assigned to a party.
-          const retained = distributeCents(item.refundedSurcharge, [...parties.map(key => item.surcharge[key]), receiptSurcharge - sum(item.surcharge)]);
+          const snapshot = record(item.receipt.processingCostSnapshot)!;
+          const partyFees = parties.map(key => item.surcharge[key]);
+          let retained: number[];
+          if (snapshot.allocationPolicy === 'MATERIAL_FIRST' && receiptSurcharge) {
+            const fees = componentKeys.map((key, i) => item.components[i] - cents(snapshot.principalComponents[key]));
+            if (fees[1] !== sum(item.surcharge) || fees[0] !== cents(snapshot.materialSurcharge) ||
+                fees.reduce((n, fee) => n + fee, 0) !== receiptSurcharge) throw new Error('Invalid receipt surcharge.');
+            retained = distributeCents(refundedComponentSurcharge(item.refundedSurcharge, fees)[1], partyFees);
+          } else {
+            retained = distributeCents(item.refundedSurcharge, [...partyFees, receiptSurcharge - sum(item.surcharge)]);
+          }
           parties.forEach((key, i) => { item.retainedSurcharge[key] = item.surcharge[key] - retained[i]; });
         } else unknown += portions[1];
       });

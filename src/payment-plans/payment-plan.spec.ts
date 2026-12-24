@@ -228,7 +228,7 @@ describe('Configurable payment plans', () => {
     expect(after.rows[2].balance).toBe('1000.00');
   });
 
-  it('credits the material installment in a separate plan and leaves the full installation split intact', () => {
+  it('preserves the original first installment credit on an unmarked historical split plan', () => {
     const rows = planRows(snapshot(split), amounts, true);
     const result = allocateSchedule(
       rows,
@@ -242,6 +242,60 @@ describe('Configurable payment plans', () => {
       '1000.00',
       '1000.00',
     ]);
+  });
+
+  function newSplit(definition = split) {
+    const est = estimate(definition);
+    est.installationJob.id = 3;
+    est.payments = [{ ...paid('INSTALLATION_DEPOSIT', '250.00'),
+      processingCostSnapshot: { allocationJobId: 3, allocationPolicy: 'MATERIAL_FIRST' } }];
+    return est;
+  }
+
+  it('applies the deposit to the first installation half, preserving the other half and both material dues', () => {
+    const est = newSplit();
+    est.totalPayable = est.priceT = '10000.00';
+    est.installationJob.quotes[0].total = '10000.00';
+    const schedule = buildPaymentSchedule(est)!;
+    expect(schedule.depositAppliesToInstallation).toBe(true);
+    expect(schedule.rows.map(row => row.balance)).toEqual(['5000.00', '5000.00', '4750.00', '5000.00']);
+    expect(schedule.fullBalance?.amount).toBe('19750.00');
+    est.payments = [];
+    expect(buildPaymentSchedule(est)?.rows.map(row => row.balance)).toEqual(['5000.00', '5000.00', '5000.00', '5000.00']);
+  });
+
+  it('carries excess only to later installation portions, skipping material, permit and city charges', () => {
+    const est = newSplit({ ...split, withInstallation: [
+      ...split.withoutInstallation, { milestone: 'ORDER', basis: 'INSTALLATION', percent: 5 },
+      { milestone: 'INSTALL', basis: 'INSTALLATION', percent: 95 },
+    ] });
+    est.installationJob.permit = { permitFeeSnapshot: '1500.00', cityFee: '180.00' };
+    const schedule = buildPaymentSchedule(est)!;
+    expect(schedule.rows.map(row => row.credit)).toEqual(['100.00', '0.00', '150.00']);
+    expect(schedule.rows.map(row => row.balance)).toEqual(['5680.00', '4000.00', '1750.00']);
+    expect(schedule.balance).toBe('11430.00');
+  });
+
+  it('reviews a refunded deposit on installation and keeps an approved credit on that same step', () => {
+    const est = newSplit();
+    const deposit = est.payments[0];
+    Object.assign(deposit, { netPaidBaseAmount: '150.00', refundedAmount: '100.00',
+      refundReviewPending: true, refundReviewBaseAmount: '100.00' });
+    const pending = buildPaymentSchedule(est)!;
+    expect(pending.rows.map(row => row.status)).toEqual(['DUE', 'UPCOMING', 'REVIEW', 'UPCOMING']);
+    expect(pending.fullBalance).toBeNull();
+    Object.assign(deposit, { refundReviewPending: false, refundCreditAmount: '100.00' });
+    expect(buildPaymentSchedule(est)).toMatchObject({ paid: '150.00', balance: '9750.00', total: '9900.00',
+      rows: [{ credit: '0.00' }, { credit: '0.00' }, { credit: '250.00', balance: '750.00' }, { credit: '0.00' }] });
+  });
+
+  it('preserves the first project installment credit for a marked 50/40/10 plan and excludes a retained deposit', () => {
+    const est = newSplit(project);
+    expect(buildPaymentSchedule(est)?.rows.map(row => row.balance)).toEqual(['4750.00', '4000.00', '1000.00']);
+    const canceled = newSplit();
+    canceled.installationJob.status = 'CANCELED';
+    expect(buildPaymentSchedule(canceled)).toMatchObject({ installationCanceled: true, depositPaid: '0.00',
+      paid: '0.00', balance: '8000.00', rows: [{ balance: '4000.00' }, { balance: '4000.00' }] });
   });
 
   it('carries a deposit exceeding the first installment and still requires confirmation to place the order', () => {

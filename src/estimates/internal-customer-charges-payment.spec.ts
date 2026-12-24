@@ -135,7 +135,7 @@ describe('Internal dealer customer charges collected by the company', () => {
     });
   });
 
-  it('allocates a scheduled deposit to the first installment instead of counting installation twice', async () => {
+  it('keeps a scheduled deposit in installation even when the first installment bills material and permit', async () => {
     const f = fixture();
     f.estimate.paymentPlanSnapshot = { version: 1, planId: null, name: 'Default', definition: defaultPlan };
     f.estimate.installationJob.status = 'DEPOSIT_PAYMENT_PENDING';
@@ -143,11 +143,11 @@ describe('Internal dealer customer charges collected by the company', () => {
     f.estimate.installationJob.quotes[0].providerCostSnapshot = { schema: 1, total: '800.00' };
     const payment = await f.context(PaymentType.INSTALLATION_DEPOSIT);
     expect(payment.baseAmount.toFixed(2)).toBe('50.00');
-    expect(payment.processingComponents?.installation).toBe('0.00');
-    expect(payment.processingComponents?.installationShare).toBeUndefined();
-    // The first installment also includes permit/city amounts, so the deposit
-    // follows that composition rather than all belonging to installation.
-    expect(Number(payment.processingComponents?.material)).toBeGreaterThan(0);
+    expect(payment.processingComponents).toMatchObject({
+      allocationPolicy: 'MATERIAL_FIRST', allocationJobId: 2,
+      material: '0.00', installation: '50.00', permit: '0.00', city: '0.00', other: '0.00',
+      installationShare: { provider: '30.19', company: '7.55', dealer: '12.26' },
+    });
   });
 
   it('allocates a revised quote when prior card collections were exclusively material', async () => {

@@ -133,3 +133,11 @@ export function distributeCents(total: number, capacities: number[]): number[] {
   }
   return result;
 }
+
+// Match the ledger's material vs non-material rounding first. Subdividing the
+// remainder in a second step keeps a mixed refund and its replacement exact.
+export function refundedComponentSurcharge(returned: number, surcharge: number[]) {
+  const [material, ...rest] = surcharge;
+  const [first, remaining] = distributeCents(returned, [material, rest.reduce((sum, n) => sum + n, 0)]);
+  return [first, ...distributeCents(remaining, rest)];
+}

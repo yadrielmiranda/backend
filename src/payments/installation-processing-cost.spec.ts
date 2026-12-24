@@ -27,7 +27,76 @@ function smallReceipt(context: ReturnType<typeof smallCheckout>, id: number) {
     allocations: [] as any[], processingCostSnapshot: freezeProcessingCostSnapshot(context) as any };
 }
 
+function priorityCheckout(version: number, amount: string, provider = '400', sale = '400', surcharge = '0') {
+  const components = withInstallationProcessingShare(singleProcessingComponent('installation', amount),
+    buildInstallationProcessingShare({ quote: { ...quote(provider, sale), id: 10 + version, version } }));
+  components.allocationPolicy = 'MATERIAL_FIRST';
+  components.allocationJobId = 42;
+  return { baseAmount: new Decimal(amount), surchargeAmount: new Decimal(surcharge),
+    totalAmount: new Decimal(amount).add(surcharge), processingComponents: components };
+}
+
 describe('Installation principal cents across checkouts', () => {
+  it.each([
+    ['400', '400', '150', '150.00', '0.00'],
+    ['500', '500', '250', '250.00', '0.00'],
+    ['380', '400', '150', '130.00', '20.00'],
+  ])('carries a deposit without its surcharge into a revised %s/%s installation', (provider, sale, amount, supplier, company) => {
+    const deposit = smallReceipt(priorityCheckout(1, '250', '400', '400', '7.50'), 1);
+    const original = JSON.stringify(deposit);
+    const next = priorityCheckout(2, amount, provider, sale);
+    allocateInstallationCheckoutShares([next], [deposit], []);
+    expect(next.processingComponents.installationShare).toMatchObject({
+      provider: supplier, company, dealer: '0.00', basis: { quoteId: 12, quoteVersion: 2 },
+    });
+    expect(JSON.stringify(deposit)).toBe(original);
+  });
+
+  it('limits the revised capacity to the outstanding principal after a confirmed refund and partial payment', () => {
+    const deposit = smallReceipt(priorityCheckout(1, '250'), 1);
+    deposit.allocations = [{ refundId: 're_v1', amount: '50', baseAmount: '50', refund: { status: 'succeeded' } }];
+    const saved: any = { components: deposit.processingCostSnapshot.components, chargeFee: '0.00',
+      refunds: [{ refundId: 're_v1', amount: '50', fee: '0.00', components: singleProcessingComponent('installation', '50') }] };
+    saved.installationProcessing = buildInstallationProcessingAllocation([deposit], saved, 'CONFIRMED');
+    const costs = [{ stripeChargeId: deposit.stripeChargeId, status: 'CONFIRMED', allocationSnapshot: saved }];
+    const partial = priorityCheckout(2, '100.01');
+    allocateInstallationCheckoutShares([partial], [deposit], costs);
+    const receipts = [deposit, smallReceipt(partial, 2)];
+    const final = priorityCheckout(2, '99.99');
+    allocateInstallationCheckoutShares([final], receipts, costs);
+    expect(final.processingComponents.installationShare?.provider).toBe('99.99');
+    const excess = priorityCheckout(2, '100');
+    allocateInstallationCheckoutShares([excess], receipts, costs);
+    expect(excess.processingComponents.installationSharePending).toBe(true);
+  });
+
+  it('still rejects a changed historical quote identity when replaying an installation charge', () => {
+    const deposit = smallReceipt(priorityCheckout(1, '250'), 1);
+    const cost = { components: deposit.processingCostSnapshot.components, chargeFee: '7.50', refunds: [] };
+    const saved = buildInstallationProcessingAllocation([deposit], cost, 'CONFIRMED')!;
+    expect(saved.status).toBe('CONFIRMED');
+    deposit.processingCostSnapshot.installationShare.basis.quoteVersion = 2;
+    expect(buildInstallationProcessingAllocation([deposit], cost, 'CONFIRMED', saved)?.status).toBe('REVIEW');
+  });
+
+  it.each(['legacy receipt', 'legacy selection', 'other job', 'missing job', 'invalid job', 'same version', 'later version',
+    'over capacity', 'invalid prior capacity', 'open reservation'])('does not carry an incompatible installation basis (%s)', reason => {
+    const deposit = smallReceipt(priorityCheckout(1, '250'), 1);
+    const saved = deposit.processingCostSnapshot;
+    const next = priorityCheckout(2, '150', reason === 'over capacity' ? '200' : '400');
+    if (reason === 'legacy receipt') delete saved.allocationPolicy;
+    if (reason === 'legacy selection') delete next.processingComponents.allocationPolicy;
+    if (reason === 'other job') saved.allocationJobId++;
+    if (reason === 'missing job') delete saved.allocationJobId;
+    if (reason === 'invalid job') saved.allocationJobId = next.processingComponents.allocationJobId = 0;
+    if (reason === 'same version') saved.installationShare.basis.quoteVersion = 2;
+    if (reason === 'later version') saved.installationShare.basis.quoteVersion = 3;
+    if (reason === 'invalid prior capacity') saved.installationShare.basis.provider = '249.99';
+    if (reason === 'open reservation') allocateInstallationCheckoutShares([next], [], [], [deposit]);
+    else allocateInstallationCheckoutShares([next], [deposit], []);
+    expect(next.processingComponents.installationSharePending).toBe(true);
+  });
+
   it('conserves one supplier cent and two company cents across three one-cent partial captures and replay', () => {
     const receipts: ReturnType<typeof smallReceipt>[] = [];
     const shares: string[] = [];
