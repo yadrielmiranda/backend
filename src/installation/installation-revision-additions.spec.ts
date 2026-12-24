@@ -4,6 +4,7 @@ import Decimal from 'decimal.js';
 import { ProposeInstallationMeasurementPieceDto } from './dto/installation-workflow.dto';
 import { InstallationWorkflowService } from './installation-workflow.service';
 import { InstallationWorkflowController } from './installation-workflow.controller';
+import { InstallationPricingService } from './installation-pricing.service';
 import { defaultPlan } from '@/payment-plans/payment-plan';
 import { EstimatePieceCalculatorService } from '@/estimates/calculation/estimate-piece-calculator.service';
 import { MaterialRevisionsService } from '@/estimates/material-revisions/material-revisions.service';
@@ -485,6 +486,65 @@ describe('Corrections to proposed replacements and removals', () => {
       proposedPieceInput: { idProd: 2, width: '100' }, calculatedSnapshot: { price: '750.00' } });
     expect(updated.measurements[0].widthIn).toBeNull();
     expect(String(updated.measurements[0].lengthIn)).toBe('100');
+  });
+
+  function mullionFixture() {
+    const f = fixture();
+    Object.assign(f.state.pieces[0], { idProd: 2, mark: 'F1', width: '54', height: null });
+    Object.assign(f.state.measurements[0], { label: 'F1', widthIn: '54', lengthIn: '54', heightIn: null });
+    f.engine.pricing = new InstallationPricingService(f.db);
+    f.db.sysConf.findUnique = async ({ where }) => ({
+      config: { conf: where.idSystem_idConfig.idConfig === 2 ? '1x4' : '2x4', prod: { kind: 'LINEAR_MATERIAL' } },
+      dimensionMode: 'STANDARD', pricingComponents: [],
+      installationServices: [{ service: { id: 1, name: 'Clipped Aluminum Tube Mullion', isActive: true,
+        billingUnit: 'UNIT', ruleMetric: 'WIDTH', baseRate: d(100), rules: [] } }],
+    });
+    return f;
+  }
+
+  const mullion = { ...proposed, idProd: 2, mark: 'F1', width: '54', height: null };
+
+  it.each([false, true])('submits the current mullion replacement with prior recalculation = %s', async recalculate => {
+    const f = mullionFixture();
+    const payments = copy(f.state.payments);
+    await replace(f, 20, mullion);
+    await f.controller.updateMeasurement(40, 20, { lengthIn: 60 }, staff);
+    expect(f.job().quotes[0].needsRecalculation).toBe(true);
+    if (recalculate) {
+      const rebuilt = await f.controller.rebuild(40, staff);
+      expect(rebuilt.quotes[0].needsRecalculation).toBe(false);
+    }
+    const submitted = await f.controller.submit(40, {}, staff);
+    expect(submitted.quotes[0]).toMatchObject({ status: 'PENDING_ADMIN_APPROVAL', needsRecalculation: false, total: '125.00' });
+    expect(submitted.quotes[0].lines.filter(line => line.origin === 'AUTO')).toMatchObject([
+      { measurementId: 20, sourceConfigId: 2, metricValue: '60', adjustedAmount: '100' },
+    ]);
+    expect(submitted.revisions[0].items[0]).toMatchObject({
+      action: 'REPLACE', proposedPieceInput: { idConf: 2, width: '60' }, reason, reasonNote: note,
+    });
+    expect(f.state.pieces[0]).toMatchObject({ idConf: 1, width: '54' });
+    expect(f.state.payments).toEqual(payments);
+  });
+
+  it('recalculates a restored mullion from its original length after removing it', async () => {
+    const f = mullionFixture();
+    await remove(f);
+    await restore(f);
+    const rebuilt = await f.controller.rebuild(40, staff);
+    expect(rebuilt.quotes[0].lines).toContainEqual(expect.objectContaining({
+      origin: 'AUTO', measurementId: 20, sourceConfigId: 1, metricValue: '54',
+    }));
+  });
+
+  it('keeps the draft intact and identifies the unit when a submitted mullion lacks a measurement', async () => {
+    const f = mullionFixture();
+    await replace(f, 20, mullion);
+    f.state.measurements[0].lengthIn = null;
+    const before = copy(f.state);
+    await expect(f.controller.submit(40, {}, staff)).rejects.toMatchObject({
+      status: 400, message: 'Piece "F1", unit 1. Width for service "Clipped Aluminum Tube Mullion" must be greater than zero.',
+    });
+    expect(copy(f.state)).toEqual(before);
   });
 
   it('rolls back a failed replacement recalculation including the measurement and pending decision', async () => {

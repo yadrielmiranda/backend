@@ -269,7 +269,7 @@ const quoteLineSnapshotSelect = {
 } satisfies Prisma.InstallationQuoteLineSelect;
 
 const installationSysConfInclude = {
-  config: true,
+  config: { select: { conf: true, fixedPanelCount: true, prod: { select: { kind: true } } } },
   installationServices: {
     include: { service: { include: { rules: true } } },
     orderBy: [{ sortOrder: 'asc' }, { serviceId: 'asc' }],
@@ -2053,6 +2053,18 @@ export class InstallationWorkflowService {
     });
   }
 
+  private priceAutomaticLine(
+    pieceLabel: string,
+    input: Parameters<InstallationPricingService['calculateLine']>[0],
+  ) {
+    try {
+      return this.pricing.calculateLine(input);
+    } catch (error) {
+      if (!(error instanceof BadRequestException)) throw error;
+      throw new BadRequestException(`${pieceLabel}. ${error.message}`);
+    }
+  }
+
   private async rebuildAutomaticLines(
     jobId: number,
     quoteId: number,
@@ -2123,7 +2135,10 @@ export class InstallationWorkflowService {
         | null;
       const sourceSystemId = Number(proposedPiece?.idSyst ?? piece?.idSyst);
       const sourceConfigId = Number(proposedPiece?.idConf ?? piece?.idConf);
-      const sourceMark = String(proposedPiece?.mark ?? piece?.mark ?? measurement.label);
+      const label = measurement.label?.trim();
+      const mark = proposedPiece?.mark?.trim() || piece?.mark?.trim() || label;
+      const reference = mark ? `Piece "${mark}"` : piece ? `Piece #${piece.id}` : `Added piece #${measurement.id}`;
+      const pieceLabel = `${reference}, unit ${measurement.unitIndex}${label && label !== mark ? ` (label "${label}")` : ''}`;
 
       const configurationKey = `${sourceSystemId}:${sourceConfigId}`;
       let sysConf = configurations.get(configurationKey);
@@ -2136,7 +2151,7 @@ export class InstallationWorkflowService {
         });
         if (!found) {
           throw new BadRequestException(
-            `System configuration is missing for piece "${sourceMark}".`,
+            `${pieceLabel}. System configuration is missing.`,
           );
         }
         sysConf = found;
@@ -2153,6 +2168,11 @@ export class InstallationWorkflowService {
             sysConf.config.fixedPanelCount,
           );
 
+      // Linear products use one dimension. A replacement can have no width,
+      // and a remeasurement can leave the original width alongside the new length.
+      const width = sysConf.config.prod?.kind === ProductKind.LINEAR_MATERIAL
+        ? measurement.lengthIn ?? measurement.widthIn
+        : measurement.widthIn;
       let components;
       try {
         components = resolvePieceComponents({
@@ -2168,7 +2188,7 @@ export class InstallationWorkflowService {
               config: { conf: component.sourceSysConf.config.conf },
             },
           })),
-          width: measurement.widthIn,
+          width,
           height: measurement.heightIn,
           heightLeft: measurement.heightLeftIn,
           heightRight: measurement.heightRightIn,
@@ -2184,7 +2204,7 @@ export class InstallationWorkflowService {
         });
       } catch (error) {
         throw new BadRequestException(
-          `Unable to resolve piece "${sourceMark}": ${error instanceof Error ? error.message : String(error)}`,
+          `${pieceLabel}. ${error instanceof Error ? error.message : String(error)}`,
         );
       }
 
@@ -2199,7 +2219,7 @@ export class InstallationWorkflowService {
         for (const mapping of mappings) {
           if (!mapping.service.isActive) continue;
 
-          const line = this.pricing.calculateLine({
+          const line = this.priceAutomaticLine(pieceLabel, {
             service: mapping.service,
             profile,
             origin: InstallationLineOrigin.AUTO,
